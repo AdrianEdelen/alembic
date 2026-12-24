@@ -13,14 +13,27 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      stateBtrfs = pkgs.rustPlatform.buildRustPackage {
+        pname = "state-btrfs";
+        version = "0.1.0";
+        src = ./crates/state-btrfs;
+        cargoLock.lockFile = ./crates/state-btrfs/Cargo.lock;
+      };
     in
     {
+      packages.${system}.state-btrfs = stateBtrfs;
+
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           nixfmt-tree
           deadnix
           statix
           lean4
+          btrfs-progs
+          rustc
+          cargo
+          clippy
+          rustfmt
         ];
       };
 
@@ -47,6 +60,26 @@
           lean -DwarningAsError=true ${self}/proofs/GatekeeperSmoke.lean
           touch $out
         '';
+
+        state-btrfs-rust = stateBtrfs.overrideAttrs (old: {
+          pname = "state-btrfs-rust-check";
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+            pkgs.clippy
+            pkgs.rustfmt
+          ];
+          dontBuild = true;
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            cargo fmt --check
+            cargo clippy --offline --all-targets -- -D warnings
+            cargo test --offline
+            runHook postCheck
+          '';
+          installPhase = ''
+            touch $out
+          '';
+        });
       };
     };
 }
