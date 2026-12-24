@@ -1,6 +1,6 @@
 # ADR-0003: Stage 0/1 Concrete Stack Picks
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Resolves:** `functional-os-model.md` §6.3 (aligned with ADR-0001 and ADR-0002)
 
 ## Context

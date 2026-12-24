@@ -1,6 +1,6 @@
 # ADR-0001: Binary State Merging vs. Locking
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Resolves:** `functional-os-model.md` §6.1 (enforcing §4 Invariants #3 and #4)
 
 ## Context

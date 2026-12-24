@@ -1,6 +1,6 @@
 # ADR-0002: External Egress & Taint Labeling
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Resolves:** `functional-os-model.md` §6.2 (enforcing §4 Invariant #2 alongside #1)
 
 ## Context
