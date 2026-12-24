@@ -1,0 +1,7 @@
+[package]
+name = "pureos-vmm"
+version = "0.1.0"
+edition = "2021"
+description = "Narrow Cloud Hypervisor + virtiofsd + vsock Supervisor VMM launcher for PureOS"
+
+[dependencies]
