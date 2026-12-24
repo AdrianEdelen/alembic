@@ -1,0 +1,26 @@
+{
+  "volumes": [
+    {
+      "id": "sqlite-ledger"
+    }
+  ],
+  "secrets": [],
+  "services": [],
+  "pipes": [],
+  "active_leases": [],
+  "allowed_restricted_tainted_policies": [],
+  "workspace": {
+    "id": "ws-bad-branch",
+    "integrity": "trusted",
+    "egress": { "kind": "none" },
+    "mounts": [
+      {
+        "volume_id": "sqlite-ledger",
+        "intent": "branch_commit",
+        "branch_id": "try-branch"
+      }
+    ],
+    "secrets": []
+  },
+  "now_epoch_s": 1700000000
+}

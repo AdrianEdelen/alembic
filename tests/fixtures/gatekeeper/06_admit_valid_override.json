@@ -1,0 +1,37 @@
+{
+  "volumes": [
+    {
+      "id": "prod-config",
+      "mode": "branchable",
+      "sensitivity": "sensitive",
+      "integrity": "trusted"
+    }
+  ],
+  "secrets": [
+    { "id": "deploy-token" }
+  ],
+  "services": [],
+  "pipes": [],
+  "active_leases": [],
+  "allowed_restricted_tainted_policies": [],
+  "workspace": {
+    "id": "ws-incident-hotfix",
+    "integrity": "untrusted",
+    "egress": { "kind": "unrestricted" },
+    "mounts": [
+      {
+        "volume_id": "prod-config",
+        "intent": "ro"
+      }
+    ],
+    "secrets": ["deploy-token"]
+  },
+  "now_epoch_s": 1700000000,
+  "override_grant": {
+    "spec_hash": "43cc7aacf6e331bde81c60704a41d779804b454003beb6c3f37e3b5f078d2977",
+    "target_egress": { "kind": "unrestricted" },
+    "expires_at": 1700000600,
+    "reason": "Human-approved incident hotfix fetch",
+    "principal": "adrian@local-tty"
+  }
+}

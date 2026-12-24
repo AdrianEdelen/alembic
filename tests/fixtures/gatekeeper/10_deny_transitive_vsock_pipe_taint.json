@@ -1,0 +1,50 @@
+{
+  "volumes": [
+    {
+      "id": "workspace-scratch",
+      "mode": "branchable",
+      "sensitivity": "public",
+      "integrity": "trusted"
+    }
+  ],
+  "secrets": [
+    { "id": "signing-key" }
+  ],
+  "services": [
+    {
+      "id": "relay-svc",
+      "integrity": "trusted",
+      "has_ingress": false,
+      "egress": { "kind": "none" },
+      "mounts": [],
+      "secrets": []
+    },
+    {
+      "id": "egress-svc",
+      "integrity": "trusted",
+      "has_ingress": false,
+      "egress": { "kind": "unrestricted" },
+      "mounts": [],
+      "secrets": []
+    }
+  ],
+  "pipes": [
+    { "from": "ws-ai-smuggle", "to": "relay-svc" },
+    { "from": "relay-svc", "to": "egress-svc" }
+  ],
+  "active_leases": [],
+  "allowed_restricted_tainted_policies": [],
+  "workspace": {
+    "id": "ws-ai-smuggle",
+    "integrity": "untrusted",
+    "egress": { "kind": "none" },
+    "mounts": [
+      {
+        "volume_id": "workspace-scratch",
+        "intent": "ro"
+      }
+    ],
+    "secrets": ["signing-key"]
+  },
+  "now_epoch_s": 1700000000
+}
