@@ -23,6 +23,7 @@ From [`functional-os-model.md` §8](./functional-os-model.md):
 5. **Plain-English PR brief.** Every PR must complete [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) (what/why, exact verification run, trade-offs/shortcuts, review map).
 6. **Hard verification integrity.** Never delete or skip a failing test, weaken a formal invariant, stub out isolation checks, or sneak in `unsafe`/`todo!()` to force green CI. If a proof or check is stuck, stop and escalate.
 7. **Suckless simplicity.** Prefer small, boring, readable code over premature traits, frameworks, or abstractions.
+8. **Native & declarative over ad-hoc shell scripts.** Do not embed shell logic, heredoc file generators, `find`/`grep` wrappers, or glue scripts inside `flake.nix` checks or tooling when native tool features (`nixfmt-tree`, `cargo test`, Lean kernel checks/fixtures) or declarative config can do the job directly.
 
 ## Local Verification
 

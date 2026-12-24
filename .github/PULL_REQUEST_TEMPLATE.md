@@ -20,4 +20,5 @@ nix flake check --print-build-logs
 - [ ] Non-generated diff is ≤ 300–400 lines (excluding lockfiles/fixtures)
 - [ ] All checks/tests/proofs pass via `nix flake check --print-build-logs` without weakened invariants or stubs
 - [ ] Respects `functional-os-model.md` §5 Hard Non-Goals
+- [ ] Uses native/declarative checks & config (no ad-hoc bash scripts, heredocs, or `grep` glue)
 - [ ] Any open architectural decision has an approved ADR in `docs/adr/`
