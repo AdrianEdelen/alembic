@@ -3,25 +3,21 @@
 pub mod diff;
 pub mod driver;
 
+use alembic_gatekeeper::persist::{AtomicFileLock, atomic_write_json, fsync_dir, is_pid_alive};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 
 pub use diff::{DiffEntry, DiffKind, diff_trees, find_hostile_entries, read_file_no_follow};
+use driver::fsync_tree;
 pub use driver::{
     BtrfsDriver, CoWDriver, DirCopyDriver, build_btrfs_qgroup_destroy_args, build_btrfs_quota_args,
     build_btrfs_quota_enable_args, build_btrfs_quota_enable_simple_args, parse_subvol_id,
 };
-use driver::{fsync_dir, fsync_tree};
 
 pub type Result<T> = std::result::Result<T, StateError>;
 
@@ -1031,103 +1027,23 @@ fn read_catalog(root: &Path) -> Result<Catalog> {
     Ok(serde_json::from_slice(&fs::read(&path)?)?)
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == std::process::id() || !Path::new("/proc").is_dir() {
-        return true;
-    }
-    Path::new(&format!("/proc/{pid}")).exists()
-}
-
-fn is_stale_pid_lock(lock_path: &Path) -> bool {
-    if let Ok(meta) = fs::metadata(lock_path)
-        && meta.len() == 0
-        && meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(2))
-    {
-        return true;
-    }
-    if !Path::new("/proc").is_dir() {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(lock_path) else {
-        return false;
-    };
-    let Ok(pid) = raw.trim().parse::<u32>() else {
-        return false;
-    };
-    pid > 0 && pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists()
-}
-
-struct CatalogLock {
-    path: PathBuf,
-}
+struct CatalogLock;
 
 impl CatalogLock {
-    fn acquire(root: &Path) -> Result<Self> {
-        let path = root.join("catalog.lock");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    if let Err(err) = f.write_all(format!("{}\n", std::process::id()).as_bytes()) {
-                        drop(f);
-                        let _ = fs::remove_file(&path);
-                        return Err(StateError::Io(err));
-                    }
-                    return Ok(Self { path });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if is_stale_pid_lock(&path) {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(StateError::Io(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "timed out acquiring state catalog.lock",
-                        )));
-                    }
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Err(e) => return Err(StateError::Io(e)),
-            }
-        }
-    }
-}
-
-impl Drop for CatalogLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+    fn acquire(root: &Path) -> Result<AtomicFileLock> {
+        Ok(AtomicFileLock::acquire(&root.join("catalog.lock"))?)
     }
 }
 
 fn write_catalog_atomic(root: &Path, catalog: &Catalog) -> Result<()> {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = root.join(format!("catalog.json.tmp.{}.{seq}", std::process::id()));
-    let dst = root.join("catalog.json");
-    let mut payload = serde_json::to_vec_pretty(catalog)?;
-    payload.push(b'\n');
-
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(&payload)?;
-        file.sync_all()
-    })();
-    if let Err(err) = write_res.and_then(|()| fs::rename(&tmp, &dst)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    fsync_dir(root)?;
-    Ok(())
+    Ok(atomic_write_json(&root.join("catalog.json"), catalog)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

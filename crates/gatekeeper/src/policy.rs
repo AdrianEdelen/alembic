@@ -608,9 +608,9 @@ pub fn admit_workspace(spec: &SystemSpec) -> AdmissionDecision {
 mod tests {
     use super::*;
     use crate::model::{
-        PipeSpec, SecretSpec, ServiceSpec, WorkspaceReq, canonical_json, decode_hex_array,
-        sign_override_grant,
+        PipeSpec, SecretSpec, ServiceSpec, WorkspaceReq, canonical_json, sign_override_grant,
     };
+    use crate::persist::decode_hex_array;
 
     const TRUSTED_SK: [u8; 32] = [0x11; 32];
     const UNTRUSTED_SK: [u8; 32] = [0x22; 32];

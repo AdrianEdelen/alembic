@@ -1,18 +1,17 @@
 #![forbid(unsafe_code)]
 
+use alembic_gatekeeper::persist::{
+    AtomicFileLock, atomic_write_json, clear_stale_lock as clear_lock_file, decode_hex_array,
+    encode_hex, lock_path_for,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -400,33 +399,6 @@ impl BootState {
 
 pub const GENERATION_SIGNING_DOMAIN: &str = "alembic-ab-gen-v1";
 
-fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = decode_hex_nibble(bytes[i * 2])?;
-        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
 /// Canonical domain-separated signing payload for a `GenerationMeta`.
 pub fn generation_signing_message(gen_meta: &GenerationMeta) -> Vec<u8> {
     format!(
@@ -526,71 +498,16 @@ impl BootStore {
         &self.path
     }
 
-    fn unique_tmp_path(&self) -> PathBuf {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut os = self.path.as_os_str().to_os_string();
-        os.push(format!(".tmp.{}.{seq}", std::process::id()));
-        PathBuf::from(os)
-    }
-
     fn lock_path(&self) -> PathBuf {
-        let mut os = self.path.as_os_str().to_os_string();
-        os.push(".lock");
-        PathBuf::from(os)
+        lock_path_for(&self.path)
     }
 
-    /// Unconditionally remove any leftover `.lock` file from a prior boot/crash.
-    /// Intended for single-threaded PID 1 startup before any concurrent writers exist.
     pub fn clear_stale_lock(&self) -> Result<(), BootError> {
-        match fs::remove_file(self.lock_path()) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(BootError::Io(e)),
-        }
+        clear_lock_file(&self.lock_path()).map_err(BootError::Io)
     }
 
-    fn acquire_lock(&self) -> Result<BootLock, BootError> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let lock_path = self.lock_path();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    if let Err(err) = f.write_all(format!("{}\n", std::process::id()).as_bytes()) {
-                        drop(f);
-                        let _ = fs::remove_file(&lock_path);
-                        return Err(BootError::Io(err));
-                    }
-                    return Ok(BootLock { path: lock_path });
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if is_stale_pid_lock(&lock_path) {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(BootError::Io(io::Error::new(
-                            ErrorKind::TimedOut,
-                            format!(
-                                "timed out waiting for boot state lock {}",
-                                lock_path.display()
-                            ),
-                        )));
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => return Err(BootError::Io(e)),
-            }
-        }
+    fn acquire_lock(&self) -> Result<AtomicFileLock, BootError> {
+        AtomicFileLock::acquire(&self.lock_path()).map_err(BootError::Io)
     }
 
     /// Load committed state from `boot_state.json`, ignoring any leftover `.tmp` file.
@@ -611,30 +528,8 @@ impl BootStore {
         Ok(state)
     }
 
-    /// Crash-safe persistence: write unique `.tmp` -> fsync file -> rename -> fsync parent dir.
     pub fn save_atomic(&self, state: &BootState) -> Result<(), BootError> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-
-        let mut payload = serde_json::to_vec_pretty(state)?;
-        payload.push(b'\n');
-
-        let tmp = self.unique_tmp_path();
-        let write_res = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            file.write_all(&payload)?;
-            file.sync_all()
-        })();
-        if let Err(err) = write_res.and_then(|()| fs::rename(&tmp, &self.path)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        File::open(parent)?.sync_all()?;
-        Ok(())
+        atomic_write_json(&self.path, state).map_err(BootError::Io)
     }
 
     pub fn init(&self, slot: Slot, generation: GenerationMeta) -> Result<BootState, BootError> {
@@ -699,38 +594,5 @@ impl BootStore {
             self.save_atomic(&next)?;
         }
         Ok(decision)
-    }
-}
-
-fn is_stale_pid_lock(lock_path: &Path) -> bool {
-    if let Ok(meta) = fs::metadata(lock_path)
-        && meta.len() == 0
-        && meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(2))
-    {
-        return true;
-    }
-    if !Path::new("/proc").is_dir() {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(lock_path) else {
-        return false;
-    };
-    let Ok(pid) = raw.trim().parse::<u32>() else {
-        return false;
-    };
-    pid > 0 && pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists()
-}
-
-struct BootLock {
-    path: PathBuf,
-}
-
-impl Drop for BootLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }

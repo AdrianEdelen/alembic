@@ -2,29 +2,26 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
     ActiveLease, EgressClass, Integrity, OverrideGrant, PipeSpec, SecretSpec, Sensitivity,
-    ServiceSpec, SystemSpec, VolumeSpec, WorkspaceReq, decode_hex_array,
+    ServiceSpec, SystemSpec, VolumeSpec, WorkspaceReq,
+};
+use crate::persist::{
+    AtomicFileLock, atomic_write_json, clear_stale_lock as clear_lock_file, decode_hex_array,
+    lock_path_for,
 };
 
 /// Default filename for persisted host-authoritative policy state.
 pub const DEFAULT_POLICY_FILENAME: &str = "host_policy.json";
 
 const MAX_ID_LEN: usize = 64;
-const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Validate an identifier for volumes, secrets, services, pipes, branches, and policy IDs.
 ///
@@ -363,75 +360,18 @@ impl HostPolicyStore {
         &self.path
     }
 
-    fn unique_tmp_path(&self) -> PathBuf {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut os = self.path.as_os_str().to_os_string();
-        os.push(format!(".tmp.{}.{seq}", std::process::id()));
-        PathBuf::from(os)
-    }
-
     fn lock_path(&self) -> PathBuf {
-        let mut os = self.path.as_os_str().to_os_string();
-        os.push(".lock");
-        PathBuf::from(os)
+        lock_path_for(&self.path)
     }
 
-    /// Unconditionally remove any leftover `.lock` file from a prior boot/crash.
-    /// Intended for single-threaded startup before concurrent writers exist.
     pub fn clear_stale_lock(&self) -> Result<(), HostPolicyError> {
-        match fs::remove_file(self.lock_path()) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(HostPolicyError::Io(e)),
-        }
+        clear_lock_file(&self.lock_path()).map_err(HostPolicyError::Io)
     }
 
-    fn acquire_lock(&self) -> Result<PolicyLock, HostPolicyError> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let lock_path = self.lock_path();
-        let deadline = Instant::now() + LOCK_TIMEOUT;
-        loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    if let Err(err) = f.write_all(format!("{}\n", std::process::id()).as_bytes()) {
-                        drop(f);
-                        let _ = fs::remove_file(&lock_path);
-                        return Err(HostPolicyError::Io(err));
-                    }
-                    return Ok(PolicyLock { path: lock_path });
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if is_stale_pid_lock(&lock_path) {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(HostPolicyError::Io(io::Error::new(
-                            ErrorKind::TimedOut,
-                            format!(
-                                "timed out waiting for host policy lock {}",
-                                lock_path.display()
-                            ),
-                        )));
-                    }
-                    thread::sleep(LOCK_POLL_INTERVAL);
-                }
-                Err(e) => return Err(HostPolicyError::Io(e)),
-            }
-        }
+    fn acquire_lock(&self) -> Result<AtomicFileLock, HostPolicyError> {
+        AtomicFileLock::acquire(&self.lock_path()).map_err(HostPolicyError::Io)
     }
 
-    /// Load and validate `HostPolicy` from disk, returning [`HostPolicy::default()`] if the
-    /// backing file does not exist yet. Errors on corrupt JSON or failed validation.
     pub fn load_or_default(&self) -> Result<HostPolicy, HostPolicyError> {
         let raw = match fs::read_to_string(&self.path) {
             Ok(s) => s,
@@ -443,40 +383,16 @@ impl HostPolicyStore {
         Ok(policy)
     }
 
-    /// Crash-safe persistence: write unique `.tmp` -> fsync file -> rename -> fsync parent dir.
     fn save_atomic(&self, policy: &HostPolicy) -> Result<(), HostPolicyError> {
-        let parent = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-
-        let mut payload = serde_json::to_vec_pretty(policy)?;
-        payload.push(b'\n');
-
-        let tmp = self.unique_tmp_path();
-        let write_res = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            file.write_all(&payload)?;
-            file.sync_all()
-        })();
-        if let Err(err) = write_res.and_then(|()| fs::rename(&tmp, &self.path)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        File::open(parent)?.sync_all()?;
-        Ok(())
+        atomic_write_json(&self.path, policy).map_err(HostPolicyError::Io)
     }
 
-    /// Validate and atomically persist `policy` under the PID lockfile.
     pub fn save(&self, policy: &HostPolicy) -> Result<(), HostPolicyError> {
         policy.validate()?;
         let _lock = self.acquire_lock()?;
         self.save_atomic(policy)
     }
 
-    /// Atomically load, mutate, validate, and persist `HostPolicy` under the PID lockfile.
     pub fn update<F>(&self, f: F) -> Result<HostPolicy, HostPolicyError>
     where
         F: FnOnce(&mut HostPolicy) -> Result<(), HostPolicyError>,
@@ -490,45 +406,16 @@ impl HostPolicyStore {
     }
 }
 
-fn is_stale_pid_lock(lock_path: &Path) -> bool {
-    if let Ok(meta) = fs::metadata(lock_path)
-        && meta.len() == 0
-        && meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(2))
-    {
-        return true;
-    }
-    if !Path::new("/proc").is_dir() {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(lock_path) else {
-        return false;
-    };
-    let Ok(pid) = raw.trim().parse::<u32>() else {
-        return false;
-    };
-    pid > 0 && pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists()
-}
-
-struct PolicyLock {
-    path: PathBuf,
-}
-
-impl Drop for PolicyLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use std::process::Command;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     use ed25519_dalek::SigningKey;
 
@@ -546,7 +433,7 @@ mod tests {
     }
 
     fn fresh_temp_dir(label: &str) -> PathBuf {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "alembic-host-policy-{label}-{}-{seq}",
             std::process::id()
