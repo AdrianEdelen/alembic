@@ -36,6 +36,7 @@ structure Snapshot where
   volume : String
   parent : Option String
   retainedConflict : Bool
+  tainted : Bool := false
   deriving DecidableEq, Repr
 
 structure Branch where
@@ -45,6 +46,8 @@ structure Branch where
   intent : BranchIntent
   frozen : Bool
   sealedSnap : Option String
+  attachedPid : Option Nat := none
+  tainted : Bool := false
   deriving DecidableEq, Repr
 
 structure Catalog where
@@ -63,6 +66,10 @@ inductive Step where
   | sealRo (branchId : String) (newSnapId : String)
   | casHead (vol : String) (expectedBase : String) (newSnap : String)
   | discardBranch (branchId : String)
+  | attachBranch (branchId : String) (pid : Nat)
+  | detachBranch (branchId : String)
+  | setBranchTainted (branchId : String) (tainted : Bool)
+  | rewindVolume (vol : String) (snapshotId : String)
   | cleanupUncommitted
   deriving DecidableEq, Repr
 
@@ -73,16 +80,19 @@ inductive StepOutcome where
   | errNotFound
   | errPolicyViolation
   | errLeaseConflict
+  | errBranchInUse
   | errCasConflict
   deriving DecidableEq, Repr
 
--- Identifier validation mirroring `validate_id` in `crates/state-btrfs/src/lib.rs`.
+-- Identifier validation mirroring `alembic_gatekeeper::validate_id`.
 
-private def isValidIdByte (b : UInt8) : Bool :=
+private def isAsciiAlphaNum (b : UInt8) : Bool :=
   (0x30 <= b && b <= 0x39) || -- '0'..'9'
   (0x41 <= b && b <= 0x5a) || -- 'A'..'Z'
-  (0x61 <= b && b <= 0x7a) || -- 'a'..'z'
-  b == 0x2d || b == 0x5f || b == 0x2e -- '-', '_', '.'
+  (0x61 <= b && b <= 0x7a)    -- 'a'..'z'
+
+private def isValidIdByte (b : UInt8) : Bool :=
+  isAsciiAlphaNum b || b == 0x2d || b == 0x5f || b == 0x2e -- '-', '_', '.'
 
 private def hasDotDot : List UInt8 → Bool
   | 0x2e :: 0x2e :: _ => true
@@ -90,12 +100,13 @@ private def hasDotDot : List UInt8 → Bool
   | [] => false
 
 def isValidId (id : String) : Bool :=
-  let bytes := id.toUTF8.toList
-  !bytes.isEmpty &&
-  bytes.length <= 128 &&
-  bytes.head? != some 0x2e &&
-  !hasDotDot bytes &&
-  bytes.all isValidIdByte
+  match id.toUTF8.toList with
+  | [] => false
+  | first :: rest =>
+    (first :: rest).length <= 64 &&
+    isAsciiAlphaNum first &&
+    !hasDotDot (first :: rest) &&
+    (first :: rest).all isValidIdByte
 
 -- Catalog lookup & update primitives
 
@@ -224,7 +235,9 @@ def stepSealRo (cat : Catalog) (branchId newSnapId : String) : StepOutcome × Ca
     match findBranch cat branchId with
     | none => (.errNotFound, cat)
     | some b =>
-      if b.frozen then
+      if b.attachedPid.isSome then
+        (.errBranchInUse, cat)
+      else if b.frozen then
         (.errPolicyViolation, cat)
       else if (findSnapshot cat newSnapId).isSome then
         (.errAlreadyExists, cat)
@@ -270,12 +283,17 @@ def stepCasHead (cat : Catalog) (vol expectedBase newSnap : String) : StepOutcom
           match validateCasCommit v expectedBase owning with
           | .ok =>
             if v.head != expectedBase then
-              let snaps' := updateSnapshot cat.snapshots newSnap (fun s => { s with retainedConflict := true })
+              let ownTainted := match owning with | some b => b.tainted | none => false
+              let snaps' := updateSnapshot cat.snapshots newSnap (fun s =>
+                { s with retainedConflict := true, tainted := s.tainted || ownTainted })
               let branches' := match owning with
                 | some b => removeBranch cat.branches b.id
                 | none => cat.branches
               (.errCasConflict, { cat with snapshots := snaps', branches := branches' })
             else
+              let ownTainted := match owning with | some b => b.tainted | none => false
+              let snaps' := updateSnapshot cat.snapshots newSnap (fun s =>
+                { s with tainted := s.tainted || ownTainted })
               let vols' := updateVolume cat.volumes vol (fun x =>
                 let nextLease := match owning with
                   | some b => if x.lease == .maint b.id then .none else x.lease
@@ -284,7 +302,7 @@ def stepCasHead (cat : Catalog) (vol expectedBase newSnap : String) : StepOutcom
               let branches' := match owning with
                 | some b => removeBranch cat.branches b.id
                 | none => cat.branches
-              (.ok, { cat with volumes := vols', branches := branches' })
+              (.ok, { volumes := vols', snapshots := snaps', branches := branches' })
           | err => (err, cat)
 
 def stepDiscardBranch (cat : Catalog) (branchId : String) : StepOutcome × Catalog :=
@@ -294,13 +312,68 @@ def stepDiscardBranch (cat : Catalog) (branchId : String) : StepOutcome × Catal
     match findBranch cat branchId with
     | none => (.errNotFound, cat)
     | some b =>
-      let branches' := removeBranch cat.branches branchId
-      let snaps' := match b.sealedSnap with
-        | some sid => if !isHead cat sid then removeSnapshot cat.snapshots sid else cat.snapshots
-        | none => cat.snapshots
-      let vols' := updateVolume cat.volumes b.volume (fun x =>
-        if x.lease == .maint branchId then { x with lease := .none } else x)
-      (.ok, { volumes := vols', snapshots := snaps', branches := branches' })
+      if b.attachedPid.isSome then
+        (.errBranchInUse, cat)
+      else
+        let branches' := removeBranch cat.branches branchId
+        let snaps' := match b.sealedSnap with
+          | some sid => if !isHead cat sid then removeSnapshot cat.snapshots sid else cat.snapshots
+          | none => cat.snapshots
+        let vols' := updateVolume cat.volumes b.volume (fun x =>
+          if x.lease == .maint branchId then { x with lease := .none } else x)
+        (.ok, { volumes := vols', snapshots := snaps', branches := branches' })
+
+def stepAttachBranch (cat : Catalog) (branchId : String) (pid : Nat) : StepOutcome × Catalog :=
+  if !isValidId branchId then
+    (.errInvalidId, cat)
+  else if pid == 0 then
+    (.errPolicyViolation, cat)
+  else
+    match findBranch cat branchId with
+    | none => (.errNotFound, cat)
+    | some b =>
+      if b.frozen then
+        (.errPolicyViolation, cat)
+      else if b.attachedPid.isSome then
+        (.errBranchInUse, cat)
+      else
+        (.ok, { cat with branches := updateBranch cat.branches branchId (fun x => { x with attachedPid := some pid }) })
+
+def stepDetachBranch (cat : Catalog) (branchId : String) : StepOutcome × Catalog :=
+  if !isValidId branchId then
+    (.errInvalidId, cat)
+  else
+    match findBranch cat branchId with
+    | none => (.errNotFound, cat)
+    | some _ =>
+      (.ok, { cat with branches := updateBranch cat.branches branchId (fun x => { x with attachedPid := none }) })
+
+def stepSetBranchTainted (cat : Catalog) (branchId : String) (tainted : Bool) : StepOutcome × Catalog :=
+  if !isValidId branchId then
+    (.errInvalidId, cat)
+  else
+    match findBranch cat branchId with
+    | none => (.errNotFound, cat)
+    | some _ =>
+      (.ok, { cat with branches := updateBranch cat.branches branchId (fun x => { x with tainted := tainted }) })
+
+def stepRewindVolume (cat : Catalog) (vol snapshotId : String) : StepOutcome × Catalog :=
+  if !isValidId vol || !isValidId snapshotId then
+    (.errInvalidId, cat)
+  else
+    match findVolume cat vol with
+    | none => (.errNotFound, cat)
+    | some v =>
+      if v.lease != .none then
+        (.errLeaseConflict, cat)
+      else
+        match findSnapshot cat snapshotId with
+        | none => (.errNotFound, cat)
+        | some s =>
+          if s.volume != vol then
+            (.errPolicyViolation, cat)
+          else
+            (.ok, { cat with volumes := updateVolume cat.volumes vol (fun x => { x with head := snapshotId }) })
 
 def cleanupSnapOne (cat : Catalog) (acc : List Snapshot) (b : Branch) : List Snapshot :=
   match b.sealedSnap with
@@ -327,6 +400,10 @@ def step (cat : Catalog) : Step → StepOutcome × Catalog
   | .sealRo branchId newSnapId => stepSealRo cat branchId newSnapId
   | .casHead vol expectedBase newSnap => stepCasHead cat vol expectedBase newSnap
   | .discardBranch branchId => stepDiscardBranch cat branchId
+  | .attachBranch branchId pid => stepAttachBranch cat branchId pid
+  | .detachBranch branchId => stepDetachBranch cat branchId
+  | .setBranchTainted branchId tainted => stepSetBranchTainted cat branchId tainted
+  | .rewindVolume vol snapshotId => stepRewindVolume cat vol snapshotId
   | .cleanupUncommitted => stepCleanupUncommitted cat
 
 def runTrace (cat : Catalog) : List Step → List StepOutcome × Catalog
@@ -885,35 +962,37 @@ private theorem stepSealRo_preserves (cat : Catalog) (branchId newSnapId : Strin
       · exact hInv
       · split
         · exact hInv
-        · rename_i _ _ hSnapNone
-          have hSnapNone' : findSnapshot cat newSnapId = none := Option.not_isSome_iff_eq_none.mp hSnapNone
-          have hSnapFresh : newSnapId ∉ cat.snapshots.map Snapshot.id :=
-            find_none_not_mem_map Snapshot.id cat.snapshots newSnapId hSnapNone'
-          dsimp only
-          refine ⟨hInv.volUnique, ⟨hSnapFresh, hInv.snapUnique⟩, ?_,
-            hInv.branchableNoLease, ?_, ?_, ?_⟩
-          · dsimp only
-            rw [map_ids_updateBranch _ _ (fun x => { x with frozen := true, sealedSnap := some newSnapId }) (fun _ => rfl)]
-            exact hInv.branchUnique
-          · intro v hv bid hM
-            rcases hInv.maintLeaseHasBranch v hv bid hM with ⟨hEx, b, hb, hBid, hVol, hInt, hBase⟩
-            refine ⟨hEx, if b.id == branchId then { b with frozen := true, sealedSnap := some newSnapId } else b,
-              (mem_updateBranch_iff _ _ _ _).mpr ⟨b, hb, rfl⟩, ?_⟩
-            by_cases hEq : b.id = branchId
-            · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
-              exact ⟨hBid, hVol, hInt, hBase⟩
-            · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
-              exact ⟨hBid, hVol, hInt, hBase⟩
-          · intro w hw
-            rcases (mem_updateBranch_iff _ _ _ _).mp hw with ⟨b, hb, rfl⟩
-            by_cases hEq : b.id = branchId
-            · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
-              exact hInv.branchValid b hb
-            · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
-              exact hInv.branchValid b hb
-          · intro v hv
-            rcases hInv.headExists v hv with ⟨s, hs, hrest⟩
-            exact ⟨s, List.mem_cons_of_mem _ hs, hrest⟩
+        · split
+          · exact hInv
+          · rename_i _ _ _ hSnapNone
+            have hSnapNone' : findSnapshot cat newSnapId = none := Option.not_isSome_iff_eq_none.mp hSnapNone
+            have hSnapFresh : newSnapId ∉ cat.snapshots.map Snapshot.id :=
+              find_none_not_mem_map Snapshot.id cat.snapshots newSnapId hSnapNone'
+            dsimp only
+            refine ⟨hInv.volUnique, ⟨hSnapFresh, hInv.snapUnique⟩, ?_,
+              hInv.branchableNoLease, ?_, ?_, ?_⟩
+            · dsimp only
+              rw [map_ids_updateBranch _ _ (fun x => { x with frozen := true, sealedSnap := some newSnapId }) (fun _ => rfl)]
+              exact hInv.branchUnique
+            · intro v hv bid hM
+              rcases hInv.maintLeaseHasBranch v hv bid hM with ⟨hEx, b, hb, hBid, hVol, hInt, hBase⟩
+              refine ⟨hEx, if b.id == branchId then { b with frozen := true, sealedSnap := some newSnapId } else b,
+                (mem_updateBranch_iff _ _ _ _).mpr ⟨b, hb, rfl⟩, ?_⟩
+              by_cases hEq : b.id = branchId
+              · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
+                exact ⟨hBid, hVol, hInt, hBase⟩
+              · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
+                exact ⟨hBid, hVol, hInt, hBase⟩
+            · intro w hw
+              rcases (mem_updateBranch_iff _ _ _ _).mp hw with ⟨b, hb, rfl⟩
+              by_cases hEq : b.id = branchId
+              · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
+                exact hInv.branchValid b hb
+              · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
+                exact hInv.branchValid b hb
+            · intro v hv
+              rcases hInv.headExists v hv with ⟨s, hs, hrest⟩
+              exact ⟨s, List.mem_cons_of_mem _ hs, hrest⟩
 
 private theorem stepCasHead_preserves (cat : Catalog) (vol expectedBase newSnap : String)
     (hInv : ExclusivityInvariant cat) :
@@ -938,7 +1017,7 @@ private theorem stepCasHead_preserves (cat : Catalog) (vol expectedBase newSnap 
           have ⟨hv0Mem, hv0Name⟩ := find_some_mem_and_key Volume.name cat.volumes vol v0 hFindV
           have ⟨hs0Mem, hs0Id⟩ := find_some_mem_and_key Snapshot.id cat.snapshots newSnap snap0 hFindS
           cases hVal : validateCasCommit v0 expectedBase (findBranchBySealedSnap cat newSnap) with
-          | errInvalidId | errAlreadyExists | errNotFound | errPolicyViolation | errLeaseConflict | errCasConflict =>
+          | errInvalidId | errAlreadyExists | errNotFound | errPolicyViolation | errLeaseConflict | errBranchInUse | errCasConflict =>
             exact hInv
           | ok =>
             dsimp only
@@ -952,11 +1031,11 @@ private theorem stepCasHead_preserves (cat : Catalog) (vol expectedBase newSnap 
                 refine ⟨hInv.volUnique, ?_, hInv.branchUnique, hInv.branchableNoLease,
                   hInv.maintLeaseHasBranch, hInv.branchValid, ?_⟩
                 · dsimp only
-                  rw [map_ids_updateSnapshot _ _ (fun s => { s with retainedConflict := true }) (fun _ => rfl)]
+                  rw [map_ids_updateSnapshot _ _ (fun s => { s with retainedConflict := true, tainted := s.tainted || false }) (fun _ => rfl)]
                   exact hInv.snapUnique
                 · intro v hv
                   rcases hInv.headExists v hv with ⟨s, hs, hSid, hSvol⟩
-                  refine ⟨if s.id == newSnap then { s with retainedConflict := true } else s,
+                  refine ⟨if s.id == newSnap then { s with retainedConflict := true, tainted := s.tainted || false } else s,
                     (mem_updateSnapshot_iff _ _ _ _).mpr ⟨s, hs, rfl⟩, ?_⟩
                   by_cases hEq : s.id = newSnap
                   · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
@@ -991,7 +1070,7 @@ private theorem stepCasHead_preserves (cat : Catalog) (vol expectedBase newSnap 
                 refine ⟨hInv.volUnique, ?_, uniqueKeys_filter Branch.id _ _ hInv.branchUnique,
                   hInv.branchableNoLease, ?_, ?_, ?_⟩
                 · dsimp only
-                  rw [map_ids_updateSnapshot _ _ (fun s => { s with retainedConflict := true }) (fun _ => rfl)]
+                  rw [map_ids_updateSnapshot _ _ (fun s => { s with retainedConflict := true, tainted := s.tainted || b0.tainted }) (fun _ => rfl)]
                   exact hInv.snapUnique
                 · intro v hv bid hM
                   rcases hInv.maintLeaseHasBranch v hv bid hM with ⟨hEx, b, hb, hBid, hBvol, hBint, hBbase⟩
@@ -1005,7 +1084,7 @@ private theorem stepCasHead_preserves (cat : Catalog) (vol expectedBase newSnap 
                   exact hInv.branchValid b (List.mem_filter.mp hb).1
                 · intro v hv
                   rcases hInv.headExists v hv with ⟨s, hs, hSid, hSvol⟩
-                  refine ⟨if s.id == newSnap then { s with retainedConflict := true } else s,
+                  refine ⟨if s.id == newSnap then { s with retainedConflict := true, tainted := s.tainted || b0.tainted } else s,
                     (mem_updateSnapshot_iff _ _ _ _).mpr ⟨s, hs, rfl⟩, ?_⟩
                   by_cases hEq : s.id = newSnap
                   · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
@@ -1021,10 +1100,13 @@ private theorem stepCasHead_preserves (cat : Catalog) (vol expectedBase newSnap 
                   simp only [validateCasCommit] at hVal
                   cases hm : v0.mode <;> simp [hm] at hVal ⊢
                 have hv0LeaseNone : v0.lease = .none := hInv.branchableNoLease v0 hv0Mem hv0Branchable
-                refine ⟨?_, hInv.snapUnique, hInv.branchUnique, ?_, ?_, ?_, ?_⟩
+                refine ⟨?_, ?_, hInv.branchUnique, ?_, ?_, ?_, ?_⟩
                 · dsimp only
                   rw [map_names_updateVolume _ _ (fun x => { x with head := newSnap, lease := x.lease }) (fun _ => rfl)]
                   exact hInv.volUnique
+                · dsimp only
+                  rw [map_ids_updateSnapshot _ _ (fun s => { s with tainted := s.tainted || false }) (fun _ => rfl)]
+                  exact hInv.snapUnique
                 · intro w hw hBr
                   rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
                   by_cases hEq : v.name = vol
@@ -1057,9 +1139,16 @@ private theorem stepCasHead_preserves (cat : Catalog) (vol expectedBase newSnap 
                   rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
                   by_cases hEq : v.name = vol
                   · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
-                    exact ⟨snap0, hs0Mem, hs0Id, hSnapVol.trans hEq.symm⟩
+                    exact ⟨{ snap0 with tainted := snap0.tainted || false },
+                      (mem_updateSnapshot_iff _ _ _ _).mpr ⟨snap0, hs0Mem, by simp [hs0Id]⟩,
+                      hs0Id, hSnapVol.trans hEq.symm⟩
                   · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
-                    exact hInv.headExists v hv
+                    rcases hInv.headExists v hv with ⟨s, hs, hSid, hSvol⟩
+                    refine ⟨if s.id == newSnap then { s with tainted := s.tainted || false } else s,
+                      (mem_updateSnapshot_iff _ _ _ _).mpr ⟨s, hs, rfl⟩, ?_⟩
+                    by_cases hEqS : s.id = newSnap
+                    · simp only [beq_iff_eq.mpr hEqS, ↓reduceIte]; exact ⟨hSid, hSvol⟩
+                    · simp only [beq_false_of_ne hEqS, Bool.false_eq_true, ↓reduceIte]; exact ⟨hSid, hSvol⟩
               | some b0 =>
                 dsimp only
                 have hb0Mem : b0 ∈ cat.branches := List.mem_of_find?_eq_some hOwn
@@ -1089,11 +1178,14 @@ private theorem stepCasHead_preserves (cat : Catalog) (vol expectedBase newSnap 
                           · exact hl
                           · simp [hl] at hVal
                         exact ⟨rfl, rfl, hEqLease, hb0Vol⟩
-                refine ⟨?_, hInv.snapUnique, uniqueKeys_filter Branch.id _ _ hInv.branchUnique, ?_, ?_, ?_, ?_⟩
+                refine ⟨?_, ?_, uniqueKeys_filter Branch.id _ _ hInv.branchUnique, ?_, ?_, ?_, ?_⟩
                 · dsimp only
                   rw [map_names_updateVolume _ _ (fun x =>
                     { x with head := newSnap, lease := if x.lease == .maint b0.id then .none else x.lease }) (fun _ => rfl)]
                   exact hInv.volUnique
+                · dsimp only
+                  rw [map_ids_updateSnapshot _ _ (fun s => { s with tainted := s.tainted || b0.tainted }) (fun _ => rfl)]
+                  exact hInv.snapUnique
                 · intro w hw hBr
                   rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
                   by_cases hEq : v.name = vol
@@ -1145,9 +1237,16 @@ private theorem stepCasHead_preserves (cat : Catalog) (vol expectedBase newSnap 
                   rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
                   by_cases hEq : v.name = vol
                   · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
-                    exact ⟨snap0, hs0Mem, hs0Id, hSnapVol.trans hEq.symm⟩
+                    exact ⟨{ snap0 with tainted := snap0.tainted || b0.tainted },
+                      (mem_updateSnapshot_iff _ _ _ _).mpr ⟨snap0, hs0Mem, by simp [hs0Id]⟩,
+                      hs0Id, hSnapVol.trans hEq.symm⟩
                   · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
-                    exact hInv.headExists v hv
+                    rcases hInv.headExists v hv with ⟨s, hs, hSid, hSvol⟩
+                    refine ⟨if s.id == newSnap then { s with tainted := s.tainted || b0.tainted } else s,
+                      (mem_updateSnapshot_iff _ _ _ _).mpr ⟨s, hs, rfl⟩, ?_⟩
+                    by_cases hEqS : s.id = newSnap
+                    · simp only [beq_iff_eq.mpr hEqS, ↓reduceIte]; exact ⟨hSid, hSvol⟩
+                    · simp only [beq_false_of_ne hEqS, Bool.false_eq_true, ↓reduceIte]; exact ⟨hSid, hSvol⟩
 
 private theorem stepDiscardBranch_preserves (cat : Catalog) (branchId : String)
     (hInv : ExclusivityInvariant cat) :
@@ -1159,95 +1258,237 @@ private theorem stepDiscardBranch_preserves (cat : Catalog) (branchId : String)
     | none => exact hInv
     | some b0 =>
       dsimp only
-      have ⟨hb0Mem, hb0Id⟩ := find_some_mem_and_key Branch.id cat.branches branchId b0 hFindB
-      refine ⟨?_, ?_, uniqueKeys_filter Branch.id _ _ hInv.branchUnique, ?_, ?_, ?_, ?_⟩
-      · dsimp only
-        rw [map_names_updateVolume _ _ (fun x =>
-          if x.lease == .maint branchId then { x with lease := .none } else x) (fun v => by split <;> rfl)]
-        exact hInv.volUnique
-      · cases b0.sealedSnap with
-        | none => exact hInv.snapUnique
-        | some sid =>
-          dsimp only
-          split
-          · exact uniqueKeys_filter Snapshot.id _ _ hInv.snapUnique
-          · exact hInv.snapUnique
-      · intro w hw hBr
-        rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
-        by_cases hEq : v.name = b0.volume
-        · simp only [beq_iff_eq.mpr hEq, ↓reduceIte] at hBr ⊢
-          by_cases hL : v.lease = .maint branchId
-          · simp [hL]
-          · simp only [beq_false_of_ne hL, Bool.false_eq_true, ↓reduceIte] at hBr ⊢
+      split
+      · exact hInv
+      · have ⟨hb0Mem, hb0Id⟩ := find_some_mem_and_key Branch.id cat.branches branchId b0 hFindB
+        refine ⟨?_, ?_, uniqueKeys_filter Branch.id _ _ hInv.branchUnique, ?_, ?_, ?_, ?_⟩
+        · dsimp only
+          rw [map_names_updateVolume _ _ (fun x =>
+            if x.lease == .maint branchId then { x with lease := .none } else x) (fun v => by split <;> rfl)]
+          exact hInv.volUnique
+        · cases b0.sealedSnap with
+          | none => exact hInv.snapUnique
+          | some sid =>
+            dsimp only
+            split
+            · exact uniqueKeys_filter Snapshot.id _ _ hInv.snapUnique
+            · exact hInv.snapUnique
+        · intro w hw hBr
+          rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
+          by_cases hEq : v.name = b0.volume
+          · simp only [beq_iff_eq.mpr hEq, ↓reduceIte] at hBr ⊢
+            by_cases hL : v.lease = .maint branchId
+            · simp [hL]
+            · simp only [beq_false_of_ne hL, Bool.false_eq_true, ↓reduceIte] at hBr ⊢
+              exact hInv.branchableNoLease v hv hBr
+          · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte] at hBr ⊢
             exact hInv.branchableNoLease v hv hBr
-        · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte] at hBr ⊢
-          exact hInv.branchableNoLease v hv hBr
-      · intro w hw bid hM
-        rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
-        by_cases hEq : v.name = b0.volume
-        · simp only [beq_iff_eq.mpr hEq, ↓reduceIte] at hM ⊢
-          by_cases hL : v.lease = .maint branchId
-          · simp [hL] at hM
-          · simp only [beq_false_of_ne hL, Bool.false_eq_true, ↓reduceIte] at hM ⊢
+        · intro w hw bid hM
+          rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
+          by_cases hEq : v.name = b0.volume
+          · simp only [beq_iff_eq.mpr hEq, ↓reduceIte] at hM ⊢
+            by_cases hL : v.lease = .maint branchId
+            · simp [hL] at hM
+            · simp only [beq_false_of_ne hL, Bool.false_eq_true, ↓reduceIte] at hM ⊢
+              rcases hInv.maintLeaseHasBranch v hv bid hM with ⟨hEx, b, hb, hBid, hBvol, hBint, hBbase⟩
+              have hbNe : b.id ≠ branchId := by
+                intro hEqId
+                rw [hBid] at hEqId
+                rw [hEqId] at hM
+                exact hL hM
+              exact ⟨hEx, b, List.mem_filter.mpr ⟨hb, bne_iff_ne.mpr hbNe⟩, hBid, hBvol, hBint, hBbase⟩
+          · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte] at hM ⊢
             rcases hInv.maintLeaseHasBranch v hv bid hM with ⟨hEx, b, hb, hBid, hBvol, hBint, hBbase⟩
             have hbNe : b.id ≠ branchId := by
               intro hEqId
-              rw [hBid] at hEqId
-              rw [hEqId] at hM
-              exact hL hM
+              have hSameB := uniqueKeys_unique_elem (·.id) cat.branches hInv.branchUnique hb hb0Mem (hEqId.trans hb0Id.symm)
+              subst hSameB
+              exact hEq hBvol.symm
             exact ⟨hEx, b, List.mem_filter.mpr ⟨hb, bne_iff_ne.mpr hbNe⟩, hBid, hBvol, hBint, hBbase⟩
-        · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte] at hM ⊢
-          rcases hInv.maintLeaseHasBranch v hv bid hM with ⟨hEx, b, hb, hBid, hBvol, hBint, hBbase⟩
-          have hbNe : b.id ≠ branchId := by
-            intro hEqId
-            have hSameB := uniqueKeys_unique_elem (·.id) cat.branches hInv.branchUnique hb hb0Mem (hEqId.trans hb0Id.symm)
-            subst hSameB
-            exact hEq hBvol.symm
-          exact ⟨hEx, b, List.mem_filter.mpr ⟨hb, bne_iff_ne.mpr hbNe⟩, hBid, hBvol, hBint, hBbase⟩
-      · intro b hb
-        have ⟨hbOrig, hbNe⟩ := List.mem_filter.mp hb
-        have hbNe' : b.id ≠ branchId := bne_iff_ne.mp hbNe
-        rcases hInv.branchValid b hbOrig with ⟨v, hv, hvName, hCom, hMaint⟩
-        by_cases hEq : v.name = b0.volume
-        · refine ⟨if v.lease == .maint branchId then { v with lease := .none } else v,
-            (mem_updateVolume_iff _ _ _ _).mpr ⟨v, hv, by simp [hEq]⟩, ?_, ?_, ?_⟩
-          · split <;> exact hvName
-          · intro hc; split <;> exact hCom hc
-          · intro hm
-            have ⟨hEx, hML, hBase⟩ := hMaint hm
-            have hNotB0 : v.lease ≠ .maint branchId := by
-              rw [hML]
-              intro hEqL
-              injection hEqL with hIdEq
-              exact hbNe' hIdEq
-            simp only [beq_false_of_ne hNotB0, Bool.false_eq_true, ↓reduceIte]
-            exact ⟨hEx, hML, hBase⟩
-        · refine ⟨v, (mem_updateVolume_iff _ _ _ _).mpr ⟨v, hv, by simp [beq_false_of_ne hEq]⟩,
-            hvName, hCom, hMaint⟩
-      · intro w hw
-        rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
-        have hHeadEq : (if v.name == b0.volume then
-            if v.lease == .maint branchId then { v with lease := .none } else v
-          else v).head = v.head ∧
-          (if v.name == b0.volume then
-            if v.lease == .maint branchId then { v with lease := .none } else v
-          else v).name = v.name := by
-          split
-          · split <;> exact ⟨rfl, rfl⟩
-          · exact ⟨rfl, rfl⟩
-        rw [hHeadEq.1, hHeadEq.2]
-        rcases hInv.headExists v hv with ⟨s, hs, hSid, hSvol⟩
-        cases b0.sealedSnap with
-        | none => exact ⟨s, hs, hSid, hSvol⟩
-        | some sid =>
+        · intro b hb
+          have ⟨hbOrig, hbNe⟩ := List.mem_filter.mp hb
+          have hbNe' : b.id ≠ branchId := bne_iff_ne.mp hbNe
+          rcases hInv.branchValid b hbOrig with ⟨v, hv, hvName, hCom, hMaint⟩
+          by_cases hEq : v.name = b0.volume
+          · refine ⟨if v.lease == .maint branchId then { v with lease := .none } else v,
+              (mem_updateVolume_iff _ _ _ _).mpr ⟨v, hv, by simp [hEq]⟩, ?_, ?_, ?_⟩
+            · split <;> exact hvName
+            · intro hc; split <;> exact hCom hc
+            · intro hm
+              have ⟨hEx, hML, hBase⟩ := hMaint hm
+              have hNotB0 : v.lease ≠ .maint branchId := by
+                rw [hML]
+                intro hEqL
+                injection hEqL with hIdEq
+                exact hbNe' hIdEq
+              simp only [beq_false_of_ne hNotB0, Bool.false_eq_true, ↓reduceIte]
+              exact ⟨hEx, hML, hBase⟩
+          · refine ⟨v, (mem_updateVolume_iff _ _ _ _).mpr ⟨v, hv, by simp [beq_false_of_ne hEq]⟩,
+              hvName, hCom, hMaint⟩
+        · intro w hw
+          rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
+          have hHeadEq : (if v.name == b0.volume then
+              if v.lease == .maint branchId then { v with lease := .none } else v
+            else v).head = v.head ∧
+            (if v.name == b0.volume then
+              if v.lease == .maint branchId then { v with lease := .none } else v
+            else v).name = v.name := by
+            split
+            · split <;> exact ⟨rfl, rfl⟩
+            · exact ⟨rfl, rfl⟩
+          rw [hHeadEq.1, hHeadEq.2]
+          rcases hInv.headExists v hv with ⟨s, hs, hSid, hSvol⟩
+          cases b0.sealedSnap with
+          | none => exact ⟨s, hs, hSid, hSvol⟩
+          | some sid =>
+            dsimp only
+            split
+            · rename_i hNotHead
+              have hNotHead' : isHead cat sid = false := Bool.eq_false_iff.mpr (by
+                intro h; simp [h] at hNotHead)
+              have hNe : s.id ≠ sid := hSid ▸ isHead_false_ne cat sid hNotHead' v hv
+              exact ⟨s, List.mem_filter.mpr ⟨hs, bne_iff_ne.mpr hNe⟩, hSid, hSvol⟩
+            · exact ⟨s, hs, hSid, hSvol⟩
+
+private theorem stepUpdateBranchMeta_preserves (cat : Catalog) (branchId : String) (f : Branch → Branch)
+    (hId : ∀ b, (f b).id = b.id)
+    (hVol : ∀ b, (f b).volume = b.volume)
+    (hBase : ∀ b, (f b).base = b.base)
+    (hIntent : ∀ b, (f b).intent = b.intent)
+    (hInv : ExclusivityInvariant cat) :
+    ExclusivityInvariant { cat with branches := updateBranch cat.branches branchId f } := by
+  refine ⟨hInv.volUnique, hInv.snapUnique, ?_, hInv.branchableNoLease, ?_, ?_, hInv.headExists⟩
+  · rw [map_ids_updateBranch _ _ f hId]
+    exact hInv.branchUnique
+  · intro v hv bid hM
+    rcases hInv.maintLeaseHasBranch v hv bid hM with ⟨hEx, b, hb, hBid, hbVol, hbInt, hbBase⟩
+    refine ⟨hEx, if b.id == branchId then f b else b,
+      (mem_updateBranch_iff _ _ _ _).mpr ⟨b, hb, rfl⟩, ?_⟩
+    by_cases hEq : b.id = branchId
+    · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
+      exact ⟨(hId b).trans hBid, (hVol b).trans hbVol, (hIntent b).trans hbInt, (hBase b).trans hbBase⟩
+    · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨hBid, hbVol, hbInt, hbBase⟩
+  · intro w hw
+    rcases (mem_updateBranch_iff _ _ _ _).mp hw with ⟨b, hb, rfl⟩
+    by_cases hEq : b.id = branchId
+    · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
+      rw [hVol b, hIntent b, hId b, hBase b]
+      exact hInv.branchValid b hb
+    · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
+      exact hInv.branchValid b hb
+
+private theorem stepAttachBranch_preserves (cat : Catalog) (branchId : String) (pid : Nat)
+    (hInv : ExclusivityInvariant cat) :
+    ExclusivityInvariant (stepAttachBranch cat branchId pid).2 := by
+  unfold stepAttachBranch
+  split
+  · exact hInv
+  · split
+    · exact hInv
+    · cases findBranch cat branchId with
+      | none => exact hInv
+      | some b =>
+        dsimp only
+        split
+        · exact hInv
+        · split
+          · exact hInv
+          · exact stepUpdateBranchMeta_preserves cat branchId
+              (fun x => { x with attachedPid := some pid })
+              (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) hInv
+
+private theorem stepDetachBranch_preserves (cat : Catalog) (branchId : String)
+    (hInv : ExclusivityInvariant cat) :
+    ExclusivityInvariant (stepDetachBranch cat branchId).2 := by
+  unfold stepDetachBranch
+  split
+  · exact hInv
+  · cases findBranch cat branchId with
+    | none => exact hInv
+    | some _ =>
+      exact stepUpdateBranchMeta_preserves cat branchId
+        (fun x => { x with attachedPid := none })
+        (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) hInv
+
+private theorem stepSetBranchTainted_preserves (cat : Catalog) (branchId : String) (tainted : Bool)
+    (hInv : ExclusivityInvariant cat) :
+    ExclusivityInvariant (stepSetBranchTainted cat branchId tainted).2 := by
+  unfold stepSetBranchTainted
+  split
+  · exact hInv
+  · cases findBranch cat branchId with
+    | none => exact hInv
+    | some _ =>
+      exact stepUpdateBranchMeta_preserves cat branchId
+        (fun x => { x with tainted := tainted })
+        (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) hInv
+
+private theorem stepRewindVolume_preserves (cat : Catalog) (vol snapshotId : String)
+    (hInv : ExclusivityInvariant cat) :
+    ExclusivityInvariant (stepRewindVolume cat vol snapshotId).2 := by
+  unfold stepRewindVolume
+  split
+  · exact hInv
+  · cases hFindV : findVolume cat vol with
+    | none => exact hInv
+    | some v0 =>
+      dsimp only
+      split
+      · exact hInv
+      · rename_i hLeaseNotNe
+        have hv0Lease : v0.lease = .none := by
+          have : (v0.lease != .none) = false := Bool.eq_false_iff.mpr hLeaseNotNe
+          simpa [bne_eq_false_iff_eq] using this
+        have ⟨hv0Mem, hv0Name⟩ := find_some_mem_and_key Volume.name cat.volumes vol v0 hFindV
+        cases hFindS : findSnapshot cat snapshotId with
+        | none => exact hInv
+        | some s0 =>
           dsimp only
           split
-          · rename_i hNotHead
-            have hNotHead' : isHead cat sid = false := Bool.eq_false_iff.mpr (by
-              intro h; simp [h] at hNotHead)
-            have hNe : s.id ≠ sid := hSid ▸ isHead_false_ne cat sid hNotHead' v hv
-            exact ⟨s, List.mem_filter.mpr ⟨hs, bne_iff_ne.mpr hNe⟩, hSid, hSvol⟩
-          · exact ⟨s, hs, hSid, hSvol⟩
+          · exact hInv
+          · rename_i hSnapVolNotNe
+            have hs0Vol : s0.volume = vol := by
+              have : (s0.volume != vol) = false := Bool.eq_false_iff.mpr hSnapVolNotNe
+              simpa [bne_eq_false_iff_eq] using this
+            have ⟨hs0Mem, hs0Id⟩ := find_some_mem_and_key Snapshot.id cat.snapshots snapshotId s0 hFindS
+            refine ⟨?_, hInv.snapUnique, hInv.branchUnique, ?_, ?_, ?_, ?_⟩
+            · dsimp only
+              rw [map_names_updateVolume _ _ (fun x => { x with head := snapshotId }) (fun _ => rfl)]
+              exact hInv.volUnique
+            · intro w hw hBr
+              rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
+              by_cases hEq : v.name = vol
+              · simp only [beq_iff_eq.mpr hEq, ↓reduceIte] at hBr ⊢
+                exact hInv.branchableNoLease v hv hBr
+              · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte] at hBr ⊢
+                exact hInv.branchableNoLease v hv hBr
+            · intro w hw bid hM
+              rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
+              by_cases hEq : v.name = vol
+              · have hSame := uniqueKeys_unique_elem Volume.name cat.volumes hInv.volUnique hv hv0Mem (hEq.trans hv0Name.symm)
+                subst hSame
+                simp [hEq, hv0Lease] at hM
+              · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte] at hM ⊢
+                exact hInv.maintLeaseHasBranch v hv bid hM
+            · intro b hb
+              rcases hInv.branchValid b hb with ⟨v, hv, hvName, hCom, hMaint⟩
+              by_cases hEq : v.name = vol
+              · have hSame := uniqueKeys_unique_elem Volume.name cat.volumes hInv.volUnique hv hv0Mem (hEq.trans hv0Name.symm)
+                subst hSame
+                refine ⟨{ v with head := snapshotId }, (mem_updateVolume_iff _ _ _ _).mpr ⟨v, hv, by simp [hEq]⟩, hvName, hCom, ?_⟩
+                intro hbM
+                have hL := (hMaint hbM).2.1
+                rw [hv0Lease] at hL
+                cases hL
+              · refine ⟨v, (mem_updateVolume_iff _ _ _ _).mpr ⟨v, hv, by simp [beq_false_of_ne hEq]⟩, hvName, hCom, hMaint⟩
+            · intro w hw
+              rcases (mem_updateVolume_iff _ _ _ _).mp hw with ⟨v, hv, rfl⟩
+              by_cases hEq : v.name = vol
+              · simp only [beq_iff_eq.mpr hEq, ↓reduceIte]
+                exact ⟨s0, hs0Mem, hs0Id, hs0Vol.trans hEq.symm⟩
+              · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
+                exact hInv.headExists v hv
 
 private theorem stepCleanupUncommitted_preserves (cat : Catalog)
     (hInv : ExclusivityInvariant cat) :
@@ -1302,6 +1543,10 @@ theorem exclusivity_preserved_step (cat : Catalog) (s : Step)
   | sealRo branchId newSnapId => exact stepSealRo_preserves cat branchId newSnapId hInv
   | casHead vol expectedBase newSnap => exact stepCasHead_preserves cat vol expectedBase newSnap hInv
   | discardBranch branchId => exact stepDiscardBranch_preserves cat branchId hInv
+  | attachBranch branchId pid => exact stepAttachBranch_preserves cat branchId pid hInv
+  | detachBranch branchId => exact stepDetachBranch_preserves cat branchId hInv
+  | setBranchTainted branchId tainted => exact stepSetBranchTainted_preserves cat branchId tainted hInv
+  | rewindVolume vol snapshotId => exact stepRewindVolume_preserves cat vol snapshotId hInv
   | cleanupUncommitted => exact stepCleanupUncommitted_preserves cat hInv
 
 /-- Multi-step trace soundness (§4 Invariants #3 & #4): by induction over arbitrary finite command
@@ -1441,7 +1686,7 @@ theorem cas_rejects_divergent_head
     Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
     hFindV, hFindS, hSnapVolBne, hCasOk, hDivBne]
   refine ⟨trivial, hv, ?_⟩
-  exact ⟨{ snap with retainedConflict := true },
+  exact ⟨{ snap with retainedConflict := true, tainted := snap.tainted || match findBranchBySealedSnap cat snap.id with | some b => b.tainted | none => false },
     (mem_updateSnapshot_iff _ _ _ _).mpr ⟨snap, hs, by simp⟩, rfl, rfl⟩
 
 end Alembic.StateMachine

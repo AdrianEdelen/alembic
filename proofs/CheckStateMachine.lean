@@ -56,6 +56,17 @@ private def parseStep (j : Json) : Except String Step := do
                    (← asString (← getReqField fields "new_snap")))
   | "discard" =>
     pure (.discardBranch (← asString (← getReqField fields "branch_id")))
+  | "attach" =>
+    pure (.attachBranch (← asString (← getReqField fields "branch_id"))
+                        (← asNat (← getReqField fields "pid")))
+  | "detach" =>
+    pure (.detachBranch (← asString (← getReqField fields "branch_id")))
+  | "set_tainted" =>
+    pure (.setBranchTainted (← asString (← getReqField fields "branch_id"))
+                            (← asBool (← getReqField fields "tainted")))
+  | "rewind" =>
+    pure (.rewindVolume (← asString (← getReqField fields "vol"))
+                        (← asString (← getReqField fields "snapshot_id")))
   | "cleanup" => pure .cleanupUncommitted
   | other => throw s!"unknown StateMachine op '{other}'"
 
@@ -71,6 +82,7 @@ private def outcomeStr : StepOutcome → String
   | .errNotFound => "err:not_found"
   | .errPolicyViolation => "err:policy_violation"
   | .errLeaseConflict => "err:lease_conflict"
+  | .errBranchInUse => "err:branch_in_use"
   | .errCasConflict => "err:cas_conflict"
 
 private def modeStr : VolumeMode → String
@@ -96,10 +108,11 @@ private def formatCatalog (cat : Catalog) : String :=
   let snaps := cat.snapshots.toArray.qsort (fun a b => a.id < b.id) |>.toList
   let branches := cat.branches.toArray.qsort (fun a b => a.id < b.id) |>.toList
   let volStrs := vols.map (fun v => s!"{v.name}:{modeStr v.mode}:{v.head}:{leaseStr v.lease}")
-  let snapStrs := snaps.map (fun s => s!"{s.id}:{s.volume}:{boolStr s.retainedConflict}")
+  let snapStrs := snaps.map (fun s => s!"{s.id}:{s.volume}:{boolStr s.retainedConflict}:{boolStr s.tainted}")
   let brStrs := branches.map (fun b =>
     let sealed := match b.sealedSnap with | some sid => sid | none => "none"
-    s!"{b.id}:{b.volume}:{intentStr b.intent}:{boolStr b.frozen}:{sealed}")
+    let pidStr := match b.attachedPid with | some p => toString p | none => "none"
+    s!"{b.id}:{b.volume}:{intentStr b.intent}:{boolStr b.frozen}:{sealed}:{boolStr b.tainted}:{pidStr}")
   s!"vols=[{String.intercalate "," volStrs}] " ++
   s!"snaps=[{String.intercalate "," snapStrs}] " ++
   s!"branches=[{String.intercalate "," brStrs}]"

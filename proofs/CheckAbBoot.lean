@@ -21,6 +21,7 @@ private inductive TraceStep where
   | stage (gen : GenerationMeta) (tries : Nat)
   | select
   | confirm (slot : Slot)
+  | rollbackPending
   deriving Repr
 
 private def parseSlot (j : Json) : Except String Slot := do
@@ -50,6 +51,7 @@ private def parseStep (j : Json) : Except String TraceStep := do
                  (← asNat (← getReqField fields "tries")))
   | "select" => pure .select
   | "confirm" => pure (.confirm (← parseSlot (← getReqField fields "slot")))
+  | "rollback_pending" => pure .rollbackPending
   | other => throw s!"unknown AbBoot op '{other}'"
 
 private def parseTrace (j : Json) : Except String (List TraceStep) := do
@@ -144,6 +146,13 @@ private def runTraceSteps (steps : List TraceStep) : String :=
       | some s =>
         match confirmBoot s slot with
         | some s' => ("ok" :: acc, some s')
+        | none => ("err" :: acc, cur)
+      | none => ("err" :: acc, cur)
+    | .rollbackPending =>
+      match cur with
+      | some s =>
+        match rollbackPending s with
+        | some (s', dec) => (formatDecision dec :: acc, some s')
         | none => ("err" :: acc, cur)
       | none => ("err" :: acc, cur)
   ) ([], none)

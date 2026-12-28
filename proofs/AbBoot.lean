@@ -114,6 +114,18 @@ def confirmBoot (s : BootState) (bootedSlot : Slot) : Option BootState :=
   else
     none
 
+/-- Mirror of `BootState::rollback_pending`: clears any pending trial update and rolls back to
+    `activeSlot` without mutating `activeSlot` or `minSecurityVersion`. -/
+def rollbackPending (s : BootState) : Option (BootState × BootDecision) :=
+  match s.slotGen s.activeSlot with
+  | none => none
+  | some activeGen =>
+    match s.pendingSlot with
+    | none => some (s, .confirmed s.activeSlot activeGen)
+    | some failedSlot =>
+      let next := { s with pendingSlot := none, remainingTries := 0, lastRollbackFrom := some failedSlot }
+      some (next, .rolledBack s.activeSlot activeGen failedSlot)
+
 /-- Helper lemma: writing to the inactive slot (`s.activeSlot.other`) leaves the generation in
     `s.activeSlot` unchanged. -/
 theorem slotGen_setSlotGen_other (s : BootState) (g : Option GenerationMeta) :
@@ -353,5 +365,31 @@ theorem stageUpdate_preserves_min_security_version
     subst hEq
     cases hSlot : s.activeSlot <;> simp [BootState.setSlotGen, Slot.other, hSlot]
   · contradiction
+
+/-- `rollbackPending` preserves `WellFormed`, leaves `activeSlot` and `minSecurityVersion`
+    unchanged, and clears `pendingSlot` and `remainingTries` whenever a trial was active. -/
+theorem rollbackPending_preserves_invariants
+    (s s' : BootState) (d : BootDecision)
+    (hRb : rollbackPending s = some (s', d)) :
+    WellFormed s' ∧
+    s'.activeSlot = s.activeSlot ∧
+    s'.minSecurityVersion = s.minSecurityVersion ∧
+    s'.pendingSlot = none ∧
+    s'.remainingTries = (match s.pendingSlot with | none => s.remainingTries | some _ => 0) := by
+  unfold rollbackPending at hRb
+  cases hActive : s.slotGen s.activeSlot with
+  | none => simp [hActive] at hRb
+  | some activeGen =>
+    simp only [hActive] at hRb
+    cases hPend : s.pendingSlot with
+    | none =>
+      simp only [hPend, Option.some.injEq, Prod.mk.injEq] at hRb
+      rcases hRb with ⟨rfl, _⟩
+      exact ⟨⟨activeGen, hActive⟩, rfl, rfl, hPend, rfl⟩
+    | some failedSlot =>
+      simp only [hPend, Option.some.injEq, Prod.mk.injEq] at hRb
+      rcases hRb with ⟨rfl, _⟩
+      refine ⟨⟨activeGen, ?_⟩, rfl, rfl, rfl, rfl⟩
+      cases hA : s.activeSlot <;> simpa [BootState.slotGen, hA] using hActive
 
 end Alembic.AbBoot

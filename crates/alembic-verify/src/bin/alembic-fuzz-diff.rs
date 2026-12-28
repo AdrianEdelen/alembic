@@ -695,6 +695,7 @@ enum AbFuzzStep {
     Confirm {
         slot: Slot,
     },
+    RollbackPending,
 }
 
 #[derive(Serialize)]
@@ -810,10 +811,11 @@ fn gen_ab_trace(rng: &mut XorShift64) -> AbFuzzTrace {
                 });
             }
             4..=6 => steps.push(AbFuzzStep::Select),
-            7..=8 => {
+            7 => {
                 let slot = if rng.coin() { Slot::A } else { Slot::B };
                 steps.push(AbFuzzStep::Confirm { slot });
             }
+            8 => steps.push(AbFuzzStep::RollbackPending),
             _ => {
                 version += 1;
                 baseline_sv = rng.pick(6) as u64;
@@ -913,6 +915,44 @@ fn eval_ab_trace_rust(trace: &AbFuzzTrace) -> Result<String, String> {
                         Ok(next) => {
                             cur = Some(next);
                             outcomes.push("ok".to_owned());
+                        }
+                        Err(_) => outcomes.push("err".to_owned()),
+                    }
+                } else {
+                    outcomes.push("err".to_owned());
+                }
+            }
+            AbFuzzStep::RollbackPending => {
+                if let Some(ref s) = cur {
+                    match s.rollback_pending() {
+                        Ok((next, dec)) => {
+                            let tag = match dec {
+                                BootDecision::Confirmed { slot, generation } => format!(
+                                    "confirmed:{}:{}:{}",
+                                    slot.as_str(),
+                                    generation.id,
+                                    generation.version
+                                ),
+                                BootDecision::Trial { slot, generation } => format!(
+                                    "trial:{}:{}:{}",
+                                    slot.as_str(),
+                                    generation.id,
+                                    generation.version
+                                ),
+                                BootDecision::RolledBack {
+                                    slot,
+                                    generation,
+                                    failed_slot,
+                                } => format!(
+                                    "rolled_back:{}:{}:{}:{}",
+                                    slot.as_str(),
+                                    generation.id,
+                                    generation.version,
+                                    failed_slot.as_str()
+                                ),
+                            };
+                            cur = Some(next);
+                            outcomes.push(tag);
                         }
                         Err(_) => outcomes.push("err".to_owned()),
                     }
@@ -1044,6 +1084,21 @@ enum StateFuzzStep {
     Discard {
         branch_id: String,
     },
+    Attach {
+        branch_id: String,
+        pid: u32,
+    },
+    Detach {
+        branch_id: String,
+    },
+    SetTainted {
+        branch_id: String,
+        tainted: bool,
+    },
+    Rewind {
+        vol: String,
+        snapshot_id: String,
+    },
     Cleanup,
 }
 
@@ -1085,9 +1140,9 @@ fn gen_state_trace(rng: &mut XorShift64) -> StateFuzzTrace {
         },
     });
 
-    let len = 16 + rng.pick(13);
+    let len = 18 + rng.pick(13);
     for _ in 0..len {
-        match rng.pick(18) {
+        match rng.pick(24) {
             0 => {
                 let name = if rng.pick(6) == 0 {
                     "..bad".into()
@@ -1189,6 +1244,45 @@ fn gen_state_trace(rng: &mut XorShift64) -> StateFuzzTrace {
                 };
                 steps.push(StateFuzzStep::Discard { branch_id });
             }
+            17..=18 => {
+                let branch_id = if known_branches.is_empty() {
+                    "b-missing".into()
+                } else {
+                    known_branches[rng.pick(known_branches.len())].2.clone()
+                };
+                steps.push(StateFuzzStep::Attach {
+                    branch_id,
+                    pid: std::process::id(),
+                });
+            }
+            19 => {
+                let branch_id = if known_branches.is_empty() {
+                    "b-missing".into()
+                } else {
+                    known_branches[rng.pick(known_branches.len())].2.clone()
+                };
+                steps.push(StateFuzzStep::Detach { branch_id });
+            }
+            20..=21 => {
+                let branch_id = if known_branches.is_empty() {
+                    "b-missing".into()
+                } else {
+                    known_branches[rng.pick(known_branches.len())].2.clone()
+                };
+                steps.push(StateFuzzStep::SetTainted {
+                    branch_id,
+                    tainted: rng.coin(),
+                });
+            }
+            22 => {
+                let vol = vol_names[rng.pick(vol_names.len())].to_string();
+                let snapshot_id = if rng.coin() {
+                    format!("{vol}-s0")
+                } else {
+                    known_snaps[rng.pick(known_snaps.len())].clone()
+                };
+                steps.push(StateFuzzStep::Rewind { vol, snapshot_id });
+            }
             _ => steps.push(StateFuzzStep::Cleanup),
         }
     }
@@ -1203,6 +1297,7 @@ fn outcome_tag<T>(res: StateResult<T>) -> Result<&'static str, String> {
         Err(StateError::NotFound(_)) => Ok("err:not_found"),
         Err(StateError::PolicyViolation(_)) => Ok("err:policy_violation"),
         Err(StateError::LeaseConflict { .. }) => Ok("err:lease_conflict"),
+        Err(StateError::BranchInUse { .. }) => Ok("err:branch_in_use"),
         Err(StateError::CasConflict(_)) => Ok("err:cas_conflict"),
         Err(other) => Err(format!("unexpected storage/io error: {other}")),
     }
@@ -1260,6 +1355,16 @@ fn eval_state_trace_rust(trace: &StateFuzzTrace, trace_dir: &Path) -> Result<Str
                 new_snap,
             } => outcome_tag(mgr.cas_head(vol, expected_base, new_snap))?,
             StateFuzzStep::Discard { branch_id } => outcome_tag(mgr.discard_branch(branch_id))?,
+            StateFuzzStep::Attach { branch_id, pid } => {
+                outcome_tag(mgr.attach_branch(branch_id, *pid))?
+            }
+            StateFuzzStep::Detach { branch_id } => outcome_tag(mgr.detach_branch(branch_id))?,
+            StateFuzzStep::SetTainted { branch_id, tainted } => {
+                outcome_tag(mgr.set_branch_tainted(branch_id, *tainted))?
+            }
+            StateFuzzStep::Rewind { vol, snapshot_id } => {
+                outcome_tag(mgr.rewind_volume(vol, snapshot_id))?
+            }
             StateFuzzStep::Cleanup => outcome_tag(mgr.cleanup_uncommitted())?,
         };
         outcomes.push(tag);
@@ -1282,20 +1387,30 @@ fn eval_state_trace_rust(trace: &StateFuzzTrace, trace_dir: &Path) -> Result<Str
     let snap_strs: Vec<String> = status
         .snapshots
         .iter()
-        .map(|s| format!("{}:{}:{}", s.id, s.volume, s.retained_conflict))
+        .map(|s| {
+            format!(
+                "{}:{}:{}:{}",
+                s.id, s.volume, s.retained_conflict, s.tainted
+            )
+        })
         .collect();
     let br_strs: Vec<String> = status
         .branches
         .iter()
         .map(|b| {
             let sealed = b.sealed_snap.as_deref().unwrap_or("none");
+            let pid_str = b
+                .attached_pid
+                .map_or_else(|| "none".to_string(), |p| p.to_string());
             format!(
-                "{}:{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}:{}:{}",
                 b.id,
                 b.volume,
                 format_intent(b.intent),
                 b.frozen,
-                sealed
+                sealed,
+                b.tainted,
+                pid_str
             )
         })
         .collect();

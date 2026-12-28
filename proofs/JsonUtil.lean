@@ -41,6 +41,11 @@ def asNat (j : Json) : Except String Nat :=
       throw "expected unsigned integer"
   | _ => throw "expected integer"
 
+def asBool (j : Json) : Except String Bool :=
+  match j with
+  | Json.bool b => pure b
+  | _ => throw "expected boolean"
+
 def asArray (j : Json) : Except String (List Json) :=
   match j with
   | Json.arr xs => pure xs.toList
