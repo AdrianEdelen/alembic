@@ -4,6 +4,9 @@ pub mod diff;
 pub mod driver;
 
 use alembic_gatekeeper::persist::{AtomicFileLock, atomic_write_json, fsync_dir, is_pid_alive};
+use alembic_gatekeeper::{
+    HostPolicy, HostPolicyError, Integrity, Sensitivity, VolumeMode as GateVolumeMode, VolumeSpec,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -85,12 +88,18 @@ pub struct Branch {
     pub created_by_planner: bool,
 }
 
+fn is_default_policy(p: &HostPolicy) -> bool {
+    *p == HostPolicy::default()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {
     pub volumes: BTreeMap<String, Volume>,
     pub snapshots: BTreeMap<String, Snapshot>,
     pub branches: BTreeMap<String, Branch>,
+    #[serde(default, skip_serializing_if = "is_default_policy")]
+    pub policy: HostPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +137,7 @@ pub enum StateError {
     BranchInUse { branch_id: String, pid: u32 },
     CasConflict(CasConflict),
     Driver(String),
+    Policy(HostPolicyError),
     Io(io::Error),
     Codec(serde_json::Error),
 }
@@ -152,13 +162,19 @@ impl fmt::Display for StateError {
                 c.volume, c.expected_base, c.actual_head, c.retained_snap
             ),
             StateError::Driver(msg) => write!(f, "CoW driver error: {msg}"),
+            StateError::Policy(err) => write!(f, "host policy error: {err}"),
             StateError::Io(err) => write!(f, "I/O error: {err}"),
-            StateError::Codec(err) => write!(f, "catalog serialization error: {err}"),
+            StateError::Codec(err) => write!(f, "state serialization error: {err}"),
         }
     }
 }
 
 impl std::error::Error for StateError {}
+impl From<HostPolicyError> for StateError {
+    fn from(err: HostPolicyError) -> Self {
+        StateError::Policy(err)
+    }
+}
 impl From<io::Error> for StateError {
     fn from(err: io::Error) -> Self {
         StateError::Io(err)
@@ -296,9 +312,52 @@ impl<D: CoWDriver> StateManager<D> {
         self.persist()
     }
 
+    pub fn policy(&mut self) -> Result<HostPolicy> {
+        let _lock = CatalogLock::acquire(&self.root)?;
+        self.reload()?;
+        Ok(self.catalog.policy.clone())
+    }
+
+    pub fn update_policy<F>(&mut self, f: F) -> Result<HostPolicy>
+    where
+        F: FnOnce(&mut HostPolicy) -> std::result::Result<(), HostPolicyError>,
+    {
+        let _lock = CatalogLock::acquire(&self.root)?;
+        self.reload()?;
+        f(&mut self.catalog.policy)?;
+        self.catalog.policy.validate()?;
+        let updated = self.catalog.policy.clone();
+        self.persist()?;
+        Ok(updated)
+    }
+
+    pub fn reconcile_policy(&mut self) -> Result<usize> {
+        let _lock = CatalogLock::acquire(&self.root)?;
+        self.reload()?;
+        let added = reconcile_policy_locked(&mut self.catalog)?;
+        if added > 0 {
+            self.persist()?;
+        }
+        Ok(added)
+    }
+
     /// Atomically rewinds `volume`'s `HEAD` pointer to an existing snapshot belonging to `volume`.
     /// Rejects volumes holding an active `Lease::Permanent` or `Lease::Maint` (fail closed).
     pub fn rewind_volume(&mut self, volume: &str, snapshot_id: &str) -> Result<Volume> {
+        self.rewind_volume_inner(volume, snapshot_id, false)
+    }
+
+    /// Atomically rewinds `volume`'s `HEAD` and marks its policy `Untrusted` if `snapshot_id` is tainted.
+    pub fn rewind_volume_with_policy(&mut self, volume: &str, snapshot_id: &str) -> Result<Volume> {
+        self.rewind_volume_inner(volume, snapshot_id, true)
+    }
+
+    fn rewind_volume_inner(
+        &mut self,
+        volume: &str,
+        snapshot_id: &str,
+        sync_policy: bool,
+    ) -> Result<Volume> {
         validate_id(volume)?;
         validate_id(snapshot_id)?;
         let _lock = CatalogLock::acquire(&self.root)?;
@@ -331,6 +390,11 @@ impl<D: CoWDriver> StateManager<D> {
             )));
         }
 
+        let target_tainted = snap.tainted;
+        if sync_policy && target_tainted {
+            reconcile_policy_locked(&mut self.catalog)?;
+            mark_policy_volume_untrusted(&mut self.catalog.policy, volume)?;
+        }
         let vol_mut = self.volume_mut(volume)?;
         vol_mut.head = snapshot_id.to_string();
         let updated = vol_mut.clone();
@@ -340,6 +404,26 @@ impl<D: CoWDriver> StateManager<D> {
 
     /// Initializes a new volume with an empty sealed read-only initial snapshot.
     pub fn init_volume(&mut self, name: &str, mode: VolumeMode) -> Result<Volume> {
+        self.init_volume_inner(name, mode, None)
+    }
+
+    /// Initializes a new volume and its `HostPolicy` entry in a single atomic `state.json` write.
+    pub fn init_volume_with_policy(
+        &mut self,
+        name: &str,
+        mode: VolumeMode,
+        sensitivity: Sensitivity,
+        integrity: Integrity,
+    ) -> Result<Volume> {
+        self.init_volume_inner(name, mode, Some((sensitivity, integrity)))
+    }
+
+    fn init_volume_inner(
+        &mut self,
+        name: &str,
+        mode: VolumeMode,
+        labels: Option<(Sensitivity, Integrity)>,
+    ) -> Result<Volume> {
         validate_id(name)?;
         let _lock = CatalogLock::acquire(&self.root)?;
         self.reload()?;
@@ -373,6 +457,18 @@ impl<D: CoWDriver> StateManager<D> {
                 tainted: false,
             },
         );
+        if let Some((sensitivity, integrity)) = labels {
+            let spec = VolumeSpec {
+                id: name.to_string(),
+                mode: state_mode_to_gate(mode),
+                sensitivity,
+                integrity,
+            };
+            if !self.catalog.policy.volumes.iter().any(|v| v.id == spec.id) {
+                self.catalog.policy.upsert_volume(spec)?;
+            }
+            self.catalog.policy.validate()?;
+        }
         self.persist()?;
         Ok(vol)
     }
@@ -460,6 +556,19 @@ impl<D: CoWDriver> StateManager<D> {
         branch_id: &str,
         intent: BranchIntent,
     ) -> Result<PathBuf> {
+        self.branch_rw_with_meta(vol, base_snap, branch_id, intent, false, false)
+    }
+
+    /// Creates a writable CoW clone with `tainted` and `created_by_planner` persisted in one write.
+    pub fn branch_rw_with_meta(
+        &mut self,
+        vol: &str,
+        base_snap: &str,
+        branch_id: &str,
+        intent: BranchIntent,
+        tainted: bool,
+        created_by_planner: bool,
+    ) -> Result<PathBuf> {
         validate_id(vol)?;
         validate_id(base_snap)?;
         validate_id(branch_id)?;
@@ -539,8 +648,8 @@ impl<D: CoWDriver> StateManager<D> {
                 frozen: false,
                 sealed_snap: None,
                 attached_pid: None,
-                tainted: false,
-                created_by_planner: false,
+                tainted,
+                created_by_planner,
             },
         );
         self.persist()?;
@@ -710,6 +819,27 @@ impl<D: CoWDriver> StateManager<D> {
 
     /// Seals a branch RO and atomically commits it via `cas_head` under a single `CatalogLock`.
     pub fn commit_branch(&mut self, vol: &str, branch_id: &str) -> Result<String> {
+        let (snap_id, _) = self.commit_branch_inner(vol, branch_id, false, false)?;
+        Ok(snap_id)
+    }
+
+    /// Seals a branch RO, updates `HostPolicy` taint if needed, and commits `HEAD` in one atomic write.
+    pub fn commit_branch_with_policy(
+        &mut self,
+        vol: &str,
+        branch_id: &str,
+        declassify: bool,
+    ) -> Result<(String, bool)> {
+        self.commit_branch_inner(vol, branch_id, true, declassify)
+    }
+
+    fn commit_branch_inner(
+        &mut self,
+        vol: &str,
+        branch_id: &str,
+        sync_policy: bool,
+        declassify: bool,
+    ) -> Result<(String, bool)> {
         validate_id(vol)?;
         validate_id(branch_id)?;
         let _lock = CatalogLock::acquire(&self.root)?;
@@ -740,6 +870,13 @@ impl<D: CoWDriver> StateManager<D> {
             )));
         }
 
+        let tainted = if sync_policy && branch.tainted && !declassify {
+            reconcile_policy_locked(&mut self.catalog)?;
+            mark_policy_volume_untrusted(&mut self.catalog.policy, vol)?;
+            true
+        } else {
+            false
+        };
         let snap_id = match branch.sealed_snap {
             Some(id) => id,
             None => {
@@ -748,8 +885,12 @@ impl<D: CoWDriver> StateManager<D> {
                 candidate
             }
         };
+        if tainted {
+            reconcile_policy_locked(&mut self.catalog)?;
+            mark_policy_volume_untrusted(&mut self.catalog.policy, vol)?;
+        }
         self.cas_head_locked(vol, &branch.base, &snap_id)?;
-        Ok(snap_id)
+        Ok((snap_id, tainted))
     }
 
     /// Discards an uncommitted branch and releases any maintenance lease with zero drift.
@@ -804,14 +945,14 @@ impl<D: CoWDriver> StateManager<D> {
     /// while leaving every volume's `HEAD` and retained conflict snapshots intact.
     pub fn cleanup_uncommitted(&mut self) -> Result<CleanupReport> {
         // Boot-time recovery runs before any workers start: clear any stale lockfile first.
-        let _ = fs::remove_file(self.root.join("catalog.lock"));
+        let _ = fs::remove_file(self.root.join("state.lock"));
         let _lock = CatalogLock::acquire(&self.root)?;
         self.reload()?;
 
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "catalog.json.tmp" || name.starts_with("catalog.json.tmp.") {
+            if name == "state.json.tmp" || name.starts_with("state.json.tmp.") {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -1019,24 +1160,68 @@ fn validate_id(id: &str) -> Result<()> {
     alembic_gatekeeper::validate_id(id).map_err(|_| StateError::InvalidId(id.to_string()))
 }
 
+fn state_mode_to_gate(mode: VolumeMode) -> GateVolumeMode {
+    match mode {
+        VolumeMode::Exclusive => GateVolumeMode::Exclusive,
+        VolumeMode::Branchable => GateVolumeMode::Branchable,
+    }
+}
+
+fn reconcile_policy_locked(catalog: &mut Catalog) -> Result<usize> {
+    let missing: Vec<VolumeSpec> = catalog
+        .volumes
+        .values()
+        .filter(|live_vol| !catalog.policy.volumes.iter().any(|v| v.id == live_vol.name))
+        .map(|live_vol| VolumeSpec {
+            id: live_vol.name.clone(),
+            mode: state_mode_to_gate(live_vol.mode),
+            sensitivity: Sensitivity::Sensitive,
+            integrity: Integrity::Untrusted,
+        })
+        .collect();
+    let mut added = 0usize;
+    for spec in missing {
+        catalog.policy.upsert_volume(spec)?;
+        added += 1;
+    }
+    if added > 0 {
+        catalog.policy.validate()?;
+    }
+    Ok(added)
+}
+
+fn mark_policy_volume_untrusted(policy: &mut HostPolicy, volume: &str) -> Result<()> {
+    let sensitivity = policy
+        .volumes
+        .iter()
+        .find(|v| v.id == volume)
+        .map(|v| v.sensitivity)
+        .ok_or_else(|| HostPolicyError::UnknownVolume(volume.to_owned()))?;
+    policy.set_volume_labels(volume, sensitivity, Integrity::Untrusted)?;
+    policy.validate()?;
+    Ok(())
+}
+
 fn read_catalog(root: &Path) -> Result<Catalog> {
-    let path = root.join("catalog.json");
+    let path = root.join("state.json");
     if !path.exists() {
         return Ok(Catalog::default());
     }
-    Ok(serde_json::from_slice(&fs::read(&path)?)?)
+    let catalog: Catalog = serde_json::from_slice(&fs::read(&path)?)?;
+    catalog.policy.validate()?;
+    Ok(catalog)
 }
 
 struct CatalogLock;
 
 impl CatalogLock {
     fn acquire(root: &Path) -> Result<AtomicFileLock> {
-        Ok(AtomicFileLock::acquire(&root.join("catalog.lock"))?)
+        Ok(AtomicFileLock::acquire(&root.join("state.lock"))?)
     }
 }
 
 fn write_catalog_atomic(root: &Path, catalog: &Catalog) -> Result<()> {
-    Ok(atomic_write_json(&root.join("catalog.json"), catalog)?)
+    Ok(atomic_write_json(&root.join("state.json"), catalog)?)
 }
 
 #[cfg(test)]
@@ -1141,7 +1326,7 @@ mod tests {
         let mut mgr = StateManager::open(&root, DirCopyDriver).unwrap();
         mgr.init_volume("v", VolumeMode::Branchable).unwrap();
 
-        let lock_path = root.join("catalog.lock");
+        let lock_path = root.join("state.lock");
         fs::write(&lock_path, b"").unwrap();
         thread::sleep(Duration::from_millis(2100));
 

@@ -83,7 +83,7 @@ flowchart TB
 
 ## Information Flow, Egress & Trust Boundary
 
-- **Host-authoritative `HostPolicy` vs. untrusted `WorkspaceReq`:** Layer 1 persists `host_policy.json` (volume modes, `sensitivity`/`integrity` labels, live services/pipes, opt-in policies, trusted override Ed25519 keys) with atomic writes and dead-PID lock recovery. Callers submit `WorkspaceReq` only; Layer 1 assembles the authoritative `SystemSpec` before admission.
+- **Host-authoritative `HostPolicy` vs. untrusted `WorkspaceReq`:** Layer 1 persists `HostPolicy` (volume modes, `sensitivity`/`integrity` labels, live services/pipes, opt-in policies, trusted override Ed25519 keys) alongside storage metadata in a single atomic `state.json` under `state.lock` (dead-PID lock recovery, atomic write-sync-rename). Callers submit `WorkspaceReq` only; Layer 1 assembles the authoritative `SystemSpec` before admission.
 - **Tiered Control API:** Separate `Operator` and `Planner` Unix sockets authenticated with `SO_PEERCRED`. `Planner` writes are forced `Integrity::Untrusted`, and `decision.workspace_untrusted` propagates onto committed and conflict-retained snapshots until explicitly human-declassified.
 - **Labels & transitive closure:**
   - `sensitivity`: `Public < Sensitive` (secrets and default volumes are `Sensitive`).
@@ -125,8 +125,7 @@ Unverified boundaries outside Lean (guarded by fuzzing, red-team, and QEMU chaos
 
 ## Known Gaps & Next Phase
 
-1. Merge `catalog.json` and `host_policy.json` into a single atomic metadata store.
-2. Mirror newer runtime transitions (`Branch.tainted`, `attached_pid`, `rewind_volume`, `rollback_pending`) into `StateMachine.lean` and `AbBoot.lean`.
-3. Replace bespoke HTTP/1.1 and `ustar` parsers in `egress-proxy`, `ingress-proxy`, and `oci-fetcher` with audited crates (`hyper`, `rustls`, `tar`, `flate2`).
-4. Ship a host-installable `alembicd` daemon, move `alembicctl run` VM execution server-side with wired egress proxy support, and assign a distinct non-root UID to the `Planner` socket.
-5. Add hardware/TPM-backed monotonic anti-rollback for `boot_state.json` and replace the repository dev signing seed for non-test builds.
+1. Mirror newer runtime transitions (`Branch.tainted`, `attached_pid`, `rewind_volume`, `rollback_pending`) into `StateMachine.lean` and `AbBoot.lean`.
+2. Replace bespoke HTTP/1.1 and `ustar` parsers in `egress-proxy`, `ingress-proxy`, and `oci-fetcher` with audited crates (`hyper`, `rustls`, `tar`, `flate2`).
+3. Ship a host-installable `alembicd` daemon, move `alembicctl run` VM execution server-side with wired egress proxy support, and assign a distinct non-root UID to the `Planner` socket.
+4. Add hardware/TPM-backed monotonic anti-rollback for `boot_state.json` and replace the repository dev signing seed for non-test builds.

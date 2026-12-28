@@ -306,10 +306,10 @@ fn crash_recovery_cleanup_preserves_head_and_retained_conflicts() {
     let _maint = mgr
         .branch_rw_with_intent("db", "db-s0", "maint-1", BranchIntent::Maint)
         .expect("maint");
-    // 4. Untracked orphan dirs (branch + uncatalogued mid-seal snap) + leftover catalog.json.tmp.
+    // 4. Untracked orphan dirs (branch + uncatalogued mid-seal snap) + leftover state.json.tmp.
     fs::create_dir_all(tmp.path().join("branches/orphan-dir")).expect("orphan");
     fs::create_dir_all(tmp.path().join("snapshots/orphan-snap")).expect("orphan snap");
-    fs::write(tmp.path().join("catalog.json.tmp"), b"{truncated").expect("tmp");
+    fs::write(tmp.path().join("state.json.tmp"), b"{truncated").expect("tmp");
 
     // Reopen fresh (simulating reboot) and run boot-time cleanup.
     let mut booted = StateManager::open(tmp.path(), DirCopyDriver).expect("reopen");
@@ -318,7 +318,7 @@ fn crash_recovery_cleanup_preserves_head_and_retained_conflicts() {
     assert_eq!(report.released_leases, vec!["db"]);
     assert_eq!(report.removed_orphans, vec!["orphan-dir", "orphan-snap"]);
 
-    assert!(!tmp.path().join("catalog.json.tmp").exists());
+    assert!(!tmp.path().join("state.json.tmp").exists());
     assert!(!booted.branch_path("leaked-rw").exists());
     assert!(!booted.snapshot_path("repo-mid-snap").exists());
     assert!(!booted.snapshot_path("orphan-snap").exists());
@@ -632,8 +632,8 @@ fn read_snapshot_file_reads_regular_files_and_rejects_symlinks_and_traversal() {
         "",
         ".",
         "/etc/passwd",
-        "../catalog.json",
-        "sub/../../catalog.json",
+        "../state.json",
+        "sub/../../state.json",
         "sub",
     ] {
         assert!(
@@ -663,8 +663,8 @@ fn live_vm_branch_attachment_blocks_commit_seal_and_discard_until_detached() {
     let b = mgr.branch_rw("repo", "repo-s0", "ws-vm").expect("branch");
     fs::write(b.join("work.txt"), b"vm-output").expect("write");
 
-    // Initially unattached: attached_pid is None and omitted from catalog.json.
-    let catalog_before = fs::read_to_string(tmp.path().join("catalog.json")).expect("read catalog");
+    // Initially unattached: attached_pid is None and omitted from state.json.
+    let catalog_before = fs::read_to_string(tmp.path().join("state.json")).expect("read catalog");
     assert!(
         !catalog_before.contains("attached_pid"),
         "attached_pid must be omitted when None: {catalog_before}"
@@ -720,7 +720,7 @@ fn live_vm_branch_attachment_blocks_commit_seal_and_discard_until_detached() {
 
     // After detach, attached_pid is omitted again and commit succeeds cleanly.
     mgr.detach_branch("ws-vm").expect("detach");
-    let catalog_after = fs::read_to_string(tmp.path().join("catalog.json")).expect("read catalog");
+    let catalog_after = fs::read_to_string(tmp.path().join("state.json")).expect("read catalog");
     assert!(
         !catalog_after.contains("attached_pid"),
         "attached_pid must be omitted after detach: {catalog_after}"
@@ -755,16 +755,16 @@ fn set_branch_tainted_persists_and_omits_false_in_catalog_json() {
         .branch_rw("notes", "notes-s0", "b-taint")
         .expect("branch");
 
-    // Default tainted == false must be omitted in catalog.json for Lean parity.
-    let raw_before = fs::read_to_string(tmp.path().join("catalog.json")).expect("read catalog");
+    // Default tainted == false must be omitted in state.json for Lean parity.
+    let raw_before = fs::read_to_string(tmp.path().join("state.json")).expect("read catalog");
     assert!(
         !raw_before.contains("tainted"),
-        "tainted=false must be omitted from catalog.json: {raw_before}"
+        "tainted=false must be omitted from state.json: {raw_before}"
     );
 
     mgr.set_branch_tainted("b-taint", true)
         .expect("mark tainted");
-    let raw_tainted = fs::read_to_string(tmp.path().join("catalog.json")).expect("read catalog");
+    let raw_tainted = fs::read_to_string(tmp.path().join("state.json")).expect("read catalog");
     assert!(raw_tainted.contains("\"tainted\": true"));
 
     // Separate handle observes persisted taint.
@@ -780,7 +780,7 @@ fn set_branch_tainted_persists_and_omits_false_in_catalog_json() {
     // Clearing taint omits field again.
     peer.set_branch_tainted("b-taint", false)
         .expect("clear taint");
-    let raw_cleared = fs::read_to_string(tmp.path().join("catalog.json")).expect("read catalog");
+    let raw_cleared = fs::read_to_string(tmp.path().join("state.json")).expect("read catalog");
     assert!(!raw_cleared.contains("tainted"));
 
     // Unknown branch fails NotFound.

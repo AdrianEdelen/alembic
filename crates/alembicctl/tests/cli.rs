@@ -12,7 +12,7 @@ use alembic_ab_boot::{
     BootStore, GenerationMeta, Slot, sha256_bytes, sign_generation, verifying_key_from_signing_key,
 };
 use alembic_control_api::{ClientRole, ControlServer, current_euid, serve_unix_listener_for_role};
-use alembic_gatekeeper::{DEFAULT_POLICY_FILENAME, EgressClass, HostPolicyStore};
+use alembic_gatekeeper::EgressClass;
 use alembicctl::{BranchRunner, CliError, RunOutcome, VmmBranchRunner, execute};
 use serde_json::Value;
 use state_btrfs::{DirCopyDriver, StateManager};
@@ -46,7 +46,6 @@ fn spawn_live_server(label: &str) -> TestEnv {
     let state_root = root.join("state");
     let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
     let boot = BootStore::new(state_root.join("boot_state.json"));
-    let policy = HostPolicyStore::new(state_root.join(DEFAULT_POLICY_FILENAME));
     let boot_vk = verifying_key_from_signing_key(&BOOT_SK);
 
     let gen1 = sign_generation(
@@ -66,7 +65,6 @@ fn spawn_live_server(label: &str) -> TestEnv {
     let server = Arc::new(ControlServer::with_config(
         state,
         boot,
-        policy,
         state_root.clone(),
         boot_vk,
         vec![uid],

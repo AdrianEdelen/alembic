@@ -26,10 +26,9 @@ mod server {
         verify_generation_signature,
     };
     use alembic_gatekeeper::{
-        ActiveLease, DEFAULT_POLICY_FILENAME, HostPolicy, HostPolicyError, HostPolicyStore,
-        Integrity, LeaseKind, MountIntent, OverrideGrant, PipeSpec, SecretSpec, Sensitivity,
-        ServiceSpec, SystemSpec, VolumeMode as GateVolumeMode, VolumeSpec, WorkspaceReq,
-        admit_workspace_with_keys, validate_id,
+        ActiveLease, HostPolicy, HostPolicyError, Integrity, LeaseKind, MountIntent, OverrideGrant,
+        PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec, VolumeMode as GateVolumeMode,
+        VolumeSpec, WorkspaceReq, admit_workspace_with_keys, validate_id,
     };
     use serde::{Deserialize, Serialize};
     use state_btrfs::{
@@ -252,11 +251,10 @@ mod server {
     struct Backend<D: CoWDriver> {
         state: StateManager<D>,
         boot: BootStore,
-        policy: HostPolicyStore,
         slots_root: PathBuf,
     }
 
-    /// Thread-safe Layer 3 Control API server backing `StateManager`, `BootStore`, and `HostPolicyStore`.
+    /// Thread-safe Layer 3 Control API server backing the unified atomic `StateManager` store and `BootStore`.
     pub struct ControlServer<D: CoWDriver> {
         backend: Mutex<Backend<D>>,
         boot_verifying_key: [u8; 32],
@@ -265,16 +263,14 @@ mod server {
     }
 
     impl<D: CoWDriver> ControlServer<D> {
-        /// Create a server storing `host_policy.json` and `slots/` under `state.root()`,
+        /// Create a server storing `state.json` and `slots/` under `state.root()`,
         /// authorizing the current effective UID for both `Operator` and `Planner` roles.
         pub fn new(state: StateManager<D>, boot: BootStore, boot_verifying_key: [u8; 32]) -> Self {
             let state_root = state.root().to_path_buf();
-            let policy = HostPolicyStore::new(state_root.join(DEFAULT_POLICY_FILENAME));
             let uid = peer_cred::current_euid();
             Self::with_config(
                 state,
                 boot,
-                policy,
                 state_root,
                 boot_verifying_key,
                 vec![uid],
@@ -282,12 +278,11 @@ mod server {
             )
         }
 
-        /// Create a server with explicit `HostPolicyStore`, `slots_root`, Ed25519 boot verifying key,
+        /// Create a server with explicit `slots_root`, Ed25519 boot verifying key,
         /// and separate `SO_PEERCRED` UID allowlists for `Operator` and `Planner` sockets.
         pub fn with_config(
             state: StateManager<D>,
             boot: BootStore,
-            policy: HostPolicyStore,
             slots_root: PathBuf,
             boot_verifying_key: [u8; 32],
             operator_uids: Vec<u32>,
@@ -297,7 +292,6 @@ mod server {
                 backend: Mutex::new(Backend {
                     state,
                     boot,
-                    policy,
                     slots_root,
                 }),
                 boot_verifying_key,
@@ -336,8 +330,7 @@ mod server {
                 .backend
                 .lock()
                 .map_err(|_| "control backend lock poisoned".to_string())?;
-            let status = guard.state.status().map_err(|e| e.to_string())?;
-            reconcile_missing_policy_volumes(&mut guard, &status).map_err(|(_, msg)| msg)
+            guard.state.reconcile_policy().map_err(|e| e.to_string())
         }
 
         /// Parse and dispatch one raw JSON request line as `ClientRole::Operator`.
@@ -410,9 +403,9 @@ mod server {
             match req {
                 ControlRequest::StageUpgrade { .. } => unreachable!(),
                 ControlRequest::Status {} => handle_status(&mut guard),
-                ControlRequest::GetHostPolicy {} => match guard.policy.load_or_default() {
+                ControlRequest::GetHostPolicy {} => match guard.state.policy() {
                     Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
-                    Err(e) => map_policy_err(e),
+                    Err(e) => map_state_err(e),
                 },
                 ControlRequest::CheckWorkspace {
                     mut workspace,
@@ -436,11 +429,11 @@ mod server {
                 } => handle_set_volume_labels(&mut guard, &name, sensitivity, integrity),
                 ControlRequest::AllowRestrictedPolicy { policy_id } => {
                     match guard
-                        .policy
-                        .update(|p| p.allow_restricted_tainted_policy(policy_id))
+                        .state
+                        .update_policy(|p| p.allow_restricted_tainted_policy(policy_id))
                     {
                         Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
-                        Err(e) => map_policy_err(e),
+                        Err(e) => map_state_err(e),
                     }
                 }
                 ControlRequest::RevokeRestrictedPolicy { policy_id } => {
@@ -450,39 +443,39 @@ mod server {
                             detail,
                         });
                     }
-                    match guard.policy.update(|p| {
+                    match guard.state.update_policy(|p| {
                         p.revoke_restricted_tainted_policy(&policy_id);
                         Ok(())
                     }) {
                         Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
-                        Err(e) => map_policy_err(e),
+                        Err(e) => map_state_err(e),
                     }
                 }
                 ControlRequest::AddOverrideKey { pubkey_hex } => {
                     match guard
-                        .policy
-                        .update(|p| p.add_trusted_override_pubkey(pubkey_hex))
+                        .state
+                        .update_policy(|p| p.add_trusted_override_pubkey(pubkey_hex))
                     {
                         Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
-                        Err(e) => map_policy_err(e),
+                        Err(e) => map_state_err(e),
                     }
                 }
                 ControlRequest::UpsertService { service } => {
-                    match guard.policy.update(|p| p.upsert_service(service)) {
+                    match guard.state.update_policy(|p| p.upsert_service(service)) {
                         Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
-                        Err(e) => map_policy_err(e),
+                        Err(e) => map_state_err(e),
                     }
                 }
                 ControlRequest::AddPipe { pipe } => {
-                    match guard.policy.update(|p| p.add_pipe(pipe)) {
+                    match guard.state.update_policy(|p| p.add_pipe(pipe)) {
                         Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
-                        Err(e) => map_policy_err(e),
+                        Err(e) => map_state_err(e),
                     }
                 }
                 ControlRequest::UpsertSecret { secret } => {
-                    match guard.policy.update(|p| p.upsert_secret(secret)) {
+                    match guard.state.update_policy(|p| p.upsert_secret(secret)) {
                         Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
-                        Err(e) => map_policy_err(e),
+                        Err(e) => map_state_err(e),
                     }
                 }
                 ControlRequest::BranchVolume {
@@ -642,37 +635,12 @@ mod server {
 
     fn reconcile_missing_policy_volumes<D: CoWDriver>(
         backend: &mut Backend<D>,
-        status: &StatusReport,
+        _status: &StatusReport,
     ) -> Result<usize, ApiErr> {
-        let current = backend.policy.load_or_default().map_err(policy_err_parts)?;
-        let missing: Vec<VolumeSpec> = status
-            .volumes
-            .iter()
-            .filter(|live_vol| !current.volumes.iter().any(|v| v.id == live_vol.name))
-            .map(|live_vol| VolumeSpec {
-                id: live_vol.name.clone(),
-                mode: state_mode_to_gate_mode(live_vol.mode),
-                sensitivity: Sensitivity::Sensitive,
-                integrity: Integrity::Untrusted,
-            })
-            .collect();
-        if missing.is_empty() {
-            return Ok(0);
-        }
-        let mut added = 0usize;
         backend
-            .policy
-            .update(|p| {
-                for spec in missing {
-                    if !p.volumes.iter().any(|v| v.id == spec.id) {
-                        p.upsert_volume(spec)?;
-                        added += 1;
-                    }
-                }
-                Ok(())
-            })
-            .map_err(policy_err_parts)?;
-        Ok(added)
+            .state
+            .reconcile_policy()
+            .map_err(|e| (ErrorCode::StateError, e.to_string()))
     }
 
     fn assemble_authoritative_spec(
@@ -757,9 +725,9 @@ mod server {
         if let Err((code, msg)) = reconcile_missing_policy_volumes(backend, &status) {
             return ControlResponse::err(code, msg);
         }
-        let policy = match backend.policy.load_or_default() {
+        let policy = match backend.state.policy() {
             Ok(p) => p,
-            Err(e) => return map_policy_err(e),
+            Err(e) => return map_state_err(e),
         };
         let assembled =
             match assemble_authoritative_spec(&policy, &status, workspace, override_grant) {
@@ -787,33 +755,13 @@ mod server {
                 detail,
             });
         }
-        let spec = VolumeSpec {
-            id: name.clone(),
-            mode: state_mode_to_gate_mode(mode),
-            sensitivity,
-            integrity,
-        };
-        // Persist HostPolicy BEFORE mutating StateManager (fail-closed ordering).
-        let mut inserted = false;
-        if let Err(e) = backend.policy.update(|p| {
-            if !p.volumes.iter().any(|v| v.id == spec.id) {
-                p.upsert_volume(spec)?;
-                inserted = true;
-            }
-            Ok(())
-        }) {
-            return map_policy_err(e);
+        match backend
+            .state
+            .init_volume_with_policy(&name, mode, sensitivity, integrity)
+        {
+            Ok(volume) => ControlResponse::ok(ControlResult::InitVolume { volume }),
+            Err(e) => map_state_err(e),
         }
-        let volume = match backend.state.init_volume(&name, mode) {
-            Ok(vol) => vol,
-            Err(e) => {
-                if inserted && !matches!(e, StateError::AlreadyExists(_)) {
-                    let _ = backend.policy.update(|p| p.remove_volume(&name));
-                }
-                return map_state_err(e);
-            }
-        };
-        ControlResponse::ok(ControlResult::InitVolume { volume })
     }
 
     fn handle_set_volume_labels<D: CoWDriver>(
@@ -830,11 +778,11 @@ mod server {
             return map_state_err(StateError::NotFound(format!("volume {name}")));
         }
         match backend
-            .policy
-            .update(|p| p.set_volume_labels(name, sensitivity, integrity))
+            .state
+            .update_policy(|p| p.set_volume_labels(name, sensitivity, integrity))
         {
             Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
-            Err(e) => map_policy_err(e),
+            Err(e) => map_state_err(e),
         }
     }
 
@@ -874,9 +822,9 @@ mod server {
         if let Err((code, msg)) = reconcile_missing_policy_volumes(backend, &status) {
             return ControlResponse::err(code, msg);
         }
-        let policy = match backend.policy.load_or_default() {
+        let policy = match backend.state.policy() {
             Ok(p) => p,
-            Err(e) => return map_policy_err(e),
+            Err(e) => return map_state_err(e),
         };
         let assembled =
             match assemble_authoritative_spec(&policy, &status, workspace, override_grant) {
@@ -898,48 +846,21 @@ mod server {
             );
         }
 
-        match backend
-            .state
-            .branch_rw_with_intent(volume, &head, branch_id, intent)
-        {
-            Ok(path) => {
-                if decision.workspace_untrusted
-                    && let Err(e) = backend.state.set_branch_tainted(branch_id, true)
-                {
-                    let _ = backend.state.discard_branch(branch_id);
-                    return map_state_err(e);
-                }
-                if let Err(e) = backend
-                    .state
-                    .set_branch_created_by_planner(branch_id, role == ClientRole::Planner)
-                {
-                    let _ = backend.state.discard_branch(branch_id);
-                    return map_state_err(e);
-                }
-                ControlResponse::ok(ControlResult::BranchVolume {
-                    volume: volume.to_string(),
-                    branch_id: branch_id.to_string(),
-                    path: path.display().to_string(),
-                })
-            }
+        match backend.state.branch_rw_with_meta(
+            volume,
+            &head,
+            branch_id,
+            intent,
+            decision.workspace_untrusted,
+            role == ClientRole::Planner,
+        ) {
+            Ok(path) => ControlResponse::ok(ControlResult::BranchVolume {
+                volume: volume.to_string(),
+                branch_id: branch_id.to_string(),
+                path: path.display().to_string(),
+            }),
             Err(e) => map_state_err(e),
         }
-    }
-
-    fn persist_volume_untrusted<D: CoWDriver>(
-        backend: &Backend<D>,
-        volume: &str,
-    ) -> Result<(), HostPolicyError> {
-        backend.policy.update(|p| {
-            let sensitivity = p
-                .volumes
-                .iter()
-                .find(|v| v.id == volume)
-                .map(|v| v.sensitivity)
-                .ok_or_else(|| HostPolicyError::UnknownVolume(volume.to_owned()))?;
-            p.set_volume_labels(volume, sensitivity, Integrity::Untrusted)
-        })?;
-        Ok(())
     }
 
     fn handle_commit_branch<D: CoWDriver>(
@@ -948,42 +869,18 @@ mod server {
         branch_id: String,
         declassify: bool,
     ) -> ControlResponse {
-        let status = match backend.state.status() {
-            Ok(s) => s,
-            Err(e) => return map_state_err(e),
-        };
-        let branch_tainted = status
-            .branches
-            .iter()
-            .find(|b| b.id == branch_id && b.volume == volume)
-            .is_some_and(|b| b.tainted);
-
-        // Fail-closed ordering: persist Integrity::Untrusted into HostPolicyStore BEFORE
-        // calling state.commit_branch so a crash/ENOSPC mid-commit can never leave tainted bytes
-        // on a Trusted volume.
-        let tainted = if branch_tainted && !declassify {
-            if let Err((code, msg)) = reconcile_missing_policy_volumes(backend, &status) {
-                return ControlResponse::err(code, msg);
-            }
-            if let Err(e) = persist_volume_untrusted(backend, &volume) {
-                return map_policy_err(e);
-            }
-            true
-        } else {
-            false
-        };
-
-        let snapshot = match backend.state.commit_branch(&volume, &branch_id) {
-            Ok(snap) => snap,
-            Err(e) => return map_state_err(e),
-        };
-
-        ControlResponse::ok(ControlResult::CommitBranch {
-            volume,
-            branch_id,
-            snapshot,
-            tainted,
-        })
+        match backend
+            .state
+            .commit_branch_with_policy(&volume, &branch_id, declassify)
+        {
+            Ok((snapshot, tainted)) => ControlResponse::ok(ControlResult::CommitBranch {
+                volume,
+                branch_id,
+                snapshot,
+                tainted,
+            }),
+            Err(e) => map_state_err(e),
+        }
     }
 
     fn handle_rewind_volume<D: CoWDriver>(
@@ -991,28 +888,7 @@ mod server {
         volume: String,
         snapshot: String,
     ) -> ControlResponse {
-        let status = match backend.state.status() {
-            Ok(s) => s,
-            Err(e) => return map_state_err(e),
-        };
-        let target_tainted = status
-            .snapshots
-            .iter()
-            .find(|s| s.id == snapshot && s.volume == volume)
-            .is_some_and(|s| s.tainted);
-
-        // Fail-closed ordering: mark volume Untrusted in HostPolicyStore BEFORE rewinding HEAD
-        // onto a tainted snapshot.
-        if target_tainted {
-            if let Err((code, msg)) = reconcile_missing_policy_volumes(backend, &status) {
-                return ControlResponse::err(code, msg);
-            }
-            if let Err(e) = persist_volume_untrusted(backend, &volume) {
-                return map_policy_err(e);
-            }
-        }
-
-        match backend.state.rewind_volume(&volume, &snapshot) {
+        match backend.state.rewind_volume_with_policy(&volume, &snapshot) {
             Ok(volume) => ControlResponse::ok(ControlResult::RewindVolume { volume }),
             Err(e) => map_state_err(e),
         }
@@ -1244,7 +1120,10 @@ mod server {
     }
 
     fn map_state_err(err: StateError) -> ControlResponse {
-        ControlResponse::err(ErrorCode::StateError, err.to_string())
+        match err {
+            StateError::Policy(pe) => map_policy_err(pe),
+            other => ControlResponse::err(ErrorCode::StateError, other.to_string()),
+        }
     }
 
     fn map_boot_err(err: BootError) -> ControlResponse {

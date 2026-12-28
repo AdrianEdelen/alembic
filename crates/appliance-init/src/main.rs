@@ -18,7 +18,6 @@ use alembic_ab_boot::{BootDecision, BootStore};
 use alembic_control_api::{
     ClientRole, ControlServer, bind_unix_socket, current_euid, serve_unix_listener_for_role,
 };
-use alembic_gatekeeper::HostPolicyStore;
 use boot::{
     BootMode, SlotVerifyError, appliance_env_with_cgroup_strict, branch_quota_bytes_from_env,
     collect_sorted_modules, copy_tree, ephemeral_ram_enabled, load_min_security_version,
@@ -33,7 +32,6 @@ const MODULES_DIR: &str = "/modules";
 const STATE_DISK: &str = "/dev/vda";
 const STATE_ROOT: &str = "/var/lib/alembic";
 const BOOT_STATE_FILE: &str = "/var/lib/alembic/boot_state.json";
-const HOST_POLICY_FILE: &str = "/var/lib/alembic/host_policy.json";
 const CONTROL_DIR: &str = "/run/alembic";
 const CONTROL_SOCK: &str = "/run/alembic/control.sock";
 const PLANNER_SOCK: &str = "/run/alembic/planner.sock";
@@ -107,16 +105,12 @@ fn run() -> Result<(), String> {
     let verifying_key = load_verifying_key(Path::new(AB_VERIFYING_KEY_FILE))?;
     let pinned_min_sv = load_min_security_version(Path::new(AB_MIN_SECURITY_VERSION_FILE))?;
 
-    // Clear any stale boot or host-policy locks and sweep crashed uncommitted branches / `.tmp.*` files
+    // Clear any stale boot lock and sweep crashed uncommitted branches / `.tmp.*` files
     // BEFORE `select_and_verify_slot()` so space is reclaimed prior to A/B `boot_state.json` writes.
     let boot_store = BootStore::new(BOOT_STATE_FILE);
     boot_store
         .clear_stale_lock()
         .map_err(|e| format!("clear stale boot state lock: {e}"))?;
-    let host_policy_store = HostPolicyStore::new(HOST_POLICY_FILE);
-    host_policy_store
-        .clear_stale_lock()
-        .map_err(|e| format!("clear stale host policy lock: {e}"))?;
     sweep_leftover_tmp_files(Path::new(STATE_ROOT));
     reclaim_uncommitted_state(state_driver)?;
 
@@ -168,8 +162,7 @@ fn run() -> Result<(), String> {
     let _ = io::stdout().flush();
 
     // Run boot-time crash recovery in-process and start both Operator & Planner Control API sockets.
-    let (op_thread, planner_thread) =
-        start_control_api(state_driver, boot_store, host_policy_store, verifying_key)?;
+    let (op_thread, planner_thread) = start_control_api(state_driver, boot_store, verifying_key)?;
 
     println!();
     println!("===================================================");
@@ -322,7 +315,6 @@ fn reclaim_uncommitted_state(state_driver: StateDriver) -> Result<(), String> {
 fn start_control_api(
     state_driver: StateDriver,
     boot_store: BootStore,
-    host_policy_store: HostPolicyStore,
     verifying_key: [u8; 32],
 ) -> Result<(JoinHandle<()>, JoinHandle<()>), String> {
     fs::create_dir_all(CONTROL_DIR).map_err(|e| format!("mkdir {CONTROL_DIR}: {e}"))?;
@@ -340,12 +332,12 @@ fn start_control_api(
             let mut state = StateManager::open(STATE_ROOT, BtrfsDriver)
                 .map_err(|e| format!("open btrfs state manager: {e}"))?;
             state.set_branch_quota(Some(quota_bytes));
-            spawn_control_servers(state, boot_store, host_policy_store, verifying_key)
+            spawn_control_servers(state, boot_store, verifying_key)
         }
         StateDriver::Dir => {
             let state = StateManager::open(STATE_ROOT, DirCopyDriver)
                 .map_err(|e| format!("open dir state manager: {e}"))?;
-            spawn_control_servers(state, boot_store, host_policy_store, verifying_key)
+            spawn_control_servers(state, boot_store, verifying_key)
         }
     }
 }
@@ -354,7 +346,6 @@ fn start_control_api(
 fn spawn_control_servers<D: CoWDriver + Send + 'static>(
     state: StateManager<D>,
     boot_store: BootStore,
-    host_policy_store: HostPolicyStore,
     verifying_key: [u8; 32],
 ) -> Result<(JoinHandle<()>, JoinHandle<()>), String> {
     let op_listener = bind_unix_socket(Path::new(CONTROL_SOCK))
@@ -365,7 +356,6 @@ fn spawn_control_servers<D: CoWDriver + Send + 'static>(
     let server = Arc::new(ControlServer::with_config(
         state,
         boot_store,
-        host_policy_store,
         PathBuf::from(STATE_ROOT),
         verifying_key,
         vec![uid],

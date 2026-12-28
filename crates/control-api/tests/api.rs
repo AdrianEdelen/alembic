@@ -18,9 +18,8 @@ use alembic_control_api::{
     MAX_REQUEST_BYTES, call_unix, current_euid, serve_unix_listener_for_role,
 };
 use alembic_gatekeeper::{
-    DEFAULT_POLICY_FILENAME, EgressClass, HostPolicyStore, Integrity, MountIntent, MountSpec,
-    OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, WorkspaceReq,
-    sign_override_grant,
+    EgressClass, Integrity, MountIntent, MountSpec, OverrideGrant, PipeSpec, SecretSpec,
+    Sensitivity, ServiceSpec, WorkspaceReq, sign_override_grant,
 };
 use state_btrfs::{BranchIntent, DiffKind, DirCopyDriver, StateManager, VolumeMode};
 
@@ -95,7 +94,6 @@ fn spawn_test_servers(root: &Path, operator_uids: Vec<u32>, planner_uids: Vec<u3
     let state_root = root.join("state");
     let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
     let boot = BootStore::new(state_root.join("boot_state.json"));
-    let policy = HostPolicyStore::new(state_root.join(DEFAULT_POLICY_FILENAME));
     let boot_vk = verifying_key_from_signing_key(&BOOT_SK);
 
     let gen1 = signed_gen("gen-1", 1, 5, "a".repeat(64), &BOOT_SK);
@@ -104,7 +102,6 @@ fn spawn_test_servers(root: &Path, operator_uids: Vec<u32>, planner_uids: Vec<u3
     let server = Arc::new(ControlServer::with_config(
         state,
         boot,
-        policy,
         state_root.clone(),
         boot_vk,
         operator_uids,
@@ -1731,11 +1728,9 @@ fn red_team_planner_forced_untrusted_propagated_taint_branch_ownership_and_rewin
     orphan_boot
         .init(Slot::A, signed_gen("gen-1", 1, 1, "a".repeat(64), &BOOT_SK))
         .unwrap();
-    let orphan_policy = HostPolicyStore::new(orphan_dir.join(DEFAULT_POLICY_FILENAME));
     let orphan_server = ControlServer::with_config(
         orphan_state,
         orphan_boot,
-        orphan_policy,
         orphan_dir.clone(),
         verifying_key_from_signing_key(&BOOT_SK),
         vec![current_euid()],

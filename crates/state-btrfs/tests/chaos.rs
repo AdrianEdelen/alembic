@@ -306,25 +306,92 @@ branches/ws-1
 fn stale_catalog_lock_from_dead_pid_recovers_cleanly() {
     let tmp = TempRoot::new("stale-catalog-lock");
     let mut mgr = StateManager::open(&tmp.0, DirCopyDriver).unwrap();
-    let lock_path = tmp.0.join("catalog.lock");
+    let lock_path = tmp.0.join("state.lock");
     fs::write(&lock_path, b"99999999\n").unwrap();
 
     let t0 = Instant::now();
     mgr.init_volume("notes", VolumeMode::Branchable).unwrap();
     assert!(
         t0.elapsed().as_secs() < 2,
-        "stale catalog.lock recovery should not wait for 5s lock timeout"
+        "stale state.lock recovery should not wait for 5s lock timeout"
     );
     assert!(
         !lock_path.exists(),
-        "stale catalog.lock must be removed after recovery"
+        "stale state.lock must be removed after recovery"
     );
 
-    // Also verify branch + commit recovers from a dead-PID catalog.lock.
+    // Also verify branch + commit recovers from a dead-PID state.lock.
     let dir = mgr.branch_rw("notes", "notes-s0", "ws-1").unwrap();
     fs::write(dir.join("ok.txt"), b"ok\n").unwrap();
     fs::write(&lock_path, b"99999999\n").unwrap();
     let snap = mgr.commit_branch("notes", "ws-1").unwrap();
     assert!(!snap.is_empty());
     assert!(!lock_path.exists());
+}
+
+#[test]
+fn single_store_prevents_catalog_policy_split_brain_across_crashes() {
+    use alembic_gatekeeper::{Integrity, Sensitivity};
+
+    let tmp = TempRoot::new("single-store-crash");
+    let mut mgr = StateManager::open(&tmp.0, DirCopyDriver).unwrap();
+    mgr.init_volume_with_policy(
+        "repo",
+        VolumeMode::Branchable,
+        Sensitivity::Sensitive,
+        Integrity::Trusted,
+    )
+    .unwrap();
+    // Simulate leftover truncated tmp file from crash mid-commit.
+    fs::write(tmp.0.join("state.json.tmp.99999.0"), b"{truncated").unwrap();
+    assert!(tmp.0.join("state.json").exists());
+    assert!(!tmp.0.join("host_policy.json").exists());
+
+    let b1 = mgr
+        .branch_rw_with_meta(
+            "repo",
+            "repo-s0",
+            "ws-tainted",
+            BranchIntent::Commit,
+            true,
+            true,
+        )
+        .unwrap();
+    fs::write(b1.join("patch.txt"), b"untrusted\n").unwrap();
+    let (s1, tainted) = mgr
+        .commit_branch_with_policy("repo", "ws-tainted", false)
+        .unwrap();
+    assert!(tainted);
+
+    // Simulate power cut + recovery on reopen.
+    let mut reopened = StateManager::open(&tmp.0, DirCopyDriver).unwrap();
+    reopened.cleanup_uncommitted().unwrap();
+    assert!(!tmp.0.join("state.json.tmp.99999.0").exists());
+    let status = reopened.status().unwrap();
+    let policy = reopened.policy().unwrap();
+    assert_eq!(status.volumes[0].head, s1);
+    let pv = policy.volumes.iter().find(|v| v.id == "repo").unwrap();
+    assert_eq!(pv.integrity, Integrity::Untrusted);
+
+    // Rewind back to clean s0, mark Trusted, then rewind onto tainted s1 -> atomically flips Untrusted.
+    reopened
+        .rewind_volume_with_policy("repo", "repo-s0")
+        .unwrap();
+    reopened
+        .update_policy(|p| p.set_volume_labels("repo", Sensitivity::Sensitive, Integrity::Trusted))
+        .unwrap();
+    reopened.rewind_volume_with_policy("repo", &s1).unwrap();
+    let policy_after = reopened.policy().unwrap();
+    assert_eq!(
+        policy_after
+            .volumes
+            .iter()
+            .find(|v| v.id == "repo")
+            .unwrap()
+            .integrity,
+        Integrity::Untrusted
+    );
+    for vol in &reopened.status().unwrap().volumes {
+        assert!(policy_after.volumes.iter().any(|p| p.id == vol.name));
+    }
 }

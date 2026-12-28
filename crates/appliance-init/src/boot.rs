@@ -78,15 +78,15 @@ pub fn load_min_security_version(path: &Path) -> Result<u64, String> {
 }
 
 /// Remove leftover temporary files from prior crashes/ENOSPC before A/B state writes:
-/// `boot_state.json.tmp*`, `host_policy.json.tmp*`, and `slots/{a,b}/.gen.tmp.*`.
+/// `boot_state.json.tmp*`, `state.json.tmp*`, and `slots/{a,b}/.gen.tmp.*`.
 pub fn sweep_leftover_tmp_files(state_root: &Path) {
     if let Ok(entries) = fs::read_dir(state_root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == "boot_state.json.tmp"
                 || name.starts_with("boot_state.json.tmp.")
-                || name == "host_policy.json.tmp"
-                || name.starts_with("host_policy.json.tmp.")
+                || name == "state.json.tmp"
+                || name.starts_with("state.json.tmp.")
             {
                 let _ = fs::remove_file(entry.path());
             }
@@ -974,11 +974,11 @@ mod tests {
 
         // 6. sweep_leftover_tmp_files removes crashed temp files while leaving real state intact.
         fs::write(state_a_ok.join("boot_state.json.tmp.123.0"), b"x").unwrap();
-        fs::write(state_a_ok.join("host_policy.json.tmp.123.0"), b"x").unwrap();
+        fs::write(state_a_ok.join("state.json.tmp.123.0"), b"x").unwrap();
         fs::write(state_a_ok.join("slots/a/.gen.tmp.123.0"), b"x").unwrap();
         sweep_leftover_tmp_files(&state_a_ok);
         assert!(!state_a_ok.join("boot_state.json.tmp.123.0").exists());
-        assert!(!state_a_ok.join("host_policy.json.tmp.123.0").exists());
+        assert!(!state_a_ok.join("state.json.tmp.123.0").exists());
         assert!(!state_a_ok.join("slots/a/.gen.tmp.123.0").exists());
         assert!(store_a_ok.path().exists());
         assert!(slot_artifact_path(&state_a_ok, Slot::A).exists());
