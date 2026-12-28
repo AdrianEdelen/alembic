@@ -748,3 +748,149 @@ fn cl0_connection_header_preserves_content_length_and_response_parity() {
     handle.join().expect("listener thread must exit cleanly");
     let _ = std::fs::remove_file(&sock_path);
 }
+
+fn spawn_mock_tls_upstream(san_host: &str) -> (u16, Vec<u8>) {
+    let cert = rcgen::generate_simple_self_signed(vec![san_host.to_owned()])
+        .expect("generate self-signed cert");
+    let cert_pem = cert.cert.pem().into_bytes();
+    let cert_der = cert.cert.der().clone();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    #[expect(
+        deprecated,
+        reason = "ring provider intentionally used for compact offline Nix builds"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("safe default protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .expect("build rustls ServerConfig"),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls upstream");
+    let port = listener.local_addr().expect("tls upstream addr").port();
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let cfg = Arc::clone(&server_cfg);
+            thread::spawn(move || {
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = conn.set_write_timeout(Some(Duration::from_secs(3)));
+                let Ok(server_conn) = rustls::ServerConnection::new(cfg) else {
+                    return;
+                };
+                let mut stream = rustls::StreamOwned::new(server_conn, conn);
+                let mut buf = [0u8; 4096];
+                let mut data = Vec::new();
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = "tls-ok";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    (port, cert_pem)
+}
+
+#[test]
+fn https_egress_verifies_ca_and_hostname_and_supports_connect_tunnel() {
+    let (tls_port, ca_pem) = spawn_mock_tls_upstream("api.allowed.example");
+    let (_calls, resolver) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let policy = EgressPolicy {
+        policy_id: "tls-policy".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "api.allowed.example".into(),
+            port: tls_port,
+            allow_connect: true,
+        }],
+    };
+
+    // 1. Valid HTTPS request through proxy with extra_ca_pem succeeds.
+    let mut cfg_ok = ProxyConfig::new(policy.clone());
+    cfg_ok.allow_private_ips_for_test = true;
+    cfg_ok.extra_ca_pem = Some(ca_pem.clone());
+    let proxy_ok = spawn_proxy(cfg_ok, Arc::clone(&resolver));
+    let req_https = format!(
+        "GET https://api.allowed.example:{tls_port}/data HTTP/1.1\r\nHost: api.allowed.example:{tls_port}\r\n\r\n"
+    );
+    let (st, resp) = send_raw(proxy_ok, req_https.as_bytes());
+    assert_eq!(st, 200, "valid HTTPS request must succeed: {resp}");
+    assert!(resp.ends_with("tls-ok"), "unexpected TLS body: {resp}");
+
+    // 2. Untrusted/self-signed cert fails closed (502) without extra_ca_pem.
+    let mut cfg_no_ca = ProxyConfig::new(policy.clone());
+    cfg_no_ca.allow_private_ips_for_test = true;
+    let proxy_no_ca = spawn_proxy(cfg_no_ca, Arc::clone(&resolver));
+    let (st, resp) = send_raw(proxy_no_ca, req_https.as_bytes());
+    assert_eq!(st, 502, "untrusted cert must fail closed with 502: {resp}");
+
+    // 3. Certificate SAN/hostname mismatch fails closed (502).
+    let (bad_port, bad_ca) = spawn_mock_tls_upstream("wrong-host.example");
+    let bad_policy = EgressPolicy {
+        policy_id: "tls-mismatch".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "api.allowed.example".into(),
+            port: bad_port,
+            allow_connect: false,
+        }],
+    };
+    let mut cfg_mismatch = ProxyConfig::new(bad_policy);
+    cfg_mismatch.allow_private_ips_for_test = true;
+    cfg_mismatch.extra_ca_pem = Some(bad_ca);
+    let proxy_mismatch = spawn_proxy(cfg_mismatch, Arc::clone(&resolver));
+    let req_mismatch = format!(
+        "GET https://api.allowed.example:{bad_port}/data HTTP/1.1\r\nHost: api.allowed.example:{bad_port}\r\n\r\n"
+    );
+    let (st, resp) = send_raw(proxy_mismatch, req_mismatch.as_bytes());
+    assert_eq!(st, 502, "SAN mismatch must fail closed with 502: {resp}");
+
+    // 4. CONNECT tunnel to allowlisted TLS server completes real rustls handshake end-to-end.
+    let mut conn = TcpStream::connect(proxy_ok).expect("connect proxy for CONNECT");
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let connect_req = format!(
+        "CONNECT api.allowed.example:{tls_port} HTTP/1.1\r\nHost: api.allowed.example:{tls_port}\r\n\r\n"
+    );
+    conn.write_all(connect_req.as_bytes()).unwrap();
+    let mut hdr = Vec::new();
+    let mut byte = [0u8; 1];
+    while conn.read(&mut byte).unwrap_or(0) == 1 {
+        hdr.push(byte[0]);
+        if hdr.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let hdr_str = String::from_utf8_lossy(&hdr);
+    assert!(
+        hdr_str.starts_with("HTTP/1.1 200"),
+        "CONNECT must return 200: {hdr_str}"
+    );
+    let tls_cfg =
+        alembic_egress_proxy::build_tls_client_config(Some(&ca_pem)).expect("build client tls");
+    let server_name = rustls::pki_types::ServerName::try_from("api.allowed.example").unwrap();
+    let client_conn = rustls::ClientConnection::new(tls_cfg, server_name).unwrap();
+    let mut tls_stream = rustls::StreamOwned::new(client_conn, conn);
+    let inner_req = format!(
+        "GET /tunnel HTTP/1.1\r\nHost: api.allowed.example:{tls_port}\r\nConnection: close\r\n\r\n"
+    );
+    tls_stream.write_all(inner_req.as_bytes()).unwrap();
+    tls_stream.flush().unwrap();
+    let mut inner_resp = String::new();
+    let _ = tls_stream.read_to_string(&mut inner_resp);
+    assert!(
+        inner_resp.starts_with("HTTP/1.1 200") && inner_resp.ends_with("tls-ok"),
+        "CONNECT TLS tunnel failed: {inner_resp}"
+    );
+}

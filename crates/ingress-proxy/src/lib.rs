@@ -9,9 +9,11 @@ use std::thread;
 use std::time::Duration;
 
 use alembic_vmm::vsock::vsock_connect;
+use http::{HeaderName, HeaderValue, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_HEADERS: usize = 128;
 pub const MAX_REQ_BODY_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_RESP_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT: usize = 64;
@@ -240,18 +242,18 @@ pub fn rewrite_path(path: &str, query: Option<&str>, route: &IngressRoute) -> St
     }
 }
 
-// --- 2. Hardened HTTP/1.1 Parser ---
+// --- 2. Audited HTTP/1.1 Parser (`httparse` + `http`) ---
 
 type HttpErr = (u16, &'static str);
 type HeadBuf = (Vec<u8>, Vec<u8>);
-type Headers<'a> = Vec<(&'a str, &'a str)>;
+type OwnedHeaders = Vec<(String, String)>;
 
-struct Request<'a> {
-    method: &'a str,
-    path: &'a str,
-    query: Option<&'a str>,
+struct Request {
+    method: Method,
+    path: String,
+    query: Option<String>,
     norm_host: String,
-    headers: Headers<'a>,
+    headers: OwnedHeaders,
     content_length: u64,
 }
 
@@ -260,7 +262,6 @@ fn read_head<R: Read>(r: &mut R) -> Result<Option<HeadBuf>, HttpErr> {
     loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let leftover = buf.split_off(pos + 4);
-            buf.truncate(pos);
             return Ok(Some((buf, leftover)));
         }
         if buf.len() >= MAX_HEADER_BYTES {
@@ -277,46 +278,52 @@ fn read_head<R: Read>(r: &mut R) -> Result<Option<HeadBuf>, HttpErr> {
     }
 }
 
-fn parse_lines(raw: &[u8]) -> Result<(&str, Headers<'_>), HttpErr> {
-    let text = (!raw.contains(&0))
-        .then(|| std::str::from_utf8(raw).ok())
-        .flatten()
-        .ok_or((400, "invalid header bytes"))?;
-    let mut lines = text.split("\r\n");
-    let start = lines.next().ok_or((400, "empty request"))?;
-    let bad_ctl = |s: &str, tab: bool| {
-        s.bytes()
-            .any(|b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && !(tab && b == b'\t')))
-    };
-    if bad_ctl(start, false) {
-        return Err((400, "illegal control character"));
+fn reject_bare_lf_or_nul(raw: &[u8]) -> Result<(), HttpErr> {
+    if raw.contains(&0) {
+        return Err((400, "NUL byte in headers"));
     }
-    let mut headers = Vec::new();
-    for line in lines {
-        if line.is_empty() || line.starts_with([' ', '\t']) || bad_ctl(line, true) {
-            return Err((400, "obs-fold or control character in header"));
+    for (i, &b) in raw.iter().enumerate() {
+        if b == b'\n' && (i == 0 || raw[i - 1] != b'\r') {
+            return Err((400, "bare LF in headers"));
         }
-        let (name, val) = line.split_once(':').ok_or((400, "malformed header"))?;
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-        {
+        if b == b'\r' && raw.get(i + 1) != Some(&b'\n') {
+            return Err((400, "bare CR in headers"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_headers(parsed: &[httparse::Header<'_>]) -> Result<OwnedHeaders, HttpErr> {
+    let mut out = Vec::with_capacity(parsed.len());
+    for h in parsed {
+        if HeaderName::from_bytes(h.name.as_bytes()).is_err() {
             return Err((400, "invalid header name"));
         }
-        headers.push((name, val.trim_matches([' ', '\t'])));
+        if h.value
+            .iter()
+            .any(|&b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && b != b'\t'))
+        {
+            return Err((400, "control character in header value"));
+        }
+        let val_str = std::str::from_utf8(h.value)
+            .map_err(|_| (400, "non-UTF8 header value"))?
+            .trim_matches([' ', '\t']);
+        if HeaderValue::from_str(val_str).is_err() {
+            return Err((400, "invalid header value"));
+        }
+        out.push((h.name.to_owned(), val_str.to_owned()));
     }
-    Ok((start, headers))
+    Ok(out)
 }
 
 fn parse_content_length(
-    headers: &[(&str, &str)],
+    headers: &[(String, String)],
     max_bytes: u64,
     bad_code: u16,
     too_large_code: u16,
 ) -> Result<(Option<u64>, bool), HttpErr> {
     let (mut cl, mut has_te) = (None, false);
-    for &(name, val) in headers {
+    for (name, val) in headers {
         if name.eq_ignore_ascii_case("content-length") {
             if cl.is_some() || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                 return Err((bad_code, "invalid or duplicate Content-Length"));
@@ -335,24 +342,39 @@ fn parse_content_length(
     Ok((cl, has_te))
 }
 
-fn parse_request(raw: &[u8]) -> Result<Request<'_>, HttpErr> {
-    let (start, headers) = parse_lines(raw)?;
-    let parts: Vec<&str> = start.split(' ').collect();
-    let [method, target, "HTTP/1.1"] = parts.as_slice() else {
-        return Err((400, "invalid request line or HTTP version"));
+fn parse_request(raw: &[u8]) -> Result<Request, HttpErr> {
+    reject_bare_lf_or_nul(raw)?;
+    let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut req = httparse::Request::new(&mut hdr_buf);
+    let parsed_len = match req
+        .parse(raw)
+        .map_err(|_| (400, "malformed HTTP/1.1 request"))?
+    {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => return Err((400, "incomplete HTTP/1.1 request")),
     };
-    if !ALLOWED_METHODS.contains(method) {
+    if parsed_len != raw.len() {
+        return Err((400, "trailing bytes inside request head"));
+    }
+    if req.version != Some(1) {
+        return Err((400, "only HTTP/1.1 is supported"));
+    }
+    let method_str = req.method.ok_or((400, "missing method"))?;
+    if !ALLOWED_METHODS.contains(&method_str) {
         return Err((405, "unsupported HTTP method"));
     }
+    let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| (400, "invalid method"))?;
+    let target = req.path.ok_or((400, "missing request target"))?;
     let (path, query) =
         parse_and_validate_target(target).ok_or((400, "invalid or unsafe request path"))?;
+    let headers = validate_headers(req.headers)?;
     let (cl, has_te) = parse_content_length(&headers, MAX_REQ_BODY_BYTES, 400, 413)?;
     if has_te {
         return Err((400, "Transfer-Encoding forbidden"));
     }
     let mut host_hdr = None;
-    for &(name, val) in &headers {
-        if name.eq_ignore_ascii_case("host") && host_hdr.replace(val).is_some() {
+    for (name, val) in &headers {
+        if name.eq_ignore_ascii_case("host") && host_hdr.replace(val.as_str()).is_some() {
             return Err((400, "multiple Host headers"));
         }
     }
@@ -360,23 +382,47 @@ fn parse_request(raw: &[u8]) -> Result<Request<'_>, HttpErr> {
         .ok_or((400, "invalid Host header"))?;
     Ok(Request {
         method,
-        path,
-        query,
+        path: path.to_owned(),
+        query: query.map(str::to_owned),
         norm_host,
         headers,
         content_length: cl.unwrap_or(0),
     })
 }
 
-fn write_error<W: Write>(w: &mut W, (code, msg): HttpErr) -> io::Result<()> {
-    let reason = match code {
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        413 => "Payload Too Large",
-        431 => "Request Header Fields Too Large",
-        _ => "Bad Gateway",
+fn parse_response(raw: &[u8]) -> Result<(StatusCode, String, OwnedHeaders), HttpErr> {
+    reject_bare_lf_or_nul(raw).map_err(|_| (502, "invalid backend headers"))?;
+    let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut resp = httparse::Response::new(&mut hdr_buf);
+    let parsed_len = match resp
+        .parse(raw)
+        .map_err(|_| (502, "malformed backend response"))?
+    {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => return Err((502, "incomplete backend response")),
     };
+    if parsed_len != raw.len() {
+        return Err((502, "trailing bytes in backend response head"));
+    }
+    let version = resp.version.ok_or((502, "missing backend HTTP version"))?;
+    let raw_code = resp.code.ok_or((502, "missing backend status code"))?;
+    let status = StatusCode::from_u16(raw_code).map_err(|_| (502, "invalid backend status"))?;
+    if status.as_u16() < 200 {
+        return Err((502, "informational backend status unsupported"));
+    }
+    let reason = resp
+        .reason
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or(""));
+    let status_line = format!("HTTP/1.{version} {} {reason}", status.as_u16());
+    let headers = validate_headers(resp.headers).map_err(|_| (502, "invalid backend headers"))?;
+    Ok((status, status_line, headers))
+}
+
+fn write_error<W: Write>(w: &mut W, (code, msg): HttpErr) -> io::Result<()> {
+    let reason = StatusCode::from_u16(code)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("Bad Gateway");
     write!(
         w,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{msg}\n",
@@ -385,7 +431,7 @@ fn write_error<W: Write>(w: &mut W, (code, msg): HttpErr) -> io::Result<()> {
     w.flush()
 }
 
-fn collect_connection_tokens<'a>(headers: &[(&'a str, &'a str)]) -> Vec<&'a str> {
+fn collect_connection_tokens(headers: &[(String, String)]) -> Vec<&str> {
     headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
@@ -464,7 +510,7 @@ impl IngressServer {
         let route = self
             .config
             .config
-            .match_route(&req.norm_host, req.path)
+            .match_route(&req.norm_host, &req.path)
             .ok_or((404, "no matching ingress route"))?;
 
         let mut upstream = vsock_connect(&route.vsock_socket, route.guest_port)
@@ -472,13 +518,13 @@ impl IngressServer {
         let _ = upstream.set_read_timeout(Some(self.config.io_timeout));
         let _ = upstream.set_write_timeout(Some(self.config.io_timeout));
 
-        let target = rewrite_path(req.path, req.query, route);
+        let target = rewrite_path(&req.path, req.query.as_deref(), route);
         let mut out = format!(
             "{} {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
             req.method, req.norm_host
         );
         let dyn_req_hop = collect_connection_tokens(&req.headers);
-        for &(k, v) in &req.headers {
+        for (k, v) in &req.headers {
             if !is_hop_by_hop(k, &dyn_req_hop) && !k.eq_ignore_ascii_case("host") {
                 out.push_str(&format!("{k}: {v}\r\n"));
             }
@@ -496,19 +542,8 @@ impl IngressServer {
         let (resp_head, resp_leftover) = read_head(&mut upstream)
             .map_err(|_| (502, "malformed backend response"))?
             .ok_or((502, "empty backend response"))?;
-        let (status_line, resp_headers) =
-            parse_lines(&resp_head).map_err(|_| (502, "invalid backend headers"))?;
-        let code = status_line
-            .split(' ')
-            .nth(1)
-            .filter(|c| {
-                c.len() == 3
-                    && c.bytes().all(|b| b.is_ascii_digit())
-                    && status_line.starts_with("HTTP/1.")
-            })
-            .and_then(|c| c.parse::<u16>().ok())
-            .filter(|&c| c >= 200)
-            .ok_or((502, "invalid backend status line"))?;
+        let (status, status_line, resp_headers) = parse_response(&resp_head)?;
+        let code = status.as_u16();
 
         let (resp_cl, resp_te) = parse_content_length(&resp_headers, MAX_RESP_BYTES, 502, 502)?;
         if resp_te || resp_leftover.len() as u64 > MAX_RESP_BYTES {
@@ -517,7 +552,7 @@ impl IngressServer {
 
         let dyn_resp_hop = collect_connection_tokens(&resp_headers);
         let mut resp_out = format!("{status_line}\r\n");
-        for (k, v) in resp_headers {
+        for (k, v) in &resp_headers {
             if !is_hop_by_hop(k, &dyn_resp_hop) {
                 resp_out.push_str(&format!("{k}: {v}\r\n"));
             }
@@ -525,7 +560,7 @@ impl IngressServer {
         resp_out.push_str("Connection: close\r\n\r\n");
 
         if client.write_all(resp_out.as_bytes()).is_ok()
-            && req.method != "HEAD"
+            && req.method != Method::HEAD
             && code != 204
             && code != 304
         {

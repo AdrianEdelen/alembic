@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -11,9 +11,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use http::{HeaderName, HeaderValue, Method, StatusCode};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_HEADERS: usize = 128;
 pub const MAX_REQ_BODY_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_RESP_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -111,8 +115,6 @@ pub fn is_public_routable_ip(ip: IpAddr) -> bool {
             Some(v4) => is_public_v4(v4),
             None => {
                 let s = v6.segments();
-                // Allow only global unicast (2000::/3), excluding docs (2001:db8::/32),
-                // 6to4 (2002::/16), and IETF special-purpose / Teredo (2001::/23).
                 (s[0] & 0xe000) == 0x2000
                     && !(s[0] == 0x2001 && s[1] == 0x0db8)
                     && !(s[0] == 0x2001 && (s[1] & 0xfe00) == 0x0000)
@@ -157,18 +159,19 @@ impl<F: Fn(&str, u16) -> io::Result<Vec<IpAddr>> + Send + Sync> DnsResolver for 
     }
 }
 
-// --- 2. Hardened HTTP/1.1 Parser & Redirect Guard ---
+// --- 2. Audited HTTP/1.1 Parser (`httparse` + `http`) & Redirect Guard ---
 
 type HttpErr = (u16, &'static str);
 type HeadBuf = (Vec<u8>, Vec<u8>);
-type Headers<'a> = Vec<(&'a str, &'a str)>;
+type OwnedHeaders = Vec<(String, String)>;
 
-struct Request<'a> {
-    method: &'a str,
-    host: &'a str,
+struct Request {
+    method: Method,
+    scheme_https: bool,
+    host: String,
     port: u16,
     path: String,
-    headers: Headers<'a>,
+    headers: OwnedHeaders,
     content_length: u64,
 }
 
@@ -177,7 +180,6 @@ fn read_head<R: Read>(r: &mut R) -> Result<Option<HeadBuf>, HttpErr> {
     loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let leftover = buf.split_off(pos + 4);
-            buf.truncate(pos);
             return Ok(Some((buf, leftover)));
         }
         if buf.len() >= MAX_HEADER_BYTES {
@@ -194,51 +196,73 @@ fn read_head<R: Read>(r: &mut R) -> Result<Option<HeadBuf>, HttpErr> {
     }
 }
 
-fn parse_lines(raw: &[u8]) -> Result<(&str, Headers<'_>), HttpErr> {
-    let text = (!raw.contains(&0))
-        .then(|| std::str::from_utf8(raw).ok())
-        .flatten()
-        .ok_or((400, "invalid header bytes"))?;
-    let mut lines = text.split("\r\n");
-    let start = lines.next().ok_or((400, "empty request"))?;
-    let bad_ctl = |s: &str, tab: bool| {
-        s.bytes()
-            .any(|b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && !(tab && b == b'\t')))
-    };
-    if bad_ctl(start, false) {
-        return Err((400, "illegal control character"));
+fn reject_bare_lf_or_nul(raw: &[u8]) -> Result<(), HttpErr> {
+    if raw.contains(&0) {
+        return Err((400, "NUL byte in headers"));
     }
-    let mut headers = Vec::new();
-    for line in lines {
-        if line.is_empty() || line.starts_with([' ', '\t']) || bad_ctl(line, true) {
-            return Err((400, "obs-fold or control character in header"));
+    for (i, &b) in raw.iter().enumerate() {
+        if b == b'\n' && (i == 0 || raw[i - 1] != b'\r') {
+            return Err((400, "bare LF in headers"));
         }
-        let (name, val) = line.split_once(':').ok_or((400, "malformed header"))?;
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-        {
-            return Err((400, "invalid header name"));
+        if b == b'\r' && raw.get(i + 1) != Some(&b'\n') {
+            return Err((400, "bare CR in headers"));
         }
-        headers.push((name, val.trim_matches([' ', '\t'])));
     }
-    Ok((start, headers))
+    Ok(())
 }
 
-fn parse_request(raw: &[u8]) -> Result<Request<'_>, HttpErr> {
-    let (start, headers) = parse_lines(raw)?;
-    let parts: Vec<&str> = start.split(' ').collect();
-    let [method, target, "HTTP/1.1"] = parts.as_slice() else {
-        return Err((400, "invalid request line or HTTP version"));
+fn validate_headers(parsed: &[httparse::Header<'_>]) -> Result<OwnedHeaders, HttpErr> {
+    let mut out = Vec::with_capacity(parsed.len());
+    for h in parsed {
+        if HeaderName::from_bytes(h.name.as_bytes()).is_err() {
+            return Err((400, "invalid header name"));
+        }
+        if h.value
+            .iter()
+            .any(|&b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && b != b'\t'))
+        {
+            return Err((400, "control character in header value"));
+        }
+        let val_str = std::str::from_utf8(h.value)
+            .map_err(|_| (400, "non-UTF8 header value"))?
+            .trim_matches([' ', '\t']);
+        if HeaderValue::from_str(val_str).is_err() {
+            return Err((400, "invalid header value"));
+        }
+        out.push((h.name.to_owned(), val_str.to_owned()));
+    }
+    Ok(out)
+}
+
+fn parse_request(raw: &[u8]) -> Result<Request, HttpErr> {
+    reject_bare_lf_or_nul(raw)?;
+    let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut req = httparse::Request::new(&mut hdr_buf);
+    let parsed_len = match req
+        .parse(raw)
+        .map_err(|_| (400, "malformed HTTP/1.1 request"))?
+    {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => return Err((400, "incomplete HTTP/1.1 request")),
     };
-    if !ALLOWED_METHODS.contains(method) {
+    if parsed_len != raw.len() {
+        return Err((400, "trailing bytes inside request head"));
+    }
+    if req.version != Some(1) {
+        return Err((400, "only HTTP/1.1 is supported"));
+    }
+    let method_str = req.method.ok_or((400, "missing method"))?;
+    if !ALLOWED_METHODS.contains(&method_str) {
         return Err((405, "unsupported HTTP method"));
     }
+    let method = Method::from_bytes(method_str.as_bytes()).map_err(|_| (400, "invalid method"))?;
+    let target = req.path.ok_or((400, "missing request target"))?;
+    let headers = validate_headers(req.headers)?;
+
     let (mut host_hdr, mut cl) = (None, None);
-    for &(name, val) in &headers {
+    for (name, val) in &headers {
         if name.eq_ignore_ascii_case("host") {
-            if host_hdr.replace(val).is_some() {
+            if host_hdr.replace(val.as_str()).is_some() {
                 return Err((400, "multiple Host headers"));
             }
         } else if name.eq_ignore_ascii_case("content-length") {
@@ -256,6 +280,7 @@ fn parse_request(raw: &[u8]) -> Result<Request<'_>, HttpErr> {
             return Err((400, "Transfer-Encoding forbidden"));
         }
     }
+
     let (hdr_host, hdr_port) =
         split_host_port(host_hdr.ok_or((400, "missing Host"))?).ok_or((400, "bad Host"))?;
     let eq_host = |a: &str, b: &str| {
@@ -263,7 +288,8 @@ fn parse_request(raw: &[u8]) -> Result<Request<'_>, HttpErr> {
             .unwrap_or(a)
             .eq_ignore_ascii_case(b.strip_suffix('.').unwrap_or(b))
     };
-    let (host, port, path) = if *method == "CONNECT" {
+
+    let (scheme_https, host, port, path) = if method == Method::CONNECT {
         if cl.is_some() {
             return Err((400, "CONNECT must not carry a body"));
         }
@@ -273,37 +299,76 @@ fn parse_request(raw: &[u8]) -> Result<Request<'_>, HttpErr> {
         if !eq_host(h, hdr_host) || hdr_port.is_some_and(|hp| hp != p) {
             return Err((400, "Host disagrees with CONNECT target"));
         }
-        (h, p, String::new())
+        (false, h.to_owned(), p, String::new())
     } else if target.starts_with('/') {
         if target.starts_with("//") {
             return Err((400, "ambiguous origin-form target"));
         }
-        (hdr_host, hdr_port.unwrap_or(80), (*target).to_string())
+        (
+            false,
+            hdr_host.to_owned(),
+            hdr_port.unwrap_or(80),
+            target.to_owned(),
+        )
     } else {
-        if target.len() < 7 || !target[..7].eq_ignore_ascii_case("http://") {
-            return Err((403, "only http:// scheme permitted"));
-        }
-        let rest = &target[7..];
+        let (is_https, def_port, rest) =
+            if target.len() >= 7 && target[..7].eq_ignore_ascii_case("http://") {
+                (false, 80u16, &target[7..])
+            } else if target.len() >= 8 && target[..8].eq_ignore_ascii_case("https://") {
+                (true, 443u16, &target[8..])
+            } else {
+                return Err((403, "only http:// and https:// schemes permitted"));
+            };
         let (auth, path) = match rest.find(['/', '?']) {
             Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_string()),
             Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
             None => (rest, "/".to_string()),
         };
         let (h, p_opt) = split_host_port(auth).ok_or((400, "bad URI"))?;
-        let p = p_opt.unwrap_or(80);
-        if !eq_host(h, hdr_host) || hdr_port.unwrap_or(80) != p {
+        let p = p_opt.unwrap_or(def_port);
+        if !eq_host(h, hdr_host) || hdr_port.unwrap_or(def_port) != p {
             return Err((400, "Host disagrees with request target"));
         }
-        (h, p, path)
+        (is_https, h.to_owned(), p, path)
     };
+
     Ok(Request {
         method,
+        scheme_https,
         host,
         port,
         path,
         headers,
         content_length: cl.unwrap_or(0),
     })
+}
+
+fn parse_response(raw: &[u8]) -> Result<(StatusCode, String, OwnedHeaders), HttpErr> {
+    reject_bare_lf_or_nul(raw).map_err(|_| (502, "invalid upstream headers"))?;
+    let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut resp = httparse::Response::new(&mut hdr_buf);
+    let parsed_len = match resp
+        .parse(raw)
+        .map_err(|_| (502, "malformed upstream response"))?
+    {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => return Err((502, "incomplete upstream response")),
+    };
+    if parsed_len != raw.len() {
+        return Err((502, "trailing bytes in upstream response head"));
+    }
+    let version = resp.version.ok_or((502, "missing upstream HTTP version"))?;
+    let raw_code = resp.code.ok_or((502, "missing upstream status code"))?;
+    let status = StatusCode::from_u16(raw_code).map_err(|_| (502, "invalid upstream status"))?;
+    if status.as_u16() < 200 {
+        return Err((502, "informational upstream status unsupported"));
+    }
+    let reason = resp
+        .reason
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or(""));
+    let status_line = format!("HTTP/1.{version} {} {reason}", status.as_u16());
+    let headers = validate_headers(resp.headers).map_err(|_| (502, "invalid upstream headers"))?;
+    Ok((status, status_line, headers))
 }
 
 fn split_host_port(auth: &str) -> Option<(&str, Option<u16>)> {
@@ -362,13 +427,10 @@ pub fn is_redirect_location_allowed(location: &str, policy: &EgressPolicy) -> bo
 }
 
 fn write_error<W: Write>(w: &mut W, (code, msg): HttpErr) -> io::Result<()> {
-    let reason = match code {
-        400 => "Bad Request",
-        403 => "Forbidden",
-        405 => "Method Not Allowed",
-        413 => "Payload Too Large",
-        _ => "Bad Gateway",
-    };
+    let reason = StatusCode::from_u16(code)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("Bad Gateway");
     write!(
         w,
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{msg}\n",
@@ -377,11 +439,47 @@ fn write_error<W: Write>(w: &mut W, (code, msg): HttpErr) -> io::Result<()> {
     w.flush()
 }
 
-// --- 3. Proxy Server (TCP + Unix Socket Listeners) ---
+// --- 3. TLS Client Config & Proxy Server ---
+
+pub fn build_tls_client_config(extra_ca_pem: Option<&[u8]>) -> io::Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(pem) = extra_ca_pem {
+        let mut cursor = BufReader::new(pem);
+        let certs: Vec<_> =
+            rustls_pemfile::certs(&mut cursor).collect::<Result<Vec<_>, io::Error>>()?;
+        if certs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "extra_ca_pem contains no PEM certificates",
+            ));
+        }
+        let (added, _) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "extra_ca_pem contained no valid certificates",
+            ));
+        }
+    }
+    #[expect(
+        deprecated,
+        reason = "ring provider intentionally used for compact offline Nix builds"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
     pub policy: EgressPolicy,
+    /// Optional additional trusted CA bundle (PEM) for deterministic offline TLS tests.
+    pub extra_ca_pem: Option<Vec<u8>>,
     /// Test-only escape hatch for loopback mock upstreams. Never compiled into production builds.
     #[cfg(any(test, feature = "test-hooks"))]
     pub allow_private_ips_for_test: bool,
@@ -392,6 +490,7 @@ impl ProxyConfig {
     pub fn new(policy: EgressPolicy) -> Self {
         Self {
             policy,
+            extra_ca_pem: None,
             #[cfg(any(test, feature = "test-hooks"))]
             allow_private_ips_for_test: false,
             io_timeout: Duration::from_secs(10),
@@ -413,11 +512,17 @@ impl ProxyConfig {
 pub struct ProxyServer {
     config: ProxyConfig,
     resolver: Arc<dyn DnsResolver>,
+    tls_config: Option<Arc<ClientConfig>>,
 }
 
 impl ProxyServer {
     pub fn new(config: ProxyConfig, resolver: Arc<dyn DnsResolver>) -> Self {
-        Self { config, resolver }
+        let tls_config = build_tls_client_config(config.extra_ca_pem.as_deref()).ok();
+        Self {
+            config,
+            resolver,
+            tls_config,
+        }
     }
 
     pub fn with_system_dns(config: ProxyConfig) -> Self {
@@ -436,8 +541,8 @@ impl ProxyServer {
             return Ok(());
         };
         let req = parse_request(&head_bytes)?;
-        let is_connect = req.method == "CONNECT";
-        let norm_host = normalize_domain_host(req.host)
+        let is_connect = req.method == Method::CONNECT;
+        let norm_host = normalize_domain_host(&req.host)
             .ok_or((403, "raw IP literal or invalid host blocked"))?;
         if !self
             .config
@@ -474,11 +579,32 @@ impl ProxyServer {
 
         if is_connect {
             handle_connect(client, upstream, &leftover)
-        } else {
-            handle_http(
+        } else if req.scheme_https {
+            let tls_cfg = self
+                .tls_config
+                .clone()
+                .ok_or((502, "TLS client configuration invalid"))?;
+            let server_name =
+                ServerName::try_from(norm_host.clone()).map_err(|_| (403, "invalid TLS SNI"))?;
+            let conn = ClientConnection::new(tls_cfg, server_name)
+                .map_err(|_| (502, "failed initializing TLS connection"))?;
+            let mut tls_stream = StreamOwned::new(conn, upstream);
+            handle_http_over(
                 client,
-                upstream,
+                &mut tls_stream,
                 &norm_host,
+                443,
+                &req,
+                &leftover,
+                &self.config.policy,
+            )
+        } else {
+            let mut upstream = upstream;
+            handle_http_over(
+                client,
+                &mut upstream,
+                &norm_host,
+                80,
                 &req,
                 &leftover,
                 &self.config.policy,
@@ -629,15 +755,16 @@ fn handle_connect<S: ClientStream>(
     Ok(())
 }
 
-fn handle_http<S: ClientStream>(
+fn handle_http_over<S: ClientStream, U: Read + Write>(
     client: &mut S,
-    mut upstream: TcpStream,
+    upstream: &mut U,
     norm_host: &str,
-    req: &Request<'_>,
+    default_port: u16,
+    req: &Request,
     leftover: &[u8],
     policy: &EgressPolicy,
 ) -> Result<(), HttpErr> {
-    let host_val = if req.port == 80 {
+    let host_val = if req.port == default_port {
         norm_host.to_string()
     } else {
         format!("{norm_host}:{}", req.port)
@@ -647,7 +774,7 @@ fn handle_http<S: ClientStream>(
         req.method, req.path
     );
     let dyn_req_hop = collect_connection_tokens(&req.headers);
-    for &(k, v) in &req.headers {
+    for (k, v) in &req.headers {
         if !is_hop_by_hop(k, &dyn_req_hop) && !k.eq_ignore_ascii_case("host") {
             out.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -655,28 +782,17 @@ fn handle_http<S: ClientStream>(
     out.push_str("\r\n");
     upstream
         .write_all(out.as_bytes())
-        .map_err(|_| (502, "upstream write failed"))?;
+        .map_err(|_| (502, "upstream write or TLS handshake failed"))?;
     if req.content_length > 0 {
-        relay_request_body(leftover, client, &mut upstream, req.content_length)?;
+        relay_request_body(leftover, client, upstream, req.content_length)?;
     }
     let _ = upstream.flush();
 
-    let (resp_head, resp_leftover) = read_head(&mut upstream)
-        .map_err(|_| (502, "malformed upstream response"))?
+    let (resp_head, resp_leftover) = read_head(upstream)
+        .map_err(|_| (502, "malformed upstream response or TLS error"))?
         .ok_or((502, "empty upstream response"))?;
-    let (status_line, resp_headers) =
-        parse_lines(&resp_head).map_err(|_| (502, "invalid upstream headers"))?;
-    let code = status_line
-        .split(' ')
-        .nth(1)
-        .filter(|c| {
-            c.len() == 3
-                && c.bytes().all(|b| b.is_ascii_digit())
-                && status_line.starts_with("HTTP/1.")
-        })
-        .and_then(|c| c.parse::<u16>().ok())
-        .filter(|&c| c >= 200)
-        .ok_or((502, "invalid upstream status"))?;
+    let (status, status_line, resp_headers) = parse_response(&resp_head)?;
+    let code = status.as_u16();
 
     let (resp_cl, resp_te) = parse_response_framing(&resp_headers)?;
     if (resp_cl.is_some() && resp_te) || resp_leftover.len() as u64 > MAX_RESP_BYTES {
@@ -687,7 +803,7 @@ fn handle_http<S: ClientStream>(
         let locs: Vec<&str> = resp_headers
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("location"))
-            .map(|(_, v)| *v)
+            .map(|(_, v)| v.as_str())
             .collect();
         if locs.len() > 1
             || locs
@@ -700,14 +816,14 @@ fn handle_http<S: ClientStream>(
 
     let dyn_resp_hop = collect_connection_tokens(&resp_headers);
     let mut resp_out = format!("{status_line}\r\n");
-    for (k, v) in resp_headers {
+    for (k, v) in &resp_headers {
         if !is_hop_by_hop(k, &dyn_resp_hop) {
             resp_out.push_str(&format!("{k}: {v}\r\n"));
         }
     }
     resp_out.push_str("Connection: close\r\n\r\n");
     if client.write_all(resp_out.as_bytes()).is_ok()
-        && req.method != "HEAD"
+        && req.method != Method::HEAD
         && code != 204
         && code != 304
     {
@@ -717,7 +833,7 @@ fn handle_http<S: ClientStream>(
             && max_body > first as u64
         {
             let remaining = max_body - first as u64;
-            match io::copy(&mut (&mut upstream).take(remaining), client) {
+            match io::copy(&mut upstream.take(remaining), client) {
                 Ok(copied) => {
                     if let Some(cl) = resp_cl
                         && (first as u64 + copied) < cl
@@ -766,9 +882,9 @@ fn relay_request_body<R: Read, W: Write>(
     Ok(())
 }
 
-fn parse_response_framing(headers: &[(&str, &str)]) -> Result<(Option<u64>, bool), HttpErr> {
+fn parse_response_framing(headers: &[(String, String)]) -> Result<(Option<u64>, bool), HttpErr> {
     let (mut cl, mut has_te) = (None, false);
-    for &(name, val) in headers {
+    for (name, val) in headers {
         if name.eq_ignore_ascii_case("content-length") {
             if cl.is_some() || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                 return Err((502, "invalid or duplicate upstream Content-Length"));
@@ -787,7 +903,7 @@ fn parse_response_framing(headers: &[(&str, &str)]) -> Result<(Option<u64>, bool
     Ok((cl, has_te))
 }
 
-fn collect_connection_tokens<'a>(headers: &[(&'a str, &'a str)]) -> Vec<&'a str> {
+fn collect_connection_tokens(headers: &[(String, String)]) -> Vec<&str> {
     headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))

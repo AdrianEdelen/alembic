@@ -21,11 +21,19 @@ test-hooks = ["alembic-egress-proxy/test-hooks"]
 alembic-egress-proxy = { path = "../egress-proxy" }
 alembic-gatekeeper = { path = "../gatekeeper" }
 alembic-vmm = { path = "../vmm" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+http = "1"
+httparse = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 state-btrfs = { path = "../state-btrfs" }
+tar = "0.4"
+webpki-roots = "1"
 
 [dev-dependencies]
 alembic-egress-proxy = { path = "../egress-proxy", features = ["test-hooks"] }
 alembic-oci-fetcher = { path = ".", features = ["test-hooks"] }
+rcgen = "0.13"
