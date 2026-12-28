@@ -97,20 +97,18 @@
             --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
             --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
             --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
-        '';
-      };
-
-      alembicctlPkg = mkCratePkg "alembicctl" {
-        nativeBuildInputs = [ pkgs.makeWrapper ];
-        postInstall = ''
-          wrapProgram $out/bin/alembicctl \
+          wrapProgram $out/bin/alembicd \
             --set-default ALEMBIC_KERNEL "${pkgs.linux}/bzImage" \
             --set-default ALEMBIC_INITRAMFS "${guestInitramfs}" \
+            --set-default ALEMBIC_FFI_NOTES_SVC "${ffiNotesSvc}" \
             --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
+            --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
             --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
             --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
         '';
       };
+
+      alembicctlPkg = mkCratePkg "alembicctl" { };
 
       alembicVerifyPkg = mkCratePkg "alembic-verify" {
         nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -186,6 +184,11 @@
         ffi-sqlite = ffiImages.ffiSqlite;
         guest-kernel = pkgs.linux;
         guest-initramfs = guestInitramfs;
+      };
+
+      apps.${system}.alembicd = {
+        type = "app";
+        program = "${alembicPkg}/bin/alembicd";
       };
 
       devShells.${system}.default = pkgs.mkShell {

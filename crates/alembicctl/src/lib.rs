@@ -4,30 +4,29 @@
 
 use std::env;
 use std::fmt;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs;
 use std::io::{BufRead, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use alembic_ab_boot::{BootState, Slot, sha256_file};
-use alembic_control_api::{ControlRequest, ControlResponse, ControlResult, ErrorCode, call_unix};
+use alembic_control_api::{
+    ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, call_unix,
+};
 use alembic_gatekeeper::{
     EgressClass, HostPolicy, Integrity, MountIntent, MountSpec, OverrideGrant, Sensitivity,
     WorkspaceReq, decode_hex_array, sign_override_grant,
 };
-use alembic_vmm::{BoxConfig, ResourceLimits, StateMount, run_ephemeral};
 use ed25519_dalek::SigningKey;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use state_btrfs::{Branch, BranchIntent, DiffEntry, Lease, Snapshot, Volume, VolumeMode};
 
 /// Default operator Control API Unix domain socket path.
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/alembic/control.sock";
 
 static BRANCH_SEQ: AtomicU64 = AtomicU64::new(0);
-static RUNTIME_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub enum CliError {
@@ -35,7 +34,6 @@ pub enum CliError {
     Io(String),
     Rpc { code: ErrorCode, message: String },
     PolicyDenied(String),
-    Runner(String),
 }
 
 impl fmt::Display for CliError {
@@ -45,157 +43,11 @@ impl fmt::Display for CliError {
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::Rpc { code, message } => write!(f, "control API error ({code:?}): {message}"),
             Self::PolicyDenied(msg) => write!(f, "policy denied: {msg}"),
-            Self::Runner(msg) => write!(f, "workload runner failed: {msg}"),
         }
     }
 }
 
 impl std::error::Error for CliError {}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunOutcome {
-    pub exit_code: i32,
-    pub output: String,
-}
-
-/// Pluggable workload execution backend for `alembicctl run`.
-pub trait BranchRunner {
-    fn run_branch(
-        &self,
-        branch_path: &Path,
-        rootfs_override: Option<&Path>,
-        command: &[String],
-    ) -> Result<RunOutcome, String>;
-
-    /// Executes a workload on `branch_path` with the requested `egress` policy.
-    /// Backends that do not wire an egress proxy MUST override this to fail closed.
-    fn run_on_branch(
-        &self,
-        branch_path: &Path,
-        rootfs_override: Option<&Path>,
-        _egress: &EgressClass,
-        command: &[String],
-    ) -> Result<RunOutcome, String> {
-        self.run_branch(branch_path, rootfs_override, command)
-    }
-}
-
-/// Default zero-NIC KVM microVM runner backed by `alembic-vmm`.
-#[derive(Debug, Clone)]
-pub struct VmmBranchRunner {
-    pub kernel: PathBuf,
-    pub initramfs: Option<PathBuf>,
-    pub default_rootfs: PathBuf,
-    pub cloud_hypervisor_bin: PathBuf,
-    pub virtiofsd_bin: PathBuf,
-    pub timeout: Duration,
-}
-
-impl VmmBranchRunner {
-    pub fn from_env() -> Self {
-        let env_path = |key: &str, default: &str| {
-            env::var_os(key)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(default))
-        };
-        let initramfs = env::var_os("ALEMBIC_INITRAMFS")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let p = PathBuf::from("/opt/alembic/guest-initramfs.cpio.gz");
-                p.exists().then_some(p)
-            });
-        let timeout_secs = env::var("ALEMBIC_RUN_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&s| s > 0)
-            .unwrap_or(60);
-        Self {
-            kernel: env_path("ALEMBIC_KERNEL", "/opt/alembic/bzImage"),
-            initramfs,
-            default_rootfs: env_path(
-                "ALEMBIC_FFI_WORKSPACE",
-                "/opt/alembic/ffi-workspace-busybox",
-            ),
-            cloud_hypervisor_bin: env_path("ALEMBIC_CLOUD_HYPERVISOR", "cloud-hypervisor"),
-            virtiofsd_bin: env_path("ALEMBIC_VIRTIOFSD", "virtiofsd"),
-            timeout: Duration::from_secs(timeout_secs),
-        }
-    }
-}
-
-struct TempRuntimeDir(PathBuf);
-
-impl Drop for TempRuntimeDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-impl BranchRunner for VmmBranchRunner {
-    fn run_on_branch(
-        &self,
-        branch_path: &Path,
-        rootfs_override: Option<&Path>,
-        egress: &EgressClass,
-        command: &[String],
-    ) -> Result<RunOutcome, String> {
-        if *egress != EgressClass::None {
-            return Err(format!(
-                "VmmBranchRunner does not wire egress_vsock; refusing non-none egress {egress:?} (fail closed)"
-            ));
-        }
-        self.run_branch(branch_path, rootfs_override, command)
-    }
-
-    fn run_branch(
-        &self,
-        branch_path: &Path,
-        rootfs_override: Option<&Path>,
-        command: &[String],
-    ) -> Result<RunOutcome, String> {
-        let seq = RUNTIME_SEQ.fetch_add(1, Ordering::Relaxed);
-        let run_dir = env::temp_dir().join(format!("alembicctl-vm-{}-{seq}", std::process::id()));
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&run_dir)
-            .map_err(|e| format!("create runtime dir {}: {e}", run_dir.display()))?;
-        fs::set_permissions(&run_dir, Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod runtime dir {}: {e}", run_dir.display()))?;
-        let _cleanup = TempRuntimeDir(run_dir.clone());
-
-        let mut limits = ResourceLimits::default_for_box(256);
-        limits.strict = env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
-
-        let cfg = BoxConfig {
-            kernel: self.kernel.clone(),
-            initramfs: self.initramfs.clone(),
-            rootfs_dir: rootfs_override
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.default_rootfs.clone()),
-            state: Some(StateMount {
-                host_dir: branch_path.to_path_buf(),
-                read_only: false,
-            }),
-            secrets_dir: None,
-            vsock: None,
-            egress_vsock: None,
-            memory_mib: 256,
-            cpus: 1,
-            limits: Some(limits),
-            runtime_dir: run_dir,
-            command_override: command.to_vec(),
-            cloud_hypervisor_bin: self.cloud_hypervisor_bin.clone(),
-            virtiofsd_bin: self.virtiofsd_bin.clone(),
-        };
-
-        let res = run_ephemeral(&cfg, self.timeout).map_err(|e| e.to_string())?;
-        Ok(RunOutcome {
-            exit_code: res.exit_code,
-            output: res.serial_log,
-        })
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalOpts {
@@ -230,6 +82,7 @@ pub enum Command {
         volume: String,
         branch_id: Option<String>,
         egress: EgressClass,
+        egress_allow: Vec<EgressTarget>,
         integrity: Integrity,
         override_path: Option<PathBuf>,
         rootfs: Option<PathBuf>,
@@ -288,8 +141,8 @@ pub fn usage_text() -> &'static str {
        volumes init <name> [--mode branchable|exclusive] [--sensitivity sensitive|public] [--integrity trusted|untrusted]\n\
        label <volume> --sensitivity sensitive|public --integrity trusted|untrusted\n\
        run --volume <vol> [--branch <id>] [--egress none|restricted:<policy>|unrestricted]\n\
-           [--integrity untrusted|trusted] [--override <grant.json>] [--rootfs <dir>]\n\
-           [--yes|--no] [--declassify] -- <cmd...>\n\
+           [--egress-allow <host:port>]... [--integrity untrusted|trusted] [--override <grant.json>]\n\
+           [--rootfs <dir>] [--yes|--no] [--declassify] -- <cmd...>\n\
        rewind <volume> <snapshot>\n\
        discard <branch-id>\n\
        update stage --generation <id> --version <v> --security-version <sv> --signature-hex <hex> --artifact <path>\n\
@@ -347,6 +200,32 @@ fn parse_integrity(s: &str) -> Result<Integrity, CliError> {
             "invalid integrity '{other}' (expected 'trusted' or 'untrusted')"
         ))),
     }
+}
+
+fn parse_egress_allow(s: &str) -> Result<EgressTarget, CliError> {
+    let (host, port_str) = s.rsplit_once(':').ok_or_else(|| {
+        CliError::Usage(format!(
+            "invalid --egress-allow '{s}' (expected <host:port>)"
+        ))
+    })?;
+    if host.is_empty() {
+        return Err(CliError::Usage(format!(
+            "invalid --egress-allow '{s}': empty host"
+        )));
+    }
+    let port = port_str
+        .parse::<u16>()
+        .map_err(|e| CliError::Usage(format!("invalid port in --egress-allow '{s}': {e}")))?;
+    if port == 0 {
+        return Err(CliError::Usage(format!(
+            "invalid --egress-allow '{s}': port must be > 0"
+        )));
+    }
+    Ok(EgressTarget {
+        host: host.to_string(),
+        port,
+        allow_connect: true,
+    })
 }
 
 pub fn parse_egress(s: &str) -> Result<EgressClass, CliError> {
@@ -526,6 +405,7 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
     let mut volume: Option<String> = None;
     let mut branch_id: Option<String> = None;
     let mut egress = EgressClass::None;
+    let mut egress_allow: Vec<EgressTarget> = Vec::new();
     let mut integrity = Integrity::Untrusted;
     let mut override_path: Option<PathBuf> = None;
     let mut rootfs: Option<PathBuf> = None;
@@ -546,6 +426,12 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
             branch_id = Some(take_opt_value(args, &mut i, "--branch")?);
         } else if a == "--egress" || a.starts_with("--egress=") {
             egress = parse_egress(&take_opt_value(args, &mut i, "--egress")?)?;
+        } else if a == "--egress-allow" || a.starts_with("--egress-allow=") {
+            egress_allow.push(parse_egress_allow(&take_opt_value(
+                args,
+                &mut i,
+                "--egress-allow",
+            )?)?);
         } else if a == "--integrity" || a.starts_with("--integrity=") {
             integrity = parse_integrity(&take_opt_value(args, &mut i, "--integrity")?)?;
         } else if a == "--override" || a.starts_with("--override=") {
@@ -591,6 +477,7 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
         volume,
         branch_id,
         egress,
+        egress_allow,
         integrity,
         override_path,
         rootfs,
@@ -1266,13 +1153,13 @@ fn handle_label<W: Write>(
 #[allow(clippy::too_many_arguments)]
 fn handle_run<R: BufRead, W1: Write, W2: Write>(
     global: &GlobalOpts,
-    runner: &dyn BranchRunner,
     stdin: &mut R,
     out: &mut W1,
     err_out: &mut W2,
     volume: String,
     branch_id: Option<String>,
     egress: EgressClass,
+    egress_allow: Vec<EgressTarget>,
     integrity: Integrity,
     override_path: Option<PathBuf>,
     rootfs: Option<PathBuf>,
@@ -1306,7 +1193,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
     let workspace = WorkspaceReq {
         id: ws_id,
         integrity,
-        egress: egress.clone(),
+        egress,
         mounts: vec![MountSpec {
             volume_id: volume.clone(),
             intent: MountIntent::BranchCommit,
@@ -1315,20 +1202,32 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         secrets: vec![],
     };
 
-    let branch_path = match send_rpc(
+    let (exit_code, output, diff) = match send_rpc(
         &global.socket,
-        &ControlRequest::BranchVolume {
+        &ControlRequest::RunWorkspace {
             volume: volume.clone(),
             branch_id: branch_id.clone(),
             intent: BranchIntent::Commit,
             workspace: workspace.clone(),
             override_grant: override_grant.clone(),
+            rootfs: rootfs.map(|p| p.display().to_string()),
+            egress_allow,
+            command,
+            timeout_secs: env::var("ALEMBIC_RUN_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&s| s > 0),
         },
     ) {
-        Ok(ControlResult::BranchVolume { path, .. }) => PathBuf::from(path),
+        Ok(ControlResult::RunWorkspace {
+            exit_code,
+            output,
+            diff,
+            ..
+        }) => (exit_code, output, diff),
         Ok(other) => {
             return Err(CliError::Io(format!(
-                "unexpected BranchVolume response: {other:?}"
+                "unexpected RunWorkspace response: {other:?}"
             )));
         }
         Err(CliError::Rpc {
@@ -1387,89 +1286,16 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         Err(e) => return Err(e),
     };
 
-    // Attach live process ID to prevent concurrent commit/discard while the workload runs.
-    if let Err(err) = send_rpc(
-        &global.socket,
-        &ControlRequest::AttachBranch {
-            branch_id: branch_id.clone(),
-            pid: std::process::id(),
-        },
-    ) {
-        let _ = send_rpc(
-            &global.socket,
-            &ControlRequest::DiscardBranch {
-                branch_id: branch_id.clone(),
-            },
-        );
-        return Err(err);
-    }
-
-    // Execute workload against the admitted CoW branch; always detach before diff/commit/discard.
-    let run_result = runner.run_on_branch(&branch_path, rootfs.as_deref(), &egress, &command);
-    let detach_res = send_rpc(
-        &global.socket,
-        &ControlRequest::DetachBranch {
-            branch_id: branch_id.clone(),
-        },
-    );
-    let run_outcome = match run_result {
-        Ok(res) => {
-            detach_res?;
-            res
-        }
-        Err(err) => {
-            let _ = send_rpc(
-                &global.socket,
-                &ControlRequest::DiscardBranch {
-                    branch_id: branch_id.clone(),
-                },
-            );
-            return Err(CliError::Runner(err));
-        }
-    };
-
-    // Outside-in diff via host Control API.
-    let diff = match send_rpc(
-        &global.socket,
-        &ControlRequest::DiffBranch {
-            volume: volume.clone(),
-            branch_id: branch_id.clone(),
-        },
-    ) {
-        Ok(ControlResult::DiffBranch { entries, .. }) => entries,
-        Ok(other) => {
-            let _ = send_rpc(
-                &global.socket,
-                &ControlRequest::DiscardBranch {
-                    branch_id: branch_id.clone(),
-                },
-            );
-            return Err(CliError::Io(format!(
-                "unexpected DiffBranch response: {other:?}"
-            )));
-        }
-        Err(e) => {
-            let _ = send_rpc(
-                &global.socket,
-                &ControlRequest::DiscardBranch {
-                    branch_id: branch_id.clone(),
-                },
-            );
-            return Err(e);
-        }
-    };
-
     if !global.json {
-        if !run_outcome.output.is_empty() {
-            write!(out, "{}", run_outcome.output).map_err(|e| CliError::Io(e.to_string()))?;
-            if !run_outcome.output.ends_with('\n') {
+        if !output.is_empty() {
+            write!(out, "{output}").map_err(|e| CliError::Io(e.to_string()))?;
+            if !output.ends_with('\n') {
                 writeln!(out).map_err(|e| CliError::Io(e.to_string()))?;
             }
         }
         writeln!(
             out,
-            "Workload exited with status {} on branch '{branch_id}' (volume '{volume}')",
-            run_outcome.exit_code
+            "Workload exited with status {exit_code} on branch '{branch_id}' (volume '{volume}')"
         )
         .map_err(|e| CliError::Io(e.to_string()))?;
         writeln!(out, "Outside-in diff ({} entries):", diff.len())
@@ -1565,8 +1391,8 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
                     snapshot: Some(snapshot),
                     tainted: Some(tainted),
                     declassified: declassify && !tainted,
-                    exit_code: run_outcome.exit_code,
-                    output: run_outcome.output,
+                    exit_code,
+                    output,
                     diff,
                 },
             );
@@ -1616,8 +1442,8 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
                     snapshot: None,
                     tainted: None,
                     declassified: false,
-                    exit_code: run_outcome.exit_code,
-                    output: run_outcome.output,
+                    exit_code,
+                    output,
                     diff,
                 },
             );
@@ -1925,10 +1751,9 @@ fn handle_override_trust_key<W: Write>(
     .map_err(|e| CliError::Io(e.to_string()))
 }
 
-/// Parse and execute a `alembicctl` invocation using caller-provided I/O and `BranchRunner`.
+/// Parse and execute an `alembicctl` invocation using caller-provided I/O (delegating VM execution to `alembicd`).
 pub fn execute<R: BufRead, W1: Write, W2: Write>(
     args: &[String],
-    runner: &dyn BranchRunner,
     stdin: &mut R,
     stdout: &mut W1,
     stderr: &mut W2,
@@ -1955,6 +1780,7 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             volume,
             branch_id,
             egress,
+            egress_allow,
             integrity,
             override_path,
             rootfs,
@@ -1963,13 +1789,13 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             command,
         } => handle_run(
             &parsed.global,
-            runner,
             stdin,
             stdout,
             stderr,
             volume,
             branch_id,
             egress,
+            egress_allow,
             integrity,
             override_path,
             rootfs,

@@ -14,7 +14,23 @@ Early experimental headless prototype — not production-hardened. No desktop GU
 - `x86_64-linux` with `/dev/kvm`
 - Nix with flakes enabled
 
-## Verification & Run
+## Host Runtime Quickstart
+
+Start the host daemon (auto-detects Btrfs or falls back to directory CoW copies):
+
+```sh
+nix run .#alembicd -- --root /tmp/alembic --operator-sock /tmp/alembic/control.sock --planner-sock /tmp/alembic/planner.sock
+```
+
+In another terminal, initialize a volume, run a command in an isolated microVM, review the outside-in diff, and choose Keep or Discard:
+
+```sh
+export ALEMBIC_CONTROL_SOCK=/tmp/alembic/control.sock
+nix run .#alembicctl -- volumes init repo --mode branchable --sensitivity sensitive --integrity trusted
+nix run .#alembicctl -- run --volume repo -- sh -c 'echo patched > /var/lib/app/hello.txt'
+```
+
+## Verification & Demos
 
 ```sh
 nix flake check --print-build-logs                        # format, lint, Lean 4 proofs, diff fuzzers, crates, initramfs
@@ -24,7 +40,7 @@ nix run .#alembic-verify -- redteam --root /tmp/alembic-rt --driver dir
 nix run .#alembic-verify -- m1-verify --root /tmp/alembic-m1
 nix run .#alembic-verify -- m2-verify --root /tmp/alembic-m2 --driver dir
 nix run .#alembic-verify -- oci-verify --root /tmp/alembic-oci --driver dir
-nix run .#alembicctl -- --help
+nix run .#alembic-verify -- workflows --root /tmp/alembic-wf --driver dir
 ```
 
 ## Documentation

@@ -1788,3 +1788,415 @@ fn red_team_planner_forced_untrusted_propagated_taint_branch_ownership_and_rewin
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges() {
+    use alembic_control_api::{
+        EgressTarget, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
+    };
+    use std::time::Duration;
+
+    struct TestExecutor;
+    impl WorkspaceExecutor for TestExecutor {
+        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+            if req.command.first().map(String::as_str) == Some("fail") {
+                return Err("boom".into());
+            }
+            if req.command.first().map(String::as_str) == Some("egress-fail") {
+                return Err("restricted egress missing allowlist (fail closed)".into());
+            }
+            fs::write(req.branch_path.join("out.txt"), b"hello").map_err(|e| e.to_string())?;
+            Ok(WorkspaceExecOutcome {
+                exit_code: 0,
+                output: "secret-snippet".into(),
+            })
+        }
+    }
+
+    let root = temp_dir("planner-hardening");
+    let state_root = root.join("state");
+    let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
+    let boot = BootStore::new(state_root.join("boot_state.json"));
+    let server = ControlServer::with_config(
+        state,
+        boot,
+        state_root,
+        verifying_key_from_signing_key(&BOOT_SK),
+        vec![current_euid()],
+        vec![current_euid()],
+    )
+    .with_executor(Arc::new(TestExecutor))
+    .with_planner_limits(2, 10, Duration::from_secs(60));
+
+    for (name, sens) in [
+        ("priv", Sensitivity::Sensitive),
+        ("pub", Sensitivity::Public),
+    ] {
+        assert!(matches!(
+            server.handle_request(ControlRequest::InitVolume {
+                name: name.into(),
+                mode: VolumeMode::Branchable,
+                sensitivity: sens,
+                integrity: Integrity::Trusted,
+            }),
+            ControlResponse::Ok { .. }
+        ));
+    }
+
+    let ws_for = |id: &str, vol: &str, branch: &str, intent: MountIntent, egress: EgressClass| {
+        WorkspaceReq {
+            id: id.into(),
+            integrity: Integrity::Untrusted,
+            egress,
+            mounts: vec![MountSpec {
+                volume_id: vol.into(),
+                intent,
+                branch_id: Some(branch.into()),
+            }],
+            secrets: vec![],
+        }
+    };
+
+    // 1. Planner cannot pass operator-only egress_allow or rootfs.
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            1001,
+            ControlRequest::RunWorkspace {
+                volume: "pub".into(),
+                branch_id: "bp-op-only".into(),
+                intent: BranchIntent::Commit,
+                workspace: ws_for(
+                    "ws-op-only",
+                    "pub",
+                    "bp-op-only",
+                    MountIntent::BranchCommit,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+                rootfs: None,
+                egress_allow: vec![EgressTarget {
+                    host: "example.com".into(),
+                    port: 443,
+                    allow_connect: true,
+                }],
+                command: vec!["ok".into()],
+                timeout_secs: Some(5),
+            },
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            1001,
+            ControlRequest::RunWorkspace {
+                volume: "pub".into(),
+                branch_id: "bp-rootfs".into(),
+                intent: BranchIntent::Commit,
+                workspace: ws_for(
+                    "ws-rootfs",
+                    "pub",
+                    "bp-rootfs",
+                    MountIntent::BranchCommit,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+                rootfs: Some("/tmp/bad".into()),
+                egress_allow: vec![],
+                command: vec!["ok".into()],
+                timeout_secs: Some(5),
+            },
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
+    // 2. Operator RunWorkspace happy path + ForkDiscard auto-cleanup + failure cleanup.
+    match server.handle_request(ControlRequest::RunWorkspace {
+        volume: "pub".into(),
+        branch_id: "op-discard".into(),
+        intent: BranchIntent::Discard,
+        workspace: ws_for(
+            "ws-op-d",
+            "pub",
+            "op-discard",
+            MountIntent::ForkDiscard,
+            EgressClass::None,
+        ),
+        override_grant: None,
+        rootfs: None,
+        egress_allow: vec![],
+        command: vec!["ok".into()],
+        timeout_secs: Some(5),
+    }) {
+        ControlResponse::Ok {
+            result: ControlResult::RunWorkspace {
+                exit_code, diff, ..
+            },
+        } => {
+            assert_eq!(exit_code, 0);
+            assert_eq!(diff.len(), 1);
+        }
+        other => panic!("unexpected RunWorkspace Discard: {other:?}"),
+    }
+    assert!(matches!(
+        server.handle_request(ControlRequest::RunWorkspace {
+            volume: "pub".into(),
+            branch_id: "op-fail".into(),
+            intent: BranchIntent::Commit,
+            workspace: ws_for(
+                "ws-op-f",
+                "pub",
+                "op-fail",
+                MountIntent::BranchCommit,
+                EgressClass::None,
+            ),
+            override_grant: None,
+            rootfs: None,
+            egress_allow: vec![],
+            command: vec!["fail".into()],
+            timeout_secs: Some(5),
+        }),
+        ControlResponse::Error {
+            code: ErrorCode::Internal,
+            ..
+        }
+    ));
+    assert!(matches!(
+        server.handle_request(ControlRequest::RunWorkspace {
+            volume: "pub".into(),
+            branch_id: "op-efail".into(),
+            intent: BranchIntent::Commit,
+            workspace: ws_for(
+                "ws-op-ef",
+                "pub",
+                "op-efail",
+                MountIntent::BranchCommit,
+                EgressClass::None,
+            ),
+            override_grant: None,
+            rootfs: None,
+            egress_allow: vec![],
+            command: vec!["egress-fail".into()],
+            timeout_secs: Some(5),
+        }),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+
+    // 3. Planner active branch cap (limit = 2).
+    for bid in ["pl-b1", "pl-b2"] {
+        assert!(matches!(
+            server.handle_request_as_peer(
+                ClientRole::Planner,
+                2001,
+                ControlRequest::BranchVolume {
+                    volume: "pub".into(),
+                    branch_id: bid.into(),
+                    intent: BranchIntent::Commit,
+                    workspace: ws_for(
+                        &format!("ws-{bid}"),
+                        "pub",
+                        bid,
+                        MountIntent::BranchCommit,
+                        EgressClass::None,
+                    ),
+                    override_grant: None,
+                },
+            ),
+            ControlResponse::Ok { .. }
+        ));
+    }
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            2001,
+            ControlRequest::BranchVolume {
+                volume: "pub".into(),
+                branch_id: "pl-b3".into(),
+                intent: BranchIntent::Commit,
+                workspace: ws_for(
+                    "ws-pl-b3",
+                    "pub",
+                    "pl-b3",
+                    MountIntent::BranchCommit,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+            },
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+        } if message.contains("branch cap")
+    ));
+    for bid in ["pl-b1", "pl-b2"] {
+        assert!(matches!(
+            server.handle_request_as_peer(
+                ClientRole::Planner,
+                2001,
+                ControlRequest::DiscardBranch {
+                    branch_id: bid.into(),
+                },
+            ),
+            ControlResponse::Ok { .. }
+        ));
+    }
+
+    // 4. Covert planner-bridge taint via RunWorkspace on Sensitive volume.
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            3001,
+            ControlRequest::RunWorkspace {
+                volume: "priv".into(),
+                branch_id: "pl-sens".into(),
+                intent: BranchIntent::Discard,
+                workspace: ws_for(
+                    "ws-pl-sens",
+                    "priv",
+                    "pl-sens",
+                    MountIntent::ForkDiscard,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+                rootfs: None,
+                egress_allow: vec![],
+                command: vec!["ok".into()],
+                timeout_secs: Some(5),
+            },
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            3001,
+            ControlRequest::BranchVolume {
+                volume: "pub".into(),
+                branch_id: "pl-exfil".into(),
+                intent: BranchIntent::Commit,
+                workspace: ws_for(
+                    "ws-pl-exfil",
+                    "pub",
+                    "pl-exfil",
+                    MountIntent::BranchCommit,
+                    EgressClass::Restricted {
+                        policy_id: "api".into(),
+                    },
+                ),
+                override_grant: None,
+            },
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+        } if message.contains("tainted")
+    ));
+    // Distinct untainted planner PID is still allowed to propose public restricted workspace.
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            3002,
+            ControlRequest::CheckWorkspace {
+                workspace: ws_for(
+                    "ws-clean-peer",
+                    "pub",
+                    "pl-clean",
+                    MountIntent::BranchCommit,
+                    EgressClass::Restricted {
+                        policy_id: "api".into(),
+                    },
+                ),
+                override_grant: None,
+            },
+        ),
+        ControlResponse::Ok { .. }
+    ));
+
+    // 5. Covert planner-bridge taint via DiffBranch on Sensitive volume.
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            4001,
+            ControlRequest::BranchVolume {
+                volume: "priv".into(),
+                branch_id: "pl-diff-sens".into(),
+                intent: BranchIntent::Commit,
+                workspace: ws_for(
+                    "ws-pl-ds",
+                    "priv",
+                    "pl-diff-sens",
+                    MountIntent::BranchCommit,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+            },
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            4001,
+            ControlRequest::DiffBranch {
+                volume: "priv".into(),
+                branch_id: "pl-diff-sens".into(),
+            },
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            4001,
+            ControlRequest::RunWorkspace {
+                volume: "pub".into(),
+                branch_id: "pl-diff-exfil".into(),
+                intent: BranchIntent::Discard,
+                workspace: ws_for(
+                    "ws-pl-de",
+                    "pub",
+                    "pl-diff-exfil",
+                    MountIntent::ForkDiscard,
+                    EgressClass::Unrestricted,
+                ),
+                override_grant: None,
+                rootfs: None,
+                egress_allow: vec![],
+                command: vec!["ok".into()],
+                timeout_secs: Some(5),
+            },
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+        } if message.contains("tainted")
+    ));
+
+    // 6. Planner rate limiting (limit = 10 per 60s window for fresh PID 5001).
+    let mut denied_rate = false;
+    for _ in 0..12 {
+        if matches!(
+            server.handle_request_as_peer(ClientRole::Planner, 5001, ControlRequest::Status {}),
+            ControlResponse::Error {
+                code: ErrorCode::PolicyDenied,
+                message,
+            } if message.contains("rate limit")
+        ) {
+            denied_rate = true;
+            break;
+        }
+    }
+    assert!(denied_rate, "expected planner rate limit denial");
+
+    let _ = fs::remove_dir_all(&root);
+}

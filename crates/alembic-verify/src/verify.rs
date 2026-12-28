@@ -809,6 +809,7 @@ pub fn run_m1_verify(work_root: &Path, assets: &RuntimeAssets) -> Result<()> {
         dns_resolver: Some(Arc::new(|_h: &str, _p: u16| {
             Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
         })),
+        extra_ca_pem: None,
         allow_private_ips_for_test: true,
         trusted_override_pubkeys: vec![],
     };

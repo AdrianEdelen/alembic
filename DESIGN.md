@@ -107,7 +107,7 @@ Lean 4 proofs (`proofs/`, `0 sorry`, `-DwarningAsError=true`) verify policy and 
 - `proofs/StateMachine.lean` — state exclusivity and catalog consistency across CoW operations and CAS conflict rejection.
 - `proofs/AbBoot.lean` — A/B slot transition and monotonic `security_version` floor invariants.
 
-Unverified boundaries outside Lean (guarded by fuzzing, red-team, and QEMU chaos tests): Linux kernel/KVM, Cloud Hypervisor, `virtiofsd`, Btrfs, HTTP/1.1 and `ustar` parsing, lockfile recovery, and Ed25519 cryptography.
+Unverified boundaries outside Lean (guarded by fuzzing, red-team, and QEMU chaos tests): Linux kernel/KVM, Cloud Hypervisor, `virtiofsd`, Btrfs, lockfile recovery, Ed25519 cryptography, and third-party HTTP/TLS/tar crates (`httparse`, `http`, `rustls`, `tar`, `flate2`).
 
 ---
 
@@ -125,7 +125,5 @@ Unverified boundaries outside Lean (guarded by fuzzing, red-team, and QEMU chaos
 
 ## Known Gaps & Next Phase
 
-1. Mirror newer runtime transitions (`Branch.tainted`, `attached_pid`, `rewind_volume`, `rollback_pending`) into `StateMachine.lean` and `AbBoot.lean`.
-2. Replace bespoke HTTP/1.1 and `ustar` parsers in `egress-proxy`, `ingress-proxy`, and `oci-fetcher` with audited crates (`hyper`, `rustls`, `tar`, `flate2`).
-3. Ship a host-installable `alembicd` daemon, move `alembicctl run` VM execution server-side with wired egress proxy support, and assign a distinct non-root UID to the `Planner` socket.
-4. Add hardware/TPM-backed monotonic anti-rollback for `boot_state.json` and replace the repository dev signing seed for non-test builds.
+1. Wire `secret-broker` RAM injection directly into `alembicd`'s `RunWorkspace` path and ship packaging (systemd/NixOS unit) for a dedicated non-root `Planner` UID.
+2. Add hardware/TPM-backed monotonic anti-rollback for `boot_state.json` and replace the repository dev signing seed for non-test builds.

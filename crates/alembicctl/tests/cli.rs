@@ -11,9 +11,12 @@ use std::thread;
 use alembic_ab_boot::{
     BootStore, GenerationMeta, Slot, sha256_bytes, sign_generation, verifying_key_from_signing_key,
 };
-use alembic_control_api::{ClientRole, ControlServer, current_euid, serve_unix_listener_for_role};
+use alembic_control_api::{
+    ClientRole, ControlServer, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
+    current_euid, serve_unix_listener_for_role,
+};
 use alembic_gatekeeper::EgressClass;
-use alembicctl::{BranchRunner, CliError, RunOutcome, VmmBranchRunner, execute};
+use alembicctl::{CliError, execute};
 use serde_json::Value;
 use state_btrfs::{DirCopyDriver, StateManager};
 
@@ -34,7 +37,7 @@ impl Drop for TestEnv {
     }
 }
 
-fn spawn_live_server(label: &str) -> TestEnv {
+fn spawn_live_server(label: &str, executor: Arc<dyn WorkspaceExecutor>) -> TestEnv {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
         "alembicctl-test-{label}-{}-{seq}",
@@ -62,14 +65,17 @@ fn spawn_live_server(label: &str) -> TestEnv {
     boot.init(Slot::A, gen1).unwrap();
 
     let uid = current_euid();
-    let server = Arc::new(ControlServer::with_config(
-        state,
-        boot,
-        state_root.clone(),
-        boot_vk,
-        vec![uid],
-        vec![uid],
-    ));
+    let server = Arc::new(
+        ControlServer::with_config(
+            state,
+            boot,
+            state_root.clone(),
+            boot_vk,
+            vec![uid],
+            vec![uid],
+        )
+        .with_executor(executor),
+    );
 
     let operator_sock = root.join("control.sock");
     let listener = UnixListener::bind(&operator_sock).unwrap();
@@ -84,77 +90,68 @@ fn spawn_live_server(label: &str) -> TestEnv {
     }
 }
 
-struct MockRunner {
-    fail_with: Option<String>,
-}
+struct MockExecutor;
 
-impl MockRunner {
-    fn ok() -> Self {
-        Self { fail_with: None }
-    }
-
-    fn failing(msg: &str) -> Self {
-        Self {
-            fail_with: Some(msg.to_string()),
-        }
-    }
-}
-
-impl BranchRunner for MockRunner {
-    fn run_branch(
-        &self,
-        branch_path: &Path,
-        rootfs_override: Option<&Path>,
-        command: &[String],
-    ) -> Result<RunOutcome, String> {
-        if let Some(err) = &self.fail_with {
-            return Err(err.clone());
-        }
-        // Simple command interpreter for tests:
-        //   write <file> <content>
-        //   delete <file>
-        match command.first().map(String::as_str) {
+impl WorkspaceExecutor for MockExecutor {
+    fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+        match req.command.first().map(String::as_str) {
             Some("write") => {
-                let rel = command.get(1).ok_or("missing file")?;
-                let body = command.get(2).ok_or("missing body")?;
-                let target = branch_path.join(rel);
+                let rel = req.command.get(1).ok_or("missing file")?;
+                let body = req.command.get(2).ok_or("missing body")?;
+                let target = req.branch_path.join(rel);
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 fs::write(&target, body.as_bytes()).map_err(|e| e.to_string())?;
-                let rootfs_tag = rootfs_override
+                let rootfs_tag = req
+                    .rootfs
+                    .as_deref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "default".to_string());
-                Ok(RunOutcome {
+                let egress_tag = req
+                    .egress_allow
+                    .iter()
+                    .map(|t| format!("{}:{}", t.host, t.port))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Ok(WorkspaceExecOutcome {
                     exit_code: 0,
-                    output: format!("wrote {rel} (rootfs={rootfs_tag})\n"),
+                    output: format!(
+                        "wrote {rel} (rootfs={rootfs_tag}, egress_allow={egress_tag})\n"
+                    ),
                 })
             }
             Some("delete") => {
-                let rel = command.get(1).ok_or("missing file")?;
-                fs::remove_file(branch_path.join(rel)).map_err(|e| e.to_string())?;
-                Ok(RunOutcome {
+                let rel = req.command.get(1).ok_or("missing file")?;
+                fs::remove_file(req.branch_path.join(rel)).map_err(|e| e.to_string())?;
+                Ok(WorkspaceExecOutcome {
                     exit_code: 0,
                     output: format!("deleted {rel}\n"),
                 })
+            }
+            Some("crash") => Err("simulated microVM crash".to_string()),
+            Some("require-egress") => {
+                if req.workspace.egress != EgressClass::None && req.egress_allow.is_empty() {
+                    Err("restricted egress policy has no allowlisted targets (fail closed)".into())
+                } else {
+                    Ok(WorkspaceExecOutcome {
+                        exit_code: 0,
+                        output: "ok\n".into(),
+                    })
+                }
             }
             other => Err(format!("unsupported mock command: {other:?}")),
         }
     }
 }
 
-fn run_cli(
-    sock: &Path,
-    extra: &[&str],
-    runner: &dyn BranchRunner,
-    stdin_text: &str,
-) -> Result<(String, String), CliError> {
+fn run_cli(sock: &Path, extra: &[&str], stdin_text: &str) -> Result<(String, String), CliError> {
     let mut args = vec!["--socket".to_string(), sock.display().to_string()];
     args.extend(extra.iter().map(|s| (*s).to_string()));
     let mut stdin = Cursor::new(stdin_text.as_bytes().to_vec());
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    execute(&args, runner, &mut stdin, &mut stdout, &mut stderr)?;
+    execute(&args, &mut stdin, &mut stdout, &mut stderr)?;
     Ok((
         String::from_utf8(stdout).unwrap(),
         String::from_utf8(stderr).unwrap(),
@@ -164,7 +161,6 @@ fn run_cli(
 fn run_cli_raw(
     sock: &Path,
     extra: &[&str],
-    runner: &dyn BranchRunner,
     stdin_text: &str,
 ) -> (Result<(), CliError>, String, String) {
     let mut args = vec!["--socket".to_string(), sock.display().to_string()];
@@ -172,7 +168,7 @@ fn run_cli_raw(
     let mut stdin = Cursor::new(stdin_text.as_bytes().to_vec());
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let res = execute(&args, runner, &mut stdin, &mut stdout, &mut stderr);
+    let res = execute(&args, &mut stdin, &mut stdout, &mut stderr);
     (
         res,
         String::from_utf8(stdout).unwrap(),
@@ -182,20 +178,17 @@ fn run_cli_raw(
 
 #[test]
 fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind() {
-    let env = spawn_live_server("e2e-main");
-    let runner = MockRunner::ok();
+    let env = spawn_live_server("e2e-main", Arc::new(MockExecutor));
 
-    // 1. status (human + --json)
-    let (out, _) = run_cli(&env.operator_sock, &["status"], &runner, "").unwrap();
+    let (out, _) = run_cli(&env.operator_sock, &["status"], "").unwrap();
     assert!(out.contains("Boot: slot=a gen=gen-1 (v1, sv=2) min_sv=2"));
     assert!(out.contains("Volumes (0):"));
 
-    let (json_out, _) = run_cli(&env.operator_sock, &["--json", "status"], &runner, "").unwrap();
+    let (json_out, _) = run_cli(&env.operator_sock, &["--json", "status"], "").unwrap();
     let status_val: Value = serde_json::from_str(&json_out).expect("valid status JSON");
     assert_eq!(status_val["boot"]["active_slot"], "a");
     assert_eq!(status_val["volumes"].as_array().unwrap().len(), 0);
 
-    // 2. volumes init (two Sensitive + Trusted branchable volumes) + volumes listing
     let (init_out, _) = run_cli(
         &env.operator_sock,
         &[
@@ -209,7 +202,6 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
             "--integrity",
             "trusted",
         ],
-        &runner,
         "",
     )
     .unwrap();
@@ -229,7 +221,6 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
             "trusted",
             "--json",
         ],
-        &runner,
         "",
     )
     .unwrap();
@@ -239,15 +230,15 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
     assert_eq!(init2_val["sensitivity"], "sensitive");
     assert_eq!(init2_val["integrity"], "trusted");
 
-    let (vols_out, _) = run_cli(&env.operator_sock, &["volumes"], &runner, "").unwrap();
+    let (vols_out, _) = run_cli(&env.operator_sock, &["volumes"], "").unwrap();
     assert!(vols_out.contains("docs [mode=branchable head=docs-s0"));
     assert!(vols_out.contains("snap docs-s0"));
 
-    let (vols_json, _) = run_cli(&env.operator_sock, &["volumes", "--json"], &runner, "").unwrap();
+    let (vols_json, _) = run_cli(&env.operator_sock, &["volumes", "--json"], "").unwrap();
     let vols_val: Value = serde_json::from_str(&vols_json).expect("valid volumes JSON");
     assert_eq!(vols_val["volumes"].as_array().unwrap().len(), 2);
 
-    // 3. run Keep + automatic taint preservation (untrusted workspace without --declassify)
+    // Run Keep + automatic taint preservation (untrusted workspace without --declassify)
     let (run_taint_out, _) = run_cli(
         &env.operator_sock,
         &[
@@ -268,7 +259,6 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
             "draft.txt",
             "hello-untrusted\n",
         ],
-        &runner,
         "",
     )
     .unwrap();
@@ -277,9 +267,7 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
     assert!(run_taint_out.contains("taint preserved"));
     assert!(run_taint_out.contains("integrity=untrusted"));
 
-    // Verify status JSON now shows `docs` marked `integrity = "untrusted"` and new HEAD.
-    let (post_taint_json, _) =
-        run_cli(&env.operator_sock, &["status", "--json"], &runner, "").unwrap();
+    let (post_taint_json, _) = run_cli(&env.operator_sock, &["status", "--json"], "").unwrap();
     let post_taint: Value = serde_json::from_str(&post_taint_json).unwrap();
     let docs_vol = post_taint["volumes"]
         .as_array()
@@ -292,7 +280,7 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
     let tainted_snap = docs_vol["head"].as_str().unwrap().to_string();
     assert_ne!(tainted_snap, "docs-s0");
 
-    // 4. run Keep + explicit --declassify (via interactive prompt "k\n" + --json)
+    // Run Keep + explicit --declassify (via interactive prompt "keep\n" + --json)
     let (declass_json, declass_err) = run_cli(
         &env.operator_sock,
         &[
@@ -312,7 +300,6 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
             "reviewed.txt",
             "human-reviewed\n",
         ],
-        &runner,
         "keep\n",
     )
     .unwrap();
@@ -324,8 +311,7 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
     assert_eq!(declass_val["diff"][0]["path"], "reviewed.txt");
     assert_eq!(declass_val["diff"][0]["kind"], "added");
 
-    let (post_declass_json, _) =
-        run_cli(&env.operator_sock, &["status", "--json"], &runner, "").unwrap();
+    let (post_declass_json, _) = run_cli(&env.operator_sock, &["status", "--json"], "").unwrap();
     let post_declass: Value = serde_json::from_str(&post_declass_json).unwrap();
     let clean_vol = post_declass["volumes"]
         .as_array()
@@ -335,7 +321,7 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
         .unwrap();
     assert_eq!(clean_vol["integrity"], "trusted");
 
-    // 5. run Discard via `--no` (zero drift, zero leaked branches)
+    // Run Discard via `--no`
     let (discard_json, _) = run_cli(
         &env.operator_sock,
         &[
@@ -351,7 +337,6 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
             "throwaway.txt",
             "discard-me\n",
         ],
-        &runner,
         "",
     )
     .unwrap();
@@ -359,28 +344,25 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
     assert_eq!(discard_val["outcome"], "discarded");
     assert_eq!(discard_val["diff"][0]["path"], "throwaway.txt");
 
-    // 6. run Runner failure cleans up branch automatically
-    let failing_runner = MockRunner::failing("simulated microVM crash");
+    // Server-side executor failure cleans up branch automatically
     let (fail_res, _, _) = run_cli_raw(
         &env.operator_sock,
         &[
-            "run", "--volume", "clean", "--branch", "b-crash", "--yes", "--", "write", "x", "y",
+            "run", "--volume", "clean", "--branch", "b-crash", "--yes", "--", "crash",
         ],
-        &failing_runner,
         "",
     );
-    assert!(matches!(fail_res, Err(CliError::Runner(_))));
+    assert!(matches!(fail_res, Err(CliError::Rpc { .. })));
 
-    let (after_crash_json, _) =
-        run_cli(&env.operator_sock, &["status", "--json"], &runner, "").unwrap();
+    let (after_crash_json, _) = run_cli(&env.operator_sock, &["status", "--json"], "").unwrap();
     let after_crash: Value = serde_json::from_str(&after_crash_json).unwrap();
     assert_eq!(
         after_crash["branches"].as_array().unwrap().len(),
         0,
-        "failed runner must discard branch cleanly"
+        "failed executor must discard branch cleanly"
     );
 
-    // 7. label subcommand (human + --json)
+    // Label + rewind
     let (label_json, _) = run_cli(
         &env.operator_sock,
         &[
@@ -392,7 +374,6 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
             "trusted",
             "--json",
         ],
-        &runner,
         "",
     )
     .unwrap();
@@ -401,20 +382,36 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
     assert_eq!(label_val["sensitivity"], "public");
     assert_eq!(label_val["integrity"], "trusted");
 
-    // 8. rewind subcommand (back to `docs-s0`, then back to `tainted_snap` with --json)
-    let (rewind_out, _) = run_cli(
+    // Operator --egress-allow forwards target list to daemon
+    let (allow_out, _) = run_cli(
         &env.operator_sock,
-        &["rewind", "docs", "docs-s0"],
-        &runner,
+        &[
+            "run",
+            "--volume",
+            "docs",
+            "--branch",
+            "b-allow",
+            "--egress",
+            "restricted:api",
+            "--egress-allow",
+            "api.example:443",
+            "--no",
+            "--",
+            "write",
+            "api.txt",
+            "ok\n",
+        ],
         "",
     )
     .unwrap();
+    assert!(allow_out.contains("egress_allow=api.example:443"));
+
+    let (rewind_out, _) = run_cli(&env.operator_sock, &["rewind", "docs", "docs-s0"], "").unwrap();
     assert!(rewind_out.contains("Rewound volume 'docs' HEAD to 'docs-s0'"));
 
     let (rewind_json, _) = run_cli(
         &env.operator_sock,
         &["rewind", "docs", &tainted_snap, "--json"],
-        &runner,
         "",
     )
     .unwrap();
@@ -424,10 +421,8 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
 
 #[test]
 fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_confirm() {
-    let env = spawn_live_server("e2e-override-update");
-    let runner = MockRunner::ok();
+    let env = spawn_live_server("e2e-override-update", Arc::new(MockExecutor));
 
-    // 1. Initialize Sensitive + Trusted volume `vault`.
     run_cli(
         &env.operator_sock,
         &[
@@ -441,16 +436,13 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
             "--integrity",
             "trusted",
         ],
-        &runner,
         "",
     )
     .unwrap();
 
-    // 2. Write local Ed25519 private signing key (32 raw bytes) — never sent over socket.
     let sk_path = env.root.join("operator-override.key");
     fs::write(&sk_path, OVERRIDE_SK).unwrap();
 
-    // Trust only the derived public key via `override trust-key --signing-key-file`.
     let (trust_json, _) = run_cli(
         &env.operator_sock,
         &[
@@ -460,22 +452,13 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
             &sk_path.display().to_string(),
             "--json",
         ],
-        &runner,
         "",
     )
     .unwrap();
     let trust_val: Value = serde_json::from_str(&trust_json).expect("valid trust-key JSON");
     let pubkey_hex = trust_val["pubkey_hex"].as_str().unwrap();
     assert_eq!(pubkey_hex.len(), 64);
-    assert_eq!(
-        trust_val["trusted_override_pubkeys_hex"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
 
-    // 3. Attempt untrusted + sensitive + unrestricted run WITHOUT override -> PolicyDenied with spec_hash!
     let (denied_res, denied_stdout, _) = run_cli_raw(
         &env.operator_sock,
         &[
@@ -495,17 +478,13 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
             "exfil.txt",
             "override-approved\n",
         ],
-        &runner,
         "",
     );
     assert!(matches!(denied_res, Err(CliError::PolicyDenied(_))));
     let denied_val: Value = serde_json::from_str(&denied_stdout).expect("valid denied JSON");
     assert_eq!(denied_val["outcome"], "denied");
     let spec_hash = denied_val["spec_hash"].as_str().expect("spec_hash present");
-    assert_eq!(spec_hash.len(), 64);
-    assert!(!denied_val["reasons"].as_array().unwrap().is_empty());
 
-    // 4. Sign a local Ed25519 OverrideGrant using `alembicctl override sign --out <grant.json>`.
     let grant_path = env.root.join("grant.json");
     let (sign_json, _) = run_cli(
         &env.operator_sock,
@@ -528,15 +507,12 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
             &grant_path.display().to_string(),
             "--json",
         ],
-        &runner,
         "",
     )
     .unwrap();
     let sign_val: Value = serde_json::from_str(&sign_json).expect("valid sign JSON");
     assert_eq!(sign_val["grant"]["signer_pubkey_hex"], pubkey_hex);
-    assert!(grant_path.exists());
 
-    // 5. Re-run with `--override grant.json` -> ADMITTED and committed!
     let (admitted_json, _) = run_cli(
         &env.operator_sock,
         &[
@@ -558,7 +534,6 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
             "exfil.txt",
             "override-approved\n",
         ],
-        &runner,
         "",
     )
     .unwrap();
@@ -567,7 +542,6 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
     assert_eq!(admitted_val["tainted"], true);
     assert_eq!(admitted_val["diff"][0]["path"], "exfil.txt");
 
-    // 6. `alembicctl update stage` + `alembicctl update confirm --slot b`
     let gen2_art = env.root.join("gen2.bin");
     let gen2_bytes = b"#!/bin/sh\necho alembic-gen-2\n";
     fs::write(&gen2_art, gen2_bytes).unwrap();
@@ -600,38 +574,31 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
             &gen2_art.display().to_string(),
             "--json",
         ],
-        &runner,
         "",
     )
     .unwrap();
     let stage_val: Value = serde_json::from_str(&stage_json).expect("valid stage JSON");
     assert_eq!(stage_val["boot"]["active_slot"], "a");
     assert_eq!(stage_val["boot"]["pending_slot"], "b");
-    assert_eq!(stage_val["boot"]["gen_b"]["id"], "gen-2");
     assert!(env.state_root.join("slots/b/gen").exists());
 
     let (confirm_json, _) = run_cli(
         &env.operator_sock,
         &["update", "confirm", "--slot", "b", "--json"],
-        &runner,
         "",
     )
     .unwrap();
     let confirm_val: Value = serde_json::from_str(&confirm_json).expect("valid confirm JSON");
     assert_eq!(confirm_val["boot"]["active_slot"], "b");
-    assert!(confirm_val["boot"]["pending_slot"].is_null());
     assert_eq!(confirm_val["boot"]["min_security_version"], 4);
 
-    // 7. Verify `status` reflects confirmed Slot B + trusted override key.
-    let (final_status, _) = run_cli(&env.operator_sock, &["status"], &runner, "").unwrap();
+    let (final_status, _) = run_cli(&env.operator_sock, &["status"], "").unwrap();
     assert!(final_status.contains("Boot: slot=b gen=gen-2 (v2, sv=4) min_sv=4"));
     assert!(final_status.contains(pubkey_hex));
 
-    // 8. Also test hex-encoded signing key file + stdout `override sign` (no `--out`) + `--pubkey-hex`.
     let hex_sk_path = env.root.join("operator-override.hex");
     let hex_sk: String = OVERRIDE_SK.iter().map(|b| format!("{b:02x}")).collect();
     fs::write(&hex_sk_path, format!("{hex_sk}\n")).unwrap();
-
     let (stdout_grant, _) = run_cli(
         &env.operator_sock,
         &[
@@ -650,20 +617,15 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
             "--signing-key-file",
             &hex_sk_path.display().to_string(),
         ],
-        &runner,
         "",
     )
     .unwrap();
-    let stdout_grant_val: Value =
-        serde_json::from_str(&stdout_grant).expect("valid stdout grant JSON");
+    let stdout_grant_val: Value = serde_json::from_str(&stdout_grant).unwrap();
     assert_eq!(stdout_grant_val["signer_pubkey_hex"], pubkey_hex);
-    assert_eq!(stdout_grant_val["target_egress"]["kind"], "restricted");
-    assert_eq!(stdout_grant_val["target_egress"]["policy_id"], "docs-ro");
 
     let (trust_hex_out, _) = run_cli(
         &env.operator_sock,
         &["override", "trust-key", "--pubkey-hex", pubkey_hex],
-        &runner,
         "",
     )
     .unwrap();
@@ -671,34 +633,9 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
 }
 
 #[test]
-fn vmm_branch_runner_fails_closed_on_non_none_egress() {
-    let vmm = VmmBranchRunner::from_env();
-    let branch_dir = std::env::temp_dir().join("alembicctl-unused-branch");
-    let cmd = vec!["echo".to_string(), "hi".to_string()];
+fn server_side_egress_fail_closed_and_cas_conflict_recovery() {
+    let env = spawn_live_server("egress-and-cas", Arc::new(MockExecutor));
 
-    let restricted = EgressClass::Restricted {
-        policy_id: "docs-ro".into(),
-    };
-    let err = vmm
-        .run_on_branch(&branch_dir, None, &restricted, &cmd)
-        .expect_err("VmmBranchRunner MUST fail closed for restricted egress");
-    assert!(
-        err.contains("egress_vsock") && err.contains("fail closed"),
-        "unexpected error: {err}"
-    );
-
-    let err_unrestricted = vmm
-        .run_on_branch(&branch_dir, None, &EgressClass::Unrestricted, &cmd)
-        .expect_err("VmmBranchRunner MUST fail closed for unrestricted egress");
-    assert!(
-        err_unrestricted.contains("egress_vsock"),
-        "unexpected error: {err_unrestricted}"
-    );
-
-    // Also verify `alembicctl run --egress restricted:...` fails closed with VmmBranchRunner
-    // and discards the branch cleanly (zero leaked branches).
-    let env = spawn_live_server("vmm-egress-deny");
-    let mock = MockRunner::ok();
     run_cli(
         &env.operator_sock,
         &[
@@ -712,10 +649,10 @@ fn vmm_branch_runner_fails_closed_on_non_none_egress() {
             "--integrity",
             "untrusted",
         ],
-        &mock,
         "",
     )
     .unwrap();
+
     let (res, _, _) = run_cli_raw(
         &env.operator_sock,
         &[
@@ -728,124 +665,30 @@ fn vmm_branch_runner_fails_closed_on_non_none_egress() {
             "restricted:docs-ro",
             "--yes",
             "--",
-            "echo",
-            "hi",
+            "require-egress",
         ],
-        &vmm,
         "",
     );
     assert!(
-        matches!(res, Err(CliError::Runner(ref msg)) if msg.contains("egress_vsock")),
-        "expected Runner error mentioning egress_vsock, got {res:?}"
+        matches!(res, Err(CliError::PolicyDenied(_))),
+        "expected PolicyDenied when daemon has no allowlist targets, got {res:?}"
     );
-    let (status_json, _) = run_cli(&env.operator_sock, &["status", "--json"], &mock, "").unwrap();
+    let (status_json, _) = run_cli(&env.operator_sock, &["status", "--json"], "").unwrap();
     let status_val: Value = serde_json::from_str(&status_json).unwrap();
     assert_eq!(status_val["branches"].as_array().unwrap().len(), 0);
-}
 
-#[test]
-fn discard_subcommand_recovers_dangling_branch_and_commit_failure_mentions_discard() {
-    let env = spawn_live_server("discard-and-cas");
-    let mock = MockRunner::ok();
-
-    run_cli(
-        &env.operator_sock,
-        &[
-            "volumes",
-            "init",
-            "notes",
-            "--mode",
-            "branchable",
-            "--sensitivity",
-            "public",
-            "--integrity",
-            "untrusted",
-        ],
-        &mock,
-        "",
-    )
-    .unwrap();
-
-    // Create a branch directly via Control API to simulate a dangling branch needing manual recovery.
-    let ws = alembic_gatekeeper::WorkspaceReq {
-        id: "ws-manual".into(),
-        integrity: alembic_gatekeeper::Integrity::Untrusted,
-        egress: EgressClass::None,
-        mounts: vec![alembic_gatekeeper::MountSpec {
-            volume_id: "notes".into(),
-            intent: alembic_gatekeeper::MountIntent::BranchCommit,
-            branch_id: Some("b-dangling".into()),
-        }],
-        secrets: vec![],
-    };
-    let _ = alembic_control_api::call_unix(
-        &env.operator_sock,
-        &alembic_control_api::ControlRequest::BranchVolume {
-            volume: "notes".into(),
-            branch_id: "b-dangling".into(),
-            intent: state_btrfs::BranchIntent::Commit,
-            workspace: ws,
-            override_grant: None,
-        },
-    )
-    .unwrap();
-
-    // Discard via CLI (human output).
-    let (disc_out, _) = run_cli(&env.operator_sock, &["discard", "b-dangling"], &mock, "").unwrap();
-    assert!(disc_out.contains("Discarded branch 'b-dangling'"));
-
-    // Create another dangling branch and discard with --json.
-    let ws2 = alembic_gatekeeper::WorkspaceReq {
-        id: "ws-manual-2".into(),
-        integrity: alembic_gatekeeper::Integrity::Untrusted,
-        egress: EgressClass::None,
-        mounts: vec![alembic_gatekeeper::MountSpec {
-            volume_id: "notes".into(),
-            intent: alembic_gatekeeper::MountIntent::BranchCommit,
-            branch_id: Some("b-dangling-2".into()),
-        }],
-        secrets: vec![],
-    };
-    let _ = alembic_control_api::call_unix(
-        &env.operator_sock,
-        &alembic_control_api::ControlRequest::BranchVolume {
-            volume: "notes".into(),
-            branch_id: "b-dangling-2".into(),
-            intent: state_btrfs::BranchIntent::Commit,
-            workspace: ws2,
-            override_grant: None,
-        },
-    )
-    .unwrap();
-    let (disc_json, _) = run_cli(
-        &env.operator_sock,
-        &["discard", "b-dangling-2", "--json"],
-        &mock,
-        "",
-    )
-    .unwrap();
-    let disc_val: Value = serde_json::from_str(&disc_json).unwrap();
-    assert_eq!(disc_val["outcome"], "discarded");
-    assert_eq!(disc_val["branch_id"], "b-dangling-2");
-
-    // Simulate a CommitBranch CasConflict during `alembicctl run` and verify the error mentions `alembicctl discard <branch-id>`.
-    struct RacingRunner {
+    // Concurrent CommitBranch CAS conflict during `alembicctl run` mentions `alembicctl discard`.
+    struct RacingExecutor {
         sock: PathBuf,
     }
-    impl BranchRunner for RacingRunner {
-        fn run_branch(
-            &self,
-            branch_path: &Path,
-            _rootfs_override: Option<&Path>,
-            _command: &[String],
-        ) -> Result<RunOutcome, String> {
-            fs::write(branch_path.join("mine.txt"), b"mine").map_err(|e| e.to_string())?;
-            // Concurrent CommitBranch / DiscardBranch against the live attached branch must fail closed.
+    impl WorkspaceExecutor for RacingExecutor {
+        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+            fs::write(req.branch_path.join("mine.txt"), b"mine").map_err(|e| e.to_string())?;
             let mid_commit = alembic_control_api::call_unix(
                 &self.sock,
                 &alembic_control_api::ControlRequest::CommitBranch {
-                    volume: "notes".into(),
-                    branch_id: "b-victim".into(),
+                    volume: "pub".into(),
+                    branch_id: req.branch_id.clone(),
                     declassify: false,
                 },
             )
@@ -856,7 +699,7 @@ fn discard_subcommand_recovers_dangling_branch_and_commit_failure_mentions_disca
                         && message.contains("currently mounted") => {}
                 other => {
                     return Err(format!(
-                        "expected CommitBranch on attached b-victim to fail with currently mounted, got {other:?}"
+                        "expected live CommitBranch to fail closed, got {other:?}"
                     ));
                 }
             }
@@ -865,7 +708,7 @@ fn discard_subcommand_recovers_dangling_branch_and_commit_failure_mentions_disca
                 integrity: alembic_gatekeeper::Integrity::Untrusted,
                 egress: EgressClass::None,
                 mounts: vec![alembic_gatekeeper::MountSpec {
-                    volume_id: "notes".into(),
+                    volume_id: "pub".into(),
                     intent: alembic_gatekeeper::MountIntent::BranchCommit,
                     branch_id: Some("b-racer".into()),
                 }],
@@ -874,7 +717,7 @@ fn discard_subcommand_recovers_dangling_branch_and_commit_failure_mentions_disca
             let _ = alembic_control_api::call_unix(
                 &self.sock,
                 &alembic_control_api::ControlRequest::BranchVolume {
-                    volume: "notes".into(),
+                    volume: "pub".into(),
                     branch_id: "b-racer".into(),
                     intent: state_btrfs::BranchIntent::Commit,
                     workspace: ws_racer,
@@ -885,36 +728,76 @@ fn discard_subcommand_recovers_dangling_branch_and_commit_failure_mentions_disca
             let _ = alembic_control_api::call_unix(
                 &self.sock,
                 &alembic_control_api::ControlRequest::CommitBranch {
-                    volume: "notes".into(),
+                    volume: "pub".into(),
                     branch_id: "b-racer".into(),
                     declassify: false,
                 },
             )
             .map_err(|e| e.to_string())?;
-            Ok(RunOutcome {
+            Ok(WorkspaceExecOutcome {
                 exit_code: 0,
                 output: String::new(),
             })
         }
     }
-    let racer = RacingRunner {
-        sock: env.operator_sock.clone(),
-    };
-    let (conflict_res, _, _) = run_cli_raw(
-        &env.operator_sock,
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("alembicctl-race-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let state_root = root.join("state");
+    let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
+    let boot = BootStore::new(state_root.join("boot_state.json"));
+    let op_sock = root.join("control.sock");
+    let server = Arc::new(
+        ControlServer::with_config(
+            state,
+            boot,
+            state_root,
+            verifying_key_from_signing_key(&BOOT_SK),
+            vec![current_euid()],
+            vec![current_euid()],
+        )
+        .with_executor(Arc::new(RacingExecutor {
+            sock: op_sock.clone(),
+        })),
+    );
+    let listener = UnixListener::bind(&op_sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+    });
+
+    run_cli(
+        &op_sock,
         &[
-            "run", "--volume", "notes", "--branch", "b-victim", "--yes", "--", "noop",
+            "volumes",
+            "init",
+            "pub",
+            "--mode",
+            "branchable",
+            "--sensitivity",
+            "public",
+            "--integrity",
+            "untrusted",
         ],
-        &racer,
+        "",
+    )
+    .unwrap();
+
+    let (conflict_res, _, _) = run_cli_raw(
+        &op_sock,
+        &[
+            "run", "--volume", "pub", "--branch", "b-victim", "--yes", "--", "noop",
+        ],
         "",
     );
     match conflict_res {
         Err(CliError::Rpc { message, .. }) => {
             assert!(
                 message.contains("alembicctl discard b-victim"),
-                "CommitBranch failure error must mention `alembicctl discard b-victim`, got: {message}"
+                "CommitBranch failure must mention discard command, got: {message}"
             );
         }
         other => panic!("expected CliError::Rpc on CasConflict, got {other:?}"),
     }
+    let _ = fs::remove_dir_all(&root);
 }

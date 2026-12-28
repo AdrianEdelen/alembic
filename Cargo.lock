@@ -22,6 +22,8 @@ dependencies = [
 name = "alembic"
 version = "0.1.0"
 dependencies = [
+ "alembic-ab-boot",
+ "alembic-control-api",
  "alembic-egress-proxy",
  "alembic-gatekeeper",
  "alembic-secret-broker",
@@ -165,7 +167,6 @@ dependencies = [
  "alembic-ab-boot",
  "alembic-control-api",
  "alembic-gatekeeper",
- "alembic-vmm",
  "ed25519-dalek",
  "serde",
  "serde_json",

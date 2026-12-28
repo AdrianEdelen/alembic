@@ -10,6 +10,8 @@ description = "Unified Layer 1 supervisor and Stage 1 vertical-slice CLI for Ale
 test-hooks = ["alembic-egress-proxy/test-hooks"]
 
 [dependencies]
+alembic-ab-boot = { path = "../ab-boot" }
+alembic-control-api = { path = "../control-api" }
 alembic-egress-proxy = { path = "../egress-proxy" }
 alembic-gatekeeper = { path = "../gatekeeper" }
 alembic-secret-broker = { path = "../secret-broker" }

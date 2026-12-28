@@ -4,13 +4,15 @@ pub mod peer_cred;
 
 pub use peer_cred::{PeerCred, current_euid, peer_cred};
 pub use server::{
-    ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, ErrorCode,
-    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, bind_unix_socket, call_unix, handle_unix_stream,
+    ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, EgressTarget,
+    ErrorCode, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, WorkspaceExecOutcome, WorkspaceExecRequest,
+    WorkspaceExecutor, bind_unix_socket, call_unix, call_unix_with_timeout, handle_unix_stream,
     handle_unix_stream_for_role, serve_unix_listener, serve_unix_listener_for_role,
 };
 
 #[forbid(unsafe_code)]
 mod server {
+    use std::collections::{BTreeMap, VecDeque};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
@@ -19,16 +21,18 @@ mod server {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use alembic_ab_boot::{
         BootError, BootState, BootStore, GenerationMeta, Slot, sha256_file,
         verify_generation_signature,
     };
+    use alembic_gatekeeper::persist::is_pid_alive;
     use alembic_gatekeeper::{
-        ActiveLease, HostPolicy, HostPolicyError, Integrity, LeaseKind, MountIntent, OverrideGrant,
-        PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec, VolumeMode as GateVolumeMode,
-        VolumeSpec, WorkspaceReq, admit_workspace_with_keys, validate_id,
+        ActiveLease, EgressClass, HostPolicy, HostPolicyError, Integrity, LeaseKind, MountIntent,
+        OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec,
+        VolumeMode as GateVolumeMode, VolumeSpec, WorkspaceReq, admit_workspace_with_keys,
+        validate_id,
     };
     use serde::{Deserialize, Serialize};
     use state_btrfs::{
@@ -44,8 +48,48 @@ mod server {
     pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
     const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_CONCURRENT_CLIENTS: usize = 32;
+    const DEFAULT_RUN_TIMEOUT_SECS: u64 = 60;
+    const MAX_RUN_TIMEOUT_SECS: u64 = 570;
+    const PLANNER_MAX_ACTIVE_BRANCHES: usize = 4;
+    const PLANNER_RATE_LIMIT_MAX_REQS: usize = 60;
+    const PLANNER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
     static SLOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Inline allowlisted egress target passed by an operator on `RunWorkspace`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct EgressTarget {
+        pub host: String,
+        pub port: u16,
+        #[serde(default)]
+        pub allow_connect: bool,
+    }
+
+    /// Server-side execution request dispatched to a plugged-in `WorkspaceExecutor`.
+    #[derive(Debug, Clone)]
+    pub struct WorkspaceExecRequest {
+        pub volume: String,
+        pub branch_id: String,
+        pub branch_path: PathBuf,
+        pub workspace: WorkspaceReq,
+        pub rootfs: Option<PathBuf>,
+        pub egress_allow: Vec<EgressTarget>,
+        pub command: Vec<String>,
+        pub timeout: Duration,
+    }
+
+    /// Outcome returned by a server-side `WorkspaceExecutor`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct WorkspaceExecOutcome {
+        pub exit_code: i32,
+        pub output: String,
+    }
+
+    /// Pluggable server-side VM/sandbox runner invoked without holding `ControlServer`'s state lock.
+    pub trait WorkspaceExecutor: Send + Sync {
+        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String>;
+    }
 
     /// Caller privilege tier enforced at the Unix socket boundary (`SO_PEERCRED` + op gating).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +150,21 @@ mod server {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             override_grant: Option<OverrideGrant>,
         },
+        RunWorkspace {
+            volume: String,
+            branch_id: String,
+            intent: BranchIntent,
+            workspace: WorkspaceReq,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            override_grant: Option<OverrideGrant>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            rootfs: Option<String>,
+            #[serde(default)]
+            egress_allow: Vec<EgressTarget>,
+            command: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            timeout_secs: Option<u64>,
+        },
         DiffBranch {
             volume: String,
             branch_id: String,
@@ -152,6 +211,7 @@ mod server {
                     Self::Status {}
                         | Self::CheckWorkspace { .. }
                         | Self::BranchVolume { .. }
+                        | Self::RunWorkspace { .. }
                         | Self::DiffBranch { .. }
                         | Self::DiscardBranch { .. }
                 ),
@@ -195,6 +255,13 @@ mod server {
             volume: String,
             branch_id: String,
             path: String,
+        },
+        RunWorkspace {
+            volume: String,
+            branch_id: String,
+            exit_code: i32,
+            output: String,
+            diff: Vec<DiffEntry>,
         },
         DiffBranch {
             volume: String,
@@ -248,10 +315,33 @@ mod server {
         }
     }
 
+    #[derive(Default)]
+    struct PlannerSession {
+        sensitive_read: bool,
+        requests: VecDeque<Instant>,
+    }
+
+    struct PlannerLimits {
+        max_active_branches: usize,
+        rate_limit_max: usize,
+        rate_limit_window: Duration,
+    }
+
+    impl Default for PlannerLimits {
+        fn default() -> Self {
+            Self {
+                max_active_branches: PLANNER_MAX_ACTIVE_BRANCHES,
+                rate_limit_max: PLANNER_RATE_LIMIT_MAX_REQS,
+                rate_limit_window: PLANNER_RATE_LIMIT_WINDOW,
+            }
+        }
+    }
+
     struct Backend<D: CoWDriver> {
         state: StateManager<D>,
         boot: BootStore,
         slots_root: PathBuf,
+        planner_sessions: BTreeMap<u32, PlannerSession>,
     }
 
     /// Thread-safe Layer 3 Control API server backing the unified atomic `StateManager` store and `BootStore`.
@@ -260,6 +350,8 @@ mod server {
         boot_verifying_key: [u8; 32],
         operator_uids: Vec<u32>,
         planner_uids: Vec<u32>,
+        executor: Option<Arc<dyn WorkspaceExecutor>>,
+        planner_limits: PlannerLimits,
     }
 
     impl<D: CoWDriver> ControlServer<D> {
@@ -293,11 +385,35 @@ mod server {
                     state,
                     boot,
                     slots_root,
+                    planner_sessions: BTreeMap::new(),
                 }),
                 boot_verifying_key,
                 operator_uids,
                 planner_uids,
+                executor: None,
+                planner_limits: PlannerLimits::default(),
             }
+        }
+
+        /// Attach a server-side `WorkspaceExecutor` for `ControlRequest::RunWorkspace`.
+        pub fn with_executor(mut self, executor: Arc<dyn WorkspaceExecutor>) -> Self {
+            self.executor = Some(executor);
+            self
+        }
+
+        /// Override default planner active-branch and request-rate limits.
+        pub fn with_planner_limits(
+            mut self,
+            max_branches: usize,
+            rate_limit_max: usize,
+            rate_limit_window: Duration,
+        ) -> Self {
+            self.planner_limits = PlannerLimits {
+                max_active_branches: max_branches,
+                rate_limit_max,
+                rate_limit_window,
+            };
+            self
         }
 
         /// Return the list of Unix UIDs permitted for `Operator` connections.
@@ -341,6 +457,16 @@ mod server {
         /// Parse and dispatch one raw JSON request line under `role`, enforcing `MAX_REQUEST_BYTES`
         /// and strict schema validation before execution.
         pub fn handle_raw_line_as(&self, role: ClientRole, raw: &[u8]) -> ControlResponse {
+            self.handle_raw_line_as_peer(role, std::process::id(), raw)
+        }
+
+        /// Parse and dispatch one raw JSON request line under `role` attributed to kernel `peer_pid`.
+        pub fn handle_raw_line_as_peer(
+            &self,
+            role: ClientRole,
+            peer_pid: u32,
+            raw: &[u8],
+        ) -> ControlResponse {
             if raw.len() > MAX_REQUEST_BYTES {
                 return ControlResponse::err(
                     ErrorCode::RequestTooLarge,
@@ -356,16 +482,27 @@ mod server {
                     );
                 }
             };
-            self.handle_request_as(role, req)
+            self.handle_request_as_peer(role, peer_pid, req)
         }
 
         /// Execute a validated `ControlRequest` as `ClientRole::Operator`.
         pub fn handle_request(&self, req: ControlRequest) -> ControlResponse {
-            self.handle_request_as(ClientRole::Operator, req)
+            self.handle_request_as_peer(ClientRole::Operator, std::process::id(), req)
         }
 
         /// Execute a validated `ControlRequest` enforcing strict `ClientRole` privilege gating.
         pub fn handle_request_as(&self, role: ClientRole, req: ControlRequest) -> ControlResponse {
+            self.handle_request_as_peer(role, std::process::id(), req)
+        }
+
+        /// Execute a validated `ControlRequest` enforcing `ClientRole` gating and per-PID planner
+        /// limits and session-level taint tracking.
+        pub fn handle_request_as_peer(
+            &self,
+            role: ClientRole,
+            peer_pid: u32,
+            req: ControlRequest,
+        ) -> ControlResponse {
             if !req.is_allowed_for(role) {
                 return ControlResponse::err(
                     ErrorCode::Unauthorized,
@@ -396,12 +533,53 @@ mod server {
                 );
             }
 
+            if let ControlRequest::RunWorkspace {
+                volume,
+                branch_id,
+                intent,
+                workspace,
+                override_grant,
+                rootfs,
+                egress_allow,
+                command,
+                timeout_secs,
+            } = req
+            {
+                return handle_run_workspace(
+                    &self.backend,
+                    self.executor.as_deref(),
+                    &self.planner_limits,
+                    role,
+                    peer_pid,
+                    RunWorkspaceArgs {
+                        volume,
+                        branch_id,
+                        intent,
+                        workspace,
+                        override_grant,
+                        rootfs,
+                        egress_allow,
+                        command,
+                        timeout_secs,
+                    },
+                );
+            }
+
             let Ok(mut guard) = self.backend.lock() else {
                 return ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
             };
 
+            if role == ClientRole::Planner
+                && let Some(resp) =
+                    check_planner_rate_limit(&mut guard, peer_pid, &self.planner_limits)
+            {
+                return resp;
+            }
+
             match req {
-                ControlRequest::StageUpgrade { .. } => unreachable!(),
+                ControlRequest::StageUpgrade { .. } | ControlRequest::RunWorkspace { .. } => {
+                    unreachable!()
+                }
                 ControlRequest::Status {} => handle_status(&mut guard),
                 ControlRequest::GetHostPolicy {} => match guard.state.policy() {
                     Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
@@ -413,6 +591,11 @@ mod server {
                 } => {
                     if role == ClientRole::Planner {
                         workspace.integrity = Integrity::Untrusted;
+                        if let Some(resp) =
+                            check_planner_taint_egress(&guard, peer_pid, &workspace.egress)
+                        {
+                            return resp;
+                        }
                     }
                     handle_check_workspace(&mut guard, workspace, override_grant)
                 }
@@ -487,6 +670,16 @@ mod server {
                 } => {
                     if role == ClientRole::Planner {
                         workspace.integrity = Integrity::Untrusted;
+                        if let Some(resp) =
+                            check_planner_taint_egress(&guard, peer_pid, &workspace.egress)
+                        {
+                            return resp;
+                        }
+                        if let Some(resp) =
+                            check_planner_branch_cap(&mut guard, &self.planner_limits)
+                        {
+                            return resp;
+                        }
                     }
                     handle_branch_volume(
                         &mut guard,
@@ -505,11 +698,18 @@ mod server {
                         return resp;
                     }
                     match guard.state.diff_branch(&volume, &branch_id) {
-                        Ok(entries) => ControlResponse::ok(ControlResult::DiffBranch {
-                            volume,
-                            branch_id,
-                            entries,
-                        }),
+                        Ok(entries) => {
+                            if role == ClientRole::Planner
+                                && is_volume_sensitive(&mut guard, &volume)
+                            {
+                                mark_planner_sensitive(&mut guard, peer_pid);
+                            }
+                            ControlResponse::ok(ControlResult::DiffBranch {
+                                volume,
+                                branch_id,
+                                entries,
+                            })
+                        }
                         Err(e) => map_state_err(e),
                     }
                 }
@@ -612,6 +812,112 @@ mod server {
     struct AssembledSpec {
         spec: SystemSpec,
         keys: Vec<[u8; 32]>,
+    }
+
+    fn check_planner_rate_limit<D: CoWDriver>(
+        backend: &mut Backend<D>,
+        peer_pid: u32,
+        limits: &PlannerLimits,
+    ) -> Option<ControlResponse> {
+        let now = Instant::now();
+        let window = limits.rate_limit_window;
+        backend
+            .planner_sessions
+            .retain(|&pid, _| pid == peer_pid || is_pid_alive(pid));
+        let session = backend.planner_sessions.entry(peer_pid).or_default();
+        while let Some(&front) = session.requests.front() {
+            if now.saturating_duration_since(front) >= window {
+                session.requests.pop_front();
+            } else {
+                break;
+            }
+        }
+        if session.requests.len() >= limits.rate_limit_max {
+            return Some(ControlResponse::err(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "planner rate limit exceeded ({} requests per {}s)",
+                    limits.rate_limit_max,
+                    window.as_secs()
+                ),
+            ));
+        }
+        session.requests.push_back(now);
+        None
+    }
+
+    fn check_planner_taint_egress<D: CoWDriver>(
+        backend: &Backend<D>,
+        peer_pid: u32,
+        egress: &EgressClass,
+    ) -> Option<ControlResponse> {
+        if *egress != EgressClass::None
+            && backend
+                .planner_sessions
+                .get(&peer_pid)
+                .is_some_and(|s| s.sensitive_read)
+        {
+            return Some(ControlResponse::err(
+                ErrorCode::PolicyDenied,
+                "planner session tainted by prior sensitive read cannot request non-none egress",
+            ));
+        }
+        None
+    }
+
+    fn check_planner_branch_cap<D: CoWDriver>(
+        backend: &mut Backend<D>,
+        limits: &PlannerLimits,
+    ) -> Option<ControlResponse> {
+        let status = match backend.state.status() {
+            Ok(s) => s,
+            Err(e) => return Some(map_state_err(e)),
+        };
+        let active = status
+            .branches
+            .iter()
+            .filter(|b| b.created_by_planner)
+            .count();
+        if active >= limits.max_active_branches {
+            return Some(ControlResponse::err(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "planner active branch cap reached ({active}/{})",
+                    limits.max_active_branches
+                ),
+            ));
+        }
+        None
+    }
+
+    fn is_volume_sensitive<D: CoWDriver>(backend: &mut Backend<D>, volume: &str) -> bool {
+        let Ok(policy) = backend.state.policy() else {
+            return true;
+        };
+        policy
+            .volumes
+            .iter()
+            .find(|v| v.id == volume)
+            .is_none_or(|v| v.sensitivity == Sensitivity::Sensitive)
+    }
+
+    fn workspace_reads_sensitive<D: CoWDriver>(
+        backend: &mut Backend<D>,
+        workspace: &WorkspaceReq,
+    ) -> bool {
+        !workspace.secrets.is_empty()
+            || workspace
+                .mounts
+                .iter()
+                .any(|m| m.intent.reads_volume() && is_volume_sensitive(backend, &m.volume_id))
+    }
+
+    fn mark_planner_sensitive<D: CoWDriver>(backend: &mut Backend<D>, peer_pid: u32) {
+        backend
+            .planner_sessions
+            .entry(peer_pid)
+            .or_default()
+            .sensitive_read = true;
     }
 
     fn check_planner_branch_owner<D: CoWDriver>(
@@ -861,6 +1167,211 @@ mod server {
             }),
             Err(e) => map_state_err(e),
         }
+    }
+
+    struct RunWorkspaceArgs {
+        volume: String,
+        branch_id: String,
+        intent: BranchIntent,
+        workspace: WorkspaceReq,
+        override_grant: Option<OverrideGrant>,
+        rootfs: Option<String>,
+        egress_allow: Vec<EgressTarget>,
+        command: Vec<String>,
+        timeout_secs: Option<u64>,
+    }
+
+    fn handle_run_workspace<D: CoWDriver>(
+        backend: &Mutex<Backend<D>>,
+        executor: Option<&dyn WorkspaceExecutor>,
+        planner_limits: &PlannerLimits,
+        role: ClientRole,
+        peer_pid: u32,
+        mut args: RunWorkspaceArgs,
+    ) -> ControlResponse {
+        if role == ClientRole::Planner {
+            if !args.egress_allow.is_empty() || args.rootfs.is_some() {
+                return ControlResponse::err(
+                    ErrorCode::Unauthorized,
+                    "egress_allow and rootfs overrides require operator role",
+                );
+            }
+            args.workspace.integrity = Integrity::Untrusted;
+        }
+        let Some(executor) = executor else {
+            return ControlResponse::err(
+                ErrorCode::Internal,
+                "control server has no WorkspaceExecutor configured",
+            );
+        };
+        if args.command.is_empty() {
+            return ControlResponse::err(
+                ErrorCode::InvalidJson,
+                "RunWorkspace requires a non-empty command",
+            );
+        }
+
+        let timeout = Duration::from_secs(
+            args.timeout_secs
+                .unwrap_or(DEFAULT_RUN_TIMEOUT_SECS)
+                .clamp(1, MAX_RUN_TIMEOUT_SECS),
+        );
+
+        let (branch_path, workspace_sensitive) = {
+            let Ok(mut guard) = backend.lock() else {
+                return ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
+            };
+
+            if role == ClientRole::Planner {
+                if let Some(resp) = check_planner_rate_limit(&mut guard, peer_pid, planner_limits) {
+                    return resp;
+                }
+                if let Some(resp) =
+                    check_planner_taint_egress(&guard, peer_pid, &args.workspace.egress)
+                {
+                    return resp;
+                }
+                if let Some(resp) = check_planner_branch_cap(&mut guard, planner_limits) {
+                    return resp;
+                }
+            }
+
+            let status = match guard.state.status() {
+                Ok(s) => s,
+                Err(e) => return map_state_err(e),
+            };
+            let Some(vol) = status.volumes.iter().find(|v| v.name == args.volume) else {
+                return map_state_err(StateError::NotFound(format!("volume {}", args.volume)));
+            };
+            let head = vol.head.clone();
+            let expected_intent = branch_intent_to_mount_intent(args.intent);
+            let has_matching_mount = args.workspace.mounts.iter().any(|m| {
+                m.volume_id == args.volume
+                    && m.intent == expected_intent
+                    && m.branch_id.as_deref() == Some(args.branch_id.as_str())
+            });
+            if !has_matching_mount {
+                return ControlResponse::err(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "workspace mounts do not match requested branch ({}, {}, {:?})",
+                        args.volume, args.branch_id, args.intent
+                    ),
+                );
+            }
+
+            if let Err((code, msg)) = reconcile_missing_policy_volumes(&mut guard, &status) {
+                return ControlResponse::err(code, msg);
+            }
+            let policy = match guard.state.policy() {
+                Ok(p) => p,
+                Err(e) => return map_state_err(e),
+            };
+            let assembled = match assemble_authoritative_spec(
+                &policy,
+                &status,
+                args.workspace.clone(),
+                args.override_grant,
+            ) {
+                Ok(v) => v,
+                Err((code, msg)) => return ControlResponse::err(code, msg),
+            };
+            let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
+            if !decision.admitted {
+                let reasons = decision
+                    .reasons
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return ControlResponse::err(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "gatekeeper denied branch ({}/{}): {reasons}",
+                        args.volume, args.branch_id
+                    ),
+                );
+            }
+
+            let sensitive = workspace_reads_sensitive(&mut guard, &args.workspace);
+            let path = match guard.state.branch_rw_with_meta(
+                &args.volume,
+                &head,
+                &args.branch_id,
+                args.intent,
+                decision.workspace_untrusted,
+                role == ClientRole::Planner,
+            ) {
+                Ok(p) => p,
+                Err(e) => return map_state_err(e),
+            };
+            if let Err(e) = guard
+                .state
+                .attach_branch(&args.branch_id, std::process::id())
+            {
+                let _ = guard.state.discard_branch(&args.branch_id);
+                return map_state_err(e);
+            }
+            (path, sensitive)
+        };
+
+        let exec_req = WorkspaceExecRequest {
+            volume: args.volume.clone(),
+            branch_id: args.branch_id.clone(),
+            branch_path,
+            workspace: args.workspace,
+            rootfs: args.rootfs.map(PathBuf::from),
+            egress_allow: args.egress_allow,
+            command: args.command,
+            timeout,
+        };
+        let exec_res = executor.execute(&exec_req);
+
+        let Ok(mut guard) = backend.lock() else {
+            return ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
+        };
+        let detach_res = guard.state.detach_branch(&args.branch_id);
+        let outcome = match exec_res {
+            Ok(out) => {
+                if let Err(e) = detach_res {
+                    let _ = guard.state.discard_branch(&args.branch_id);
+                    return map_state_err(e);
+                }
+                out
+            }
+            Err(msg) => {
+                let _ = guard.state.discard_branch(&args.branch_id);
+                let code = if msg.contains("egress") || msg.contains("fail closed") {
+                    ErrorCode::PolicyDenied
+                } else {
+                    ErrorCode::Internal
+                };
+                return ControlResponse::err(code, msg);
+            }
+        };
+
+        let diff = match guard.state.diff_branch(&args.volume, &args.branch_id) {
+            Ok(entries) => entries,
+            Err(e) => {
+                let _ = guard.state.discard_branch(&args.branch_id);
+                return map_state_err(e);
+            }
+        };
+
+        if args.intent == BranchIntent::Discard {
+            let _ = guard.state.discard_branch(&args.branch_id);
+        }
+        if role == ClientRole::Planner && workspace_sensitive {
+            mark_planner_sensitive(&mut guard, peer_pid);
+        }
+
+        ControlResponse::ok(ControlResult::RunWorkspace {
+            volume: args.volume,
+            branch_id: args.branch_id,
+            exit_code: outcome.exit_code,
+            output: outcome.output,
+            diff,
+        })
     }
 
     fn handle_commit_branch<D: CoWDriver>(
@@ -1206,8 +1717,8 @@ mod server {
         let mut writer = stream.try_clone()?;
 
         let allowed = server.allowed_uids_for_role(role);
-        match peer_cred::peer_cred(&stream) {
-            Ok(cred) if allowed.contains(&cred.uid) => {}
+        let peer_pid = match peer_cred::peer_cred(&stream) {
+            Ok(cred) if allowed.contains(&cred.uid) => cred.pid,
             Ok(cred) => {
                 let resp = ControlResponse::err(
                     ErrorCode::Unauthorized,
@@ -1227,7 +1738,7 @@ mod server {
                 let _ = write_response(&mut writer, &resp);
                 return Ok(());
             }
-        }
+        };
 
         let mut reader = BufReader::new(stream);
 
@@ -1244,7 +1755,7 @@ mod server {
                     break;
                 }
                 ReadFrame::Line(line) => {
-                    let resp = server.handle_raw_line_as(role, &line);
+                    let resp = server.handle_raw_line_as_peer(role, peer_pid, &line);
                     write_response(&mut writer, &resp)?;
                 }
             }
@@ -1327,8 +1838,26 @@ mod server {
 
     /// Convenience client helper for sending one typed request over a Unix socket.
     pub fn call_unix(socket_path: &Path, req: &ControlRequest) -> io::Result<ControlResponse> {
+        let timeout = match req {
+            ControlRequest::RunWorkspace { timeout_secs, .. } => Duration::from_secs(
+                timeout_secs
+                    .unwrap_or(DEFAULT_RUN_TIMEOUT_SECS)
+                    .saturating_add(30)
+                    .min(MAX_RUN_TIMEOUT_SECS.saturating_add(30)),
+            ),
+            _ => SOCKET_IO_TIMEOUT,
+        };
+        call_unix_with_timeout(socket_path, req, timeout)
+    }
+
+    /// Send one typed request over a Unix socket with an explicit read/write timeout.
+    pub fn call_unix_with_timeout(
+        socket_path: &Path,
+        req: &ControlRequest,
+        timeout: Duration,
+    ) -> io::Result<ControlResponse> {
         let mut stream = UnixStream::connect(socket_path)?;
-        let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
         let mut payload = serde_json::to_vec(req).map_err(io::Error::other)?;
         payload.push(b'\n');

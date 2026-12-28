@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod daemon;
 pub mod demo;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,13 +37,13 @@ use state_btrfs::{
 
 pub use demo::{DemoReport, run_stage1_demo, wait_for_vsock_http};
 
-const EGRESS_VSOCK_PORT: u32 = 3128;
-const EGRESS_GUEST_LOCAL_PORT: u16 = 3128;
+pub(crate) const EGRESS_VSOCK_PORT: u32 = 3128;
+pub(crate) const EGRESS_GUEST_LOCAL_PORT: u16 = 3128;
 
 static RUNTIME_SEQ: AtomicU64 = AtomicU64::new(0);
 static EGRESS_VSOCK_CID: AtomicU32 = AtomicU32::new(100);
 
-fn next_egress_cid() -> u32 {
+pub(crate) fn next_egress_cid() -> u32 {
     let cid = EGRESS_VSOCK_CID.fetch_add(1, Ordering::Relaxed);
     if cid < 3 { 100 } else { cid }
 }
@@ -97,7 +98,7 @@ pub struct RuntimeAssets {
     pub virtiofsd_bin: PathBuf,
 }
 
-struct RunDirGuard(PathBuf);
+pub(crate) struct RunDirGuard(pub(crate) PathBuf);
 
 impl Drop for RunDirGuard {
     fn drop(&mut self) {
@@ -105,13 +106,13 @@ impl Drop for RunDirGuard {
     }
 }
 
-struct EgressProxyHandle {
+pub(crate) struct EgressProxyHandle {
     shutdown: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl EgressProxyHandle {
-    fn spawn(listener: UnixListener, proxy: Arc<ProxyServer>) -> Self {
+    pub(crate) fn spawn(listener: UnixListener, proxy: Arc<ProxyServer>) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
         let handle = thread::spawn(move || {
@@ -299,6 +300,8 @@ pub struct WorkspaceRuntime<'a> {
     pub egress_policies: BTreeMap<String, EgressPolicy>,
     /// Optional DNS resolver override for per-run `ProxyServer` (defaults to system DNS).
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
+    /// Optional additional trusted CA bundle (PEM) for deterministic offline TLS tests.
+    pub extra_ca_pem: Option<Vec<u8>>,
     /// Test-only escape hatch allowing private/loopback upstream IPs in `ProxyServer`.
     #[cfg(any(test, feature = "test-hooks"))]
     pub allow_private_ips_for_test: bool,
@@ -320,7 +323,8 @@ impl fmt::Debug for WorkspaceRuntime<'_> {
         .field(
             "dns_resolver",
             &self.dns_resolver.as_ref().map(|_| "<custom>"),
-        );
+        )
+        .field("extra_ca_pem_set", &self.extra_ca_pem.is_some());
         #[cfg(any(test, feature = "test-hooks"))]
         dbg.field(
             "allow_private_ips_for_test",
@@ -607,13 +611,14 @@ pub fn run_gated_workspace_with_runtime<D: CoWDriver, R: EphemeralRunner>(
             run_dir_guard = Some(RunDirGuard(run_dir.clone()));
 
             #[cfg(any(test, feature = "test-hooks"))]
-            let proxy_cfg = {
+            let mut proxy_cfg = {
                 let mut cfg = ProxyConfig::new(egress_pol.clone());
                 cfg.allow_private_ips_for_test = runtime.allow_private_ips_for_test;
                 cfg
             };
             #[cfg(not(any(test, feature = "test-hooks")))]
-            let proxy_cfg = ProxyConfig::new(egress_pol.clone());
+            let mut proxy_cfg = ProxyConfig::new(egress_pol.clone());
+            proxy_cfg.extra_ca_pem = runtime.extra_ca_pem.clone();
             let proxy = Arc::new(match &runtime.dns_resolver {
                 Some(resolver) => ProxyServer::new(proxy_cfg, Arc::clone(resolver)),
                 None => ProxyServer::with_system_dns(proxy_cfg),
@@ -1368,6 +1373,7 @@ mod tests {
             dns_resolver: Some(Arc::new(|_h: &str, _p: u16| {
                 Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
             })),
+            extra_ca_pem: None,
             allow_private_ips_for_test: true,
             trusted_override_pubkeys: vec![],
         };
