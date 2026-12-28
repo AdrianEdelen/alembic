@@ -1,5 +1,5 @@
 {
-  description = "Alembic — capability-based functional runtime and OS with a formally verified core";
+  description = "Alembic — minimal functional, capability-based OS with a formally verified core";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -13,14 +13,195 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+
+      # Single-source workspace crate builder using the root Cargo.lock.
+      mkCratePkg =
+        pname: extra:
+        pkgs.rustPlatform.buildRustPackage (
+          {
+            inherit pname;
+            version = "0.1.0";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [
+              "-p"
+              pname
+            ];
+            cargoTestFlags = [
+              "-p"
+              pname
+            ];
+          }
+          // extra
+        );
+
+      gatekeeperPkg = mkCratePkg "alembic-gatekeeper" { };
+      stateBtrfsPkg = mkCratePkg "state-btrfs" { };
+      guestShimPkg = mkCratePkg "alembic-guest-shim" { };
+      vmmPkg = mkCratePkg "alembic-vmm" { };
+      applianceInitPkg = mkCratePkg "alembic-appliance-init" { };
+      secretBrokerPkg = mkCratePkg "alembic-secret-broker" { };
+      egressProxyPkg = mkCratePkg "alembic-egress-proxy" { };
+      ingressProxyPkg = mkCratePkg "alembic-ingress-proxy" { };
+      abBootPkg = mkCratePkg "alembic-ab-boot" { };
+      ociFetcherPkg = mkCratePkg "alembic-oci-fetcher" { };
+
+      ffiImages = import ./nix/ffi-image.nix {
+        inherit pkgs;
+        guestShim = guestShimPkg;
+      };
+
+      ffiNotesSvc = ffiImages.mkFfiImage {
+        name = "notes-svc";
+        pkg = pkgs.miniserve;
+        cmd = [
+          "/bin/miniserve"
+          "--interfaces"
+          "127.0.0.1"
+          "--port"
+          "8080"
+          "/var/lib/app"
+        ];
+      };
+
+      ffiWorkspaceBusybox = ffiImages.mkFfiImage {
+        name = "workspace-busybox";
+        pkg = pkgs.busybox;
+        cmd = [
+          "/bin/busybox"
+          "sh"
+          "-c"
+          "ls -la /var/lib/app"
+        ];
+      };
+
+      ffiOciFetcher = ffiImages.mkFfiImage {
+        name = "oci-fetcher";
+        pkg = ociFetcherPkg;
+        extraPkgs = [ pkgs.busybox ];
+        cmd = [ "/bin/alembic-oci-fetch" ];
+      };
+
+      guestInitramfs = ffiImages.mkGuestInitramfs {
+        kernel = pkgs.linux;
+      };
+
+      alembicPkg = mkCratePkg "alembic" {
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        postInstall = ''
+          wrapProgram $out/bin/alembic \
+            --set-default ALEMBIC_KERNEL "${pkgs.linux}/bzImage" \
+            --set-default ALEMBIC_INITRAMFS "${guestInitramfs}" \
+            --set-default ALEMBIC_FFI_NOTES_SVC "${ffiNotesSvc}" \
+            --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
+            --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
+            --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
+            --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
+        '';
+      };
+
+      alembicctlPkg = mkCratePkg "alembicctl" {
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        postInstall = ''
+          wrapProgram $out/bin/alembicctl \
+            --set-default ALEMBIC_KERNEL "${pkgs.linux}/bzImage" \
+            --set-default ALEMBIC_INITRAMFS "${guestInitramfs}" \
+            --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
+            --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
+            --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
+        '';
+      };
+
+      alembicVerifyPkg = mkCratePkg "alembic-verify" {
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        postInstall = ''
+          wrapProgram $out/bin/alembic-verify \
+            --set-default ALEMBIC_KERNEL "${pkgs.linux}/bzImage" \
+            --set-default ALEMBIC_INITRAMFS "${guestInitramfs}" \
+            --set-default ALEMBIC_FFI_NOTES_SVC "${ffiNotesSvc}" \
+            --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
+            --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
+            --set-default ALEMBIC_FFI_OCI_FETCHER "${ffiOciFetcher}" \
+            --set-default ALEMBIC_STATIC_BUSYBOX "${pkgs.pkgsStatic.busybox}/bin/busybox" \
+            --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
+            --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
+        '';
+      };
+
+      appliance = import ./nix/appliance-image.nix {
+        inherit
+          pkgs
+          ffiNotesSvc
+          ffiWorkspaceBusybox
+          guestInitramfs
+          ;
+        inherit (ffiImages) ffiSqlite;
+        alembic = alembicPkg;
+        alembicVerify = alembicVerifyPkg;
+        abBoot = abBootPkg;
+        applianceInitBin = applianceInitPkg;
+        fixturesDir = ./tests/fixtures/gatekeeper;
+        kernel = pkgs.linux;
+      };
+
+      leanJsonUtil = pkgs.runCommand "lean-json-util" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
+        mkdir -p $out
+        lean -DwarningAsError=true --root=${self}/proofs -o $out/JsonUtil.olean ${self}/proofs/JsonUtil.lean
+      '';
+
+      mkLeanProof =
+        name: modName: checkFile:
+        pkgs.runCommand name { nativeBuildInputs = [ pkgs.lean4 ]; } ''
+          mkdir -p $out
+          lean -DwarningAsError=true --root=${self}/proofs -o $out/${modName}.olean ${self}/proofs/${modName}.lean
+          LEAN_PATH=$out:${leanJsonUtil} lean -DwarningAsError=true ${self}/proofs/${checkFile}
+        '';
+
+      gatekeeperProof = mkLeanProof "gatekeeper-proof" "Gatekeeper" "CheckFixture.lean";
+      abBootProof = mkLeanProof "ab-boot-proof" "AbBoot" "CheckAbBoot.lean";
+      stateMachineProof = mkLeanProof "state-machine-proof" "StateMachine" "CheckStateMachine.lean";
     in
     {
+      packages.${system} = {
+        default = alembicPkg;
+        alembic = alembicPkg;
+        alembicctl = alembicctlPkg;
+        oci-fetcher = ociFetcherPkg;
+        ffi-oci-fetcher = ffiOciFetcher;
+        alembic-verify = alembicVerifyPkg;
+        alembic-vm = appliance.vmRunner;
+        alembic-appliance-initramfs = appliance.applianceInitramfs;
+        appliance-qemu-test = appliance.applianceQemuTest;
+        appliance-init = applianceInitPkg;
+        secret-broker = secretBrokerPkg;
+        egress-proxy = egressProxyPkg;
+        ingress-proxy = ingressProxyPkg;
+        ab-boot = abBootPkg;
+        gatekeeper = gatekeeperPkg;
+        state-btrfs = stateBtrfsPkg;
+        guest-shim = guestShimPkg;
+        vmm = vmmPkg;
+        ffi-notes-svc = ffiNotesSvc;
+        ffi-workspace-busybox = ffiWorkspaceBusybox;
+        ffi-sqlite = ffiImages.ffiSqlite;
+        guest-kernel = pkgs.linux;
+        guest-initramfs = guestInitramfs;
+      };
+
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [
           nixfmt-tree
           deadnix
           statix
           lean4
+          btrfs-progs
+          cloud-hypervisor
+          virtiofsd
+          qemu_kvm
+          rustc
+          cargo
+          clippy
+          rustfmt
         ];
       };
 
@@ -42,11 +223,83 @@
           touch $out
         '';
 
-        # Stage 0 formal-checker smoke test.
-        hello-proof = pkgs.runCommand "hello-proof" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
-          lean -DwarningAsError=true ${self}/proofs/GatekeeperSmoke.lean
-          touch $out
-        '';
+        gatekeeper-proof = gatekeeperProof;
+        ab-boot-proof = abBootProof;
+        state-machine-proof = stateMachineProof;
+
+        gatekeeper-diff =
+          pkgs.runCommand "gatekeeper-diff"
+            {
+              nativeBuildInputs = [
+                alembicVerifyPkg
+                pkgs.lean4
+              ];
+            }
+            ''
+              LEAN_PATH=${gatekeeperProof}:${leanJsonUtil} \
+                alembic-fuzz-diff gatekeeper-fixtures --trusted-keys ${self}/tests/fixtures/gatekeeper/trusted_override_pubkeys.json ${self}/tests/fixtures/gatekeeper ${self}/proofs/CheckFixture.lean
+              LEAN_PATH=${gatekeeperProof}:${leanJsonUtil} \
+                alembic-fuzz-diff gatekeeper 100 ${self}/proofs/CheckFixture.lean
+              touch $out
+            '';
+
+        ab-boot-diff =
+          pkgs.runCommand "ab-boot-diff"
+            {
+              nativeBuildInputs = [
+                alembicVerifyPkg
+                pkgs.lean4
+              ];
+            }
+            ''
+              LEAN_PATH=${abBootProof}:${leanJsonUtil} \
+                alembic-fuzz-diff ab-boot 100 ${self}/proofs/CheckAbBoot.lean
+              touch $out
+            '';
+
+        state-btrfs-diff =
+          pkgs.runCommand "state-btrfs-diff"
+            {
+              nativeBuildInputs = [
+                alembicVerifyPkg
+                pkgs.lean4
+              ];
+            }
+            ''
+              LEAN_PATH=${stateMachineProof}:${leanJsonUtil} \
+                alembic-fuzz-diff state-btrfs 50 ${self}/proofs/CheckStateMachine.lean
+              touch $out
+            '';
+
+        workspace-rust = alembicPkg.overrideAttrs (old: {
+          pname = "alembic-workspace-rust-check";
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+            pkgs.clippy
+            pkgs.rustfmt
+          ];
+          dontBuild = true;
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            cargo fmt --all -- --check
+            cargo clippy --offline --workspace --all-targets -- -D warnings
+            cargo test --offline --workspace
+            runHook postCheck
+          '';
+          installPhase = ''
+            touch $out
+          '';
+        });
+
+        ffi-notes-svc = ffiNotesSvc;
+        ffi-workspace-busybox = ffiWorkspaceBusybox;
+        ffi-sqlite = ffiImages.ffiSqlite;
+        guest-initramfs = guestInitramfs;
+        appliance-initramfs = appliance.applianceInitramfs;
+        ingress-proxy = ingressProxyPkg;
+        alembicctl = alembicctlPkg;
+        oci-fetcher = ociFetcherPkg;
+        ffi-oci-fetcher = ffiOciFetcher;
       };
     };
 }

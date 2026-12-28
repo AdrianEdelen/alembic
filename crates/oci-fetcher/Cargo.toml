@@ -1,0 +1,30 @@
+[package]
+name = "alembic-oci-fetcher"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Isolated upstream OCI v2 image fetcher, safe ustar unpacker, and Fetcher Box host orchestrator for Alembic"
+
+[lib]
+name = "alembic_oci_fetcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alembic-oci-fetch"
+path = "src/bin/alembic-oci-fetch.rs"
+
+[features]
+test-hooks = ["alembic-egress-proxy/test-hooks"]
+
+[dependencies]
+alembic-egress-proxy = { path = "../egress-proxy" }
+alembic-gatekeeper = { path = "../gatekeeper" }
+alembic-vmm = { path = "../vmm" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+state-btrfs = { path = "../state-btrfs" }
+
+[dev-dependencies]
+alembic-egress-proxy = { path = "../egress-proxy", features = ["test-hooks"] }
+alembic-oci-fetcher = { path = ".", features = ["test-hooks"] }

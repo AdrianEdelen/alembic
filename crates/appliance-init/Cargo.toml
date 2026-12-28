@@ -1,0 +1,18 @@
+[package]
+name = "alembic-appliance-init"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Pure-Rust PID 1 init for the Alembic Linux+KVM appliance"
+
+[[bin]]
+name = "alembic-appliance-init"
+path = "src/main.rs"
+
+[dependencies]
+alembic-ab-boot = { path = "../ab-boot" }
+alembic-control-api = { path = "../control-api" }
+alembic-gatekeeper = { path = "../gatekeeper" }
+alembic-vmm = { path = "../vmm" }
+serde_json = "1.0"
+state-btrfs = { path = "../state-btrfs" }

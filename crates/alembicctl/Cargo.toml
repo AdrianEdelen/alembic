@@ -1,0 +1,24 @@
+[package]
+name = "alembicctl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Minimal, GUI-wrappable workstation CLI for Alembic Control API"
+
+[lib]
+name = "alembicctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alembicctl"
+path = "src/main.rs"
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "std"] }
+alembic-ab-boot = { path = "../ab-boot" }
+alembic-control-api = { path = "../control-api" }
+alembic-gatekeeper = { path = "../gatekeeper" }
+alembic-vmm = { path = "../vmm" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+state-btrfs = { path = "../state-btrfs" }

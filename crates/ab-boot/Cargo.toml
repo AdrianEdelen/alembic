@@ -1,0 +1,20 @@
+[package]
+name = "alembic-ab-boot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "alembic_ab_boot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alembic-ab"
+path = "src/main.rs"
+
+[dependencies]
+ed25519-dalek = { version = "2", default-features = false, features = ["fast", "std"] }
+alembic-gatekeeper = { path = "../gatekeeper" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"

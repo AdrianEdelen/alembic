@@ -1,0 +1,32 @@
+{
+  "volumes": [
+    {
+      "id": "private-repo",
+      "mode": "branchable",
+      "sensitivity": "sensitive",
+      "integrity": "trusted"
+    }
+  ],
+  "secrets": [],
+  "services": [],
+  "pipes": [],
+  "active_leases": [],
+  "allowed_restricted_tainted_policies": [],
+  "workspace": {
+    "id": "ws-ai-pr",
+    "integrity": "untrusted",
+    "egress": {
+      "kind": "restricted",
+      "policy_id": "github-api-ro"
+    },
+    "mounts": [
+      {
+        "volume_id": "private-repo",
+        "intent": "branch_commit",
+        "branch_id": "fix-1"
+      }
+    ],
+    "secrets": []
+  },
+  "now_epoch_s": 1700000000
+}

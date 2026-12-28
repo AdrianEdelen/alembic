@@ -1,0 +1,330 @@
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use state_btrfs::{
+    BranchIntent, CoWDriver, DirCopyDriver, StateError, StateManager, VolumeMode,
+    build_btrfs_qgroup_destroy_args, build_btrfs_quota_args, build_btrfs_quota_enable_args,
+    build_btrfs_quota_enable_simple_args, parse_subvol_id,
+};
+
+struct TempRoot(PathBuf);
+impl TempRoot {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "alembic-chaos-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = state_btrfs::DirCopyDriver;
+        // Make RO snapshots writable before cleaning up temp dir.
+        fn make_writable(p: &std::path::Path) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::symlink_metadata(p) {
+                if meta.file_type().is_dir() {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+                    if let Ok(rd) = fs::read_dir(p) {
+                        for e in rd.flatten() {
+                            make_writable(&e.path());
+                        }
+                    }
+                } else if meta.file_type().is_file() {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        make_writable(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn concurrent_10_way_cas_stress_exactly_one_wins() {
+    let tmp = TempRoot::new("cas-10way");
+    let mut mgr = StateManager::open(&tmp.0, DirCopyDriver).unwrap();
+    mgr.init_volume("notes", VolumeMode::Branchable).unwrap();
+
+    // Create 10 branches off notes-s0 first.
+    let mut branches = Vec::new();
+    for i in 0..10 {
+        let bid = format!("ws-{i}");
+        let dir = mgr.branch_rw("notes", "notes-s0", &bid).unwrap();
+        fs::write(dir.join(format!("worker-{i}.txt")), format!("data-{i}")).unwrap();
+        branches.push(bid);
+    }
+
+    let barrier = Arc::new(Barrier::new(10));
+    let mut handles = Vec::new();
+    for bid in branches {
+        let root = tmp.0.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let mut m = StateManager::open(&root, DirCopyDriver).unwrap();
+            b.wait();
+            m.commit_branch("notes", &bid)
+        }));
+    }
+
+    let mut wins = 0usize;
+    let mut conflicts = 0usize;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(_) => wins += 1,
+            Err(StateError::CasConflict(_)) => conflicts += 1,
+            Err(other) => panic!("unexpected error in 10-way CAS race: {other}"),
+        }
+    }
+
+    assert_eq!(wins, 1, "exactly one writer must win CAS");
+    assert_eq!(conflicts, 9, "other 9 writers must get CasConflict");
+
+    let status = mgr.status().unwrap();
+    assert!(status.branches.is_empty());
+    let retained = status
+        .snapshots
+        .iter()
+        .filter(|s| s.retained_conflict)
+        .count();
+    assert_eq!(
+        retained, 9,
+        "all 9 conflicting snapshots must be retained RO"
+    );
+}
+
+#[test]
+fn rejects_hostile_deep_directory_dos() {
+    let tmp = TempRoot::new("deep-dir");
+    let mut mgr = StateManager::open(&tmp.0, DirCopyDriver).unwrap();
+    mgr.init_volume("notes", VolumeMode::Branchable).unwrap();
+    let b = mgr.branch_rw("notes", "notes-s0", "ws-deep").unwrap();
+
+    let mut cur = b.clone();
+    for i in 0..70 {
+        cur = cur.join(format!("d{i}"));
+        fs::create_dir(&cur).unwrap();
+    }
+
+    assert!(
+        mgr.diff_branch("notes", "ws-deep").is_err(),
+        "deep directory DoS must fail cleanly"
+    );
+    assert!(
+        mgr.commit_branch("notes", "ws-deep").is_err(),
+        "deep directory DoS must not seal/commit"
+    );
+    mgr.discard_branch("ws-deep").unwrap();
+}
+
+#[test]
+fn handles_large_sparse_file_and_hardlinks_quickly() {
+    let tmp = TempRoot::new("sparse-hardlink");
+    let mut mgr = StateManager::open(&tmp.0, DirCopyDriver).unwrap();
+    mgr.init_volume("notes", VolumeMode::Branchable).unwrap();
+
+    // Seed a 128 MiB sparse file in S1.
+    let b0 = mgr.branch_rw("notes", "notes-s0", "seed").unwrap();
+    let f = File::create(b0.join("sparse.bin")).unwrap();
+    f.set_len(128 * 1024 * 1024).unwrap();
+    drop(f);
+    fs::write(b0.join("orig.txt"), b"hello").unwrap();
+    fs::hard_link(b0.join("orig.txt"), b0.join("link.txt")).unwrap();
+    let s1 = mgr.commit_branch("notes", "seed").unwrap();
+
+    // Branch from S1 and diff: must finish well under 2 seconds (never reading 128 MiB).
+    let _b1 = mgr.branch_rw("notes", &s1, "ws-sparse").unwrap();
+    let t0 = Instant::now();
+    let diffs = mgr.diff_branch("notes", "ws-sparse").unwrap();
+    assert!(
+        t0.elapsed().as_secs() < 2,
+        "diff on 128 MiB sparse file took too long: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        diffs.iter().any(|d| d.path == "sparse.bin"),
+        "conservative large-file diff must flag >64MiB file rather than silently skipping"
+    );
+    mgr.discard_branch("ws-sparse").unwrap();
+}
+
+#[derive(Default)]
+struct QuotaLog {
+    enabled_roots: Vec<PathBuf>,
+    subvol_quotas: Vec<(PathBuf, u64)>,
+    fail_quota: bool,
+}
+
+#[derive(Clone)]
+struct MockQuotaDriver {
+    inner: DirCopyDriver,
+    log: Arc<Mutex<QuotaLog>>,
+}
+
+impl CoWDriver for MockQuotaDriver {
+    fn create_subvol(&self, path: &Path) -> state_btrfs::Result<()> {
+        self.inner.create_subvol(path)
+    }
+
+    fn snapshot(&self, src: &Path, dst: &Path, readonly: bool) -> state_btrfs::Result<()> {
+        self.inner.snapshot(src, dst, readonly)
+    }
+
+    fn seal_ro(&self, path: &Path) -> state_btrfs::Result<()> {
+        self.inner.seal_ro(path)
+    }
+
+    fn delete_subvol(&self, path: &Path) -> state_btrfs::Result<()> {
+        self.inner.delete_subvol(path)
+    }
+
+    fn enable_quota(&self, root: &Path) -> state_btrfs::Result<()> {
+        self.log
+            .lock()
+            .unwrap()
+            .enabled_roots
+            .push(root.to_path_buf());
+        Ok(())
+    }
+
+    fn set_subvol_quota(&self, subvol: &Path, max_bytes: u64) -> state_btrfs::Result<()> {
+        let mut guard = self.log.lock().unwrap();
+        if guard.fail_quota {
+            return Err(StateError::Driver("simulated qgroup failure".into()));
+        }
+        guard.subvol_quotas.push((subvol.to_path_buf(), max_bytes));
+        Ok(())
+    }
+}
+
+#[test]
+fn applies_branch_quota_to_every_writable_branch_and_formats_btrfs_args() {
+    assert_eq!(
+        build_btrfs_quota_enable_args(Path::new("/var/lib/alembic")),
+        vec!["quota", "enable", "/var/lib/alembic"]
+    );
+    assert_eq!(
+        build_btrfs_quota_enable_simple_args(Path::new("/var/lib/alembic")),
+        vec!["quota", "enable", "-s", "/var/lib/alembic"]
+    );
+    assert_eq!(
+        build_btrfs_qgroup_destroy_args("0/259", Path::new("/var/lib/alembic/branches")),
+        vec!["qgroup", "destroy", "0/259", "/var/lib/alembic/branches"]
+    );
+    assert_eq!(
+        build_btrfs_quota_args(Path::new("/var/lib/alembic/branches/ws-1"), 67_108_864),
+        vec![
+            "qgroup",
+            "limit",
+            "67108864",
+            "/var/lib/alembic/branches/ws-1"
+        ]
+    );
+    let sample_show = "\
+branches/ws-1
+\tName: \t\t\tws-1
+\tUUID: \t\t\t11111111-2222-3333-4444-555555555555
+\tParent UUID: \t\t-
+\tSubvolume ID: \t\t259
+\tGeneration: \t\t42
+\tParent ID: \t\t5
+";
+    assert_eq!(parse_subvol_id(sample_show), Some(259));
+    assert_eq!(parse_subvol_id("Name: ws-1\nFlags: -\n"), None);
+    assert_eq!(parse_subvol_id("\tSubvolume ID: not-a-number\n"), None);
+
+    let tmp = TempRoot::new("branch-quota");
+    let log = Arc::new(Mutex::new(QuotaLog::default()));
+    let driver = MockQuotaDriver {
+        inner: DirCopyDriver,
+        log: Arc::clone(&log),
+    };
+
+    let mut mgr = StateManager::open(&tmp.0, driver).unwrap();
+    mgr.init_volume("notes", VolumeMode::Branchable).unwrap();
+    mgr.init_volume("ledger", VolumeMode::Exclusive).unwrap();
+
+    // Without branch quota configured, branching makes zero quota calls.
+    let _b_unquoted = mgr.branch_rw("notes", "notes-s0", "ws-unquoted").unwrap();
+    {
+        let guard = log.lock().unwrap();
+        assert!(guard.enabled_roots.is_empty());
+        assert!(guard.subvol_quotas.is_empty());
+    }
+    mgr.discard_branch("ws-unquoted").unwrap();
+
+    // Configure 64 MiB branch quota and verify every writable branch receives it.
+    const QUOTA_BYTES: u64 = 64 * 1024 * 1024;
+    mgr.set_branch_quota(Some(QUOTA_BYTES));
+
+    let b_commit = mgr.branch_rw("notes", "notes-s0", "ws-commit").unwrap();
+    let b_discard = mgr
+        .branch_rw_with_intent("notes", "notes-s0", "ws-discard", BranchIntent::Discard)
+        .unwrap();
+    let b_maint = mgr
+        .branch_rw_with_intent("ledger", "ledger-s0", "ws-maint", BranchIntent::Maint)
+        .unwrap();
+
+    {
+        let guard = log.lock().unwrap();
+        assert_eq!(
+            guard.enabled_roots,
+            vec![tmp.0.clone(), tmp.0.clone(), tmp.0.clone()]
+        );
+        assert_eq!(
+            guard.subvol_quotas,
+            vec![
+                (b_commit.clone(), QUOTA_BYTES),
+                (b_discard.clone(), QUOTA_BYTES),
+                (b_maint.clone(), QUOTA_BYTES),
+            ]
+        );
+    }
+
+    mgr.discard_branch("ws-commit").unwrap();
+    mgr.discard_branch("ws-discard").unwrap();
+    mgr.discard_branch("ws-maint").unwrap();
+
+    // Fail-closed: if setting qgroup limit fails, no orphan branch directory or catalog entry survives.
+    log.lock().unwrap().fail_quota = true;
+    let err = mgr.branch_rw("notes", "notes-s0", "ws-fail").unwrap_err();
+    assert!(matches!(err, StateError::Driver(_)));
+    assert!(!mgr.branch_path("ws-fail").exists());
+    assert!(mgr.status().unwrap().branches.is_empty());
+}
+
+#[test]
+fn stale_catalog_lock_from_dead_pid_recovers_cleanly() {
+    let tmp = TempRoot::new("stale-catalog-lock");
+    let mut mgr = StateManager::open(&tmp.0, DirCopyDriver).unwrap();
+    let lock_path = tmp.0.join("catalog.lock");
+    fs::write(&lock_path, b"99999999\n").unwrap();
+
+    let t0 = Instant::now();
+    mgr.init_volume("notes", VolumeMode::Branchable).unwrap();
+    assert!(
+        t0.elapsed().as_secs() < 2,
+        "stale catalog.lock recovery should not wait for 5s lock timeout"
+    );
+    assert!(
+        !lock_path.exists(),
+        "stale catalog.lock must be removed after recovery"
+    );
+
+    // Also verify branch + commit recovers from a dead-PID catalog.lock.
+    let dir = mgr.branch_rw("notes", "notes-s0", "ws-1").unwrap();
+    fs::write(dir.join("ok.txt"), b"ok\n").unwrap();
+    fs::write(&lock_path, b"99999999\n").unwrap();
+    let snap = mgr.commit_branch("notes", "ws-1").unwrap();
+    assert!(!snap.is_empty());
+    assert!(!lock_path.exists());
+}

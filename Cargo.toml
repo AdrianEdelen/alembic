@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gatekeeper",
+    "crates/state-btrfs",
+    "crates/guest-shim",
+    "crates/vmm",
+    "crates/alembic",
+    "crates/secret-broker",
+    "crates/egress-proxy",
+    "crates/ingress-proxy",
+    "crates/ab-boot",
+    "crates/appliance-init",
+    "crates/control-api",
+    "crates/oci-fetcher",
+    "crates/alembic-verify",
+    "crates/alembicctl",
+]

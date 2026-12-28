@@ -1,0 +1,30 @@
+{
+  "volumes": [
+    {
+      "id": "customer-records",
+      "mode": "exclusive",
+      "sensitivity": "sensitive",
+      "integrity": "trusted"
+    }
+  ],
+  "secrets": [
+    { "id": "stripe-live-key" }
+  ],
+  "services": [],
+  "pipes": [],
+  "active_leases": [],
+  "allowed_restricted_tainted_policies": [],
+  "workspace": {
+    "id": "ws-ai-exfil",
+    "integrity": "untrusted",
+    "egress": { "kind": "unrestricted" },
+    "mounts": [
+      {
+        "volume_id": "customer-records",
+        "intent": "ro"
+      }
+    ],
+    "secrets": ["stripe-live-key"]
+  },
+  "now_epoch_s": 1700000000
+}

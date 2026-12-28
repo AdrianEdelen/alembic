@@ -1,0 +1,1000 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use alembic_egress_proxy::{ProxyConfig, ProxyServer, serve_tcp};
+use alembic_gatekeeper::{
+    DenyReason, EgressClass, HostPolicy, Integrity, Sensitivity, VolumeMode as GateVolumeMode,
+    VolumeSpec,
+};
+use alembic_oci_fetcher::test_registry::{
+    OCI_LAYER_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE, TestRegistry,
+};
+use alembic_oci_fetcher::{
+    FetchOptions, FetcherBoxHost, FetcherBoxRunner, ImageRef, OciContainerConfig, OciError,
+    OciImageConfig, OciImageMeta, TarEntry, TarEntryKind, TarLimits, allocate_private_run_dir,
+    build_fetcher_workspace_req, build_registry_egress_policy, fetch_oci_image, sha256_bytes,
+    unpack_oci_tar, unpack_oci_tar_with_limits, write_ustar_archive,
+};
+use alembic_vmm::{EgressVsockBridge, EphemeralResult};
+use state_btrfs::{DirCopyDriver, StateManager, VolumeMode as StateVolumeMode};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "alembic-oci-fetcher-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sample_config() -> OciImageConfig {
+    OciImageConfig {
+        config: Some(OciContainerConfig {
+            entrypoint: Some(vec!["/bin/hello".to_string()]),
+            cmd: Some(vec!["--port".to_string(), "8080".to_string()]),
+            env: Some(vec!["APP_ENV=prod".to_string()]),
+            working_dir: Some("/app".to_string()),
+        }),
+    }
+}
+
+#[test]
+fn end_to_end_multi_layer_fetch_with_whiteouts_and_guest_shim_prep() {
+    let reg = TestRegistry::start().expect("start test registry");
+
+    // Layer 1: base files, directory with stale files, intra-root symlink & hardlink.
+    let layer1 = write_ustar_archive(&[
+        TarEntry::dir("./bin/", 0o755),
+        TarEntry::file("./bin/hello", 0o755, b"#!/bin/sh\necho hello\n"),
+        TarEntry::symlink("bin/hello-link", "hello"),
+        TarEntry::hardlink("bin/hello-hard", "./bin/hello"),
+        TarEntry::dir("app/", 0o755),
+        TarEntry::file("app/keep.txt", 0o644, b"keep-v1"),
+        TarEntry::file("app/remove-me.txt", 0o644, b"stale"),
+        TarEntry::dir("app/opaque-dir/", 0o755),
+        TarEntry::file("app/opaque-dir/old1.txt", 0o644, b"old1"),
+        TarEntry::file("app/opaque-dir/old2.txt", 0o644, b"old2"),
+    ])
+    .expect("build layer1");
+
+    // Layer 2: deletes remove-me.txt via .wh., clears opaque-dir via .wh..wh..opq, updates keep.txt.
+    let layer2 = write_ustar_archive(&[
+        TarEntry::file("app/.wh.remove-me.txt", 0o644, b""),
+        TarEntry::file("app/opaque-dir/.wh..wh..opq", 0o644, b""),
+        TarEntry::file("app/opaque-dir/fresh.txt", 0o644, b"fresh"),
+        TarEntry::file("app/keep.txt", 0o644, b"keep-v2"),
+    ])
+    .expect("build layer2");
+
+    let published = reg
+        .publish_image(
+            "demo/hello",
+            "latest",
+            &sample_config(),
+            &[
+                (OCI_LAYER_TAR_MEDIA_TYPE, layer1),
+                (OCI_LAYER_TAR_MEDIA_TYPE, layer2),
+            ],
+        )
+        .expect("publish image");
+
+    let out = TempDir::new("e2e-direct");
+    let image_ref = reg.image_ref("127.0.0.1", "demo/hello", "latest");
+    let res = fetch_oci_image(&image_ref, out.path(), &FetchOptions::direct())
+        .expect("fetch_oci_image direct");
+
+    assert_eq!(res.meta.image_ref, image_ref);
+    assert_eq!(res.meta.manifest_sha256, published.manifest_sha256);
+    assert_eq!(res.meta.config_digest, published.config_digest);
+    assert_eq!(res.meta.layer_digests, published.layer_digests);
+    assert_eq!(res.meta.argv, vec!["/bin/hello", "--port", "8080"]);
+    assert_eq!(res.stats.whiteouts, 2);
+
+    // Verify whiteouts applied and whiteout marker files themselves were NOT materialized.
+    let rootfs = &res.rootfs_dir;
+    assert_eq!(
+        fs::read_to_string(rootfs.join("app/keep.txt")).unwrap(),
+        "keep-v2"
+    );
+    assert!(!rootfs.join("app/remove-me.txt").exists());
+    assert!(!rootfs.join("app/.wh.remove-me.txt").exists());
+    assert!(!rootfs.join("app/opaque-dir/old1.txt").exists());
+    assert!(!rootfs.join("app/opaque-dir/old2.txt").exists());
+    assert!(!rootfs.join("app/opaque-dir/.wh..wh..opq").exists());
+    assert_eq!(
+        fs::read_to_string(rootfs.join("app/opaque-dir/fresh.txt")).unwrap(),
+        "fresh"
+    );
+
+    // Verify intra-root symlink and hardlink.
+    assert_eq!(
+        fs::read_link(rootfs.join("bin/hello-link")).unwrap(),
+        Path::new("hello")
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("bin/hello-hard")).unwrap(),
+        "#!/bin/sh\necho hello\n"
+    );
+
+    // Verify alembic-guest-shim mountpoints, argv, passwd, hosts, and oci-meta.json.
+    for mp in [
+        "proc",
+        "sys",
+        "dev",
+        "tmp",
+        "var/lib/app",
+        "run/alembic/secrets",
+        "etc/alembic",
+    ] {
+        assert!(rootfs.join(mp).is_dir(), "missing guest mountpoint {mp}");
+    }
+    assert_eq!(
+        fs::read_to_string(rootfs.join("etc/alembic/argv")).unwrap(),
+        "/bin/hello\n--port\n8080\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("etc/passwd")).unwrap(),
+        "nobody:x:65534:65534:nobody:/tmp:/bin/sh\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rootfs.join("etc/hosts")).unwrap(),
+        "127.0.0.1 localhost\n"
+    );
+
+    let disk_meta: OciImageMeta =
+        serde_json::from_slice(&fs::read(&res.meta_path).unwrap()).unwrap();
+    assert_eq!(disk_meta, res.meta);
+}
+
+#[test]
+fn fetch_via_egress_proxy_succeeds_for_allowed_registry_and_blocks_other_hosts() {
+    let reg = TestRegistry::start().expect("start test registry");
+    let layer = write_ustar_archive(&[TarEntry::file("bin/app", 0o755, b"ok")]).unwrap();
+    reg.publish_image(
+        "org/app",
+        "v1",
+        &sample_config(),
+        &[(OCI_LAYER_TAR_MEDIA_TYPE, layer)],
+    )
+    .unwrap();
+
+    let allowed_ref = reg.image_ref("registry.local", "org/app", "v1");
+    let parsed = ImageRef::parse(&allowed_ref).unwrap();
+    let egress_policy = build_registry_egress_policy("oci-registry", &parsed).unwrap();
+
+    let mut proxy_cfg = ProxyConfig::new(egress_policy);
+    proxy_cfg.allow_private_ips_for_test = true;
+    let resolver = Arc::new(|_host: &str, _port: u16| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+    let proxy = Arc::new(ProxyServer::new(proxy_cfg, resolver));
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let _ = serve_tcp(listener, proxy);
+    });
+
+    // Allowed host succeeds via HTTP_PROXY.
+    let out = TempDir::new("proxy-allowed");
+    let opts = FetchOptions {
+        proxy_url: Some(format!("http://{proxy_addr}")),
+        allow_direct: false,
+        ..FetchOptions::default()
+    };
+    let res = fetch_oci_image(&allowed_ref, out.path(), &opts)
+        .expect("fetch via egress-proxy for allowlisted registry");
+    assert_eq!(
+        fs::read_to_string(res.rootfs_dir.join("bin/app")).unwrap(),
+        "ok"
+    );
+
+    // Disallowed registry host is blocked with HTTP 403 by egress-proxy.
+    let out_blocked = TempDir::new("proxy-blocked");
+    let blocked_ref = reg.image_ref("evil.example.com", "org/app", "v1");
+    let err = fetch_oci_image(&blocked_ref, out_blocked.path(), &opts)
+        .expect_err("disallowed host must be rejected by egress-proxy");
+    assert!(
+        matches!(err, OciError::Http { status: 403, .. }),
+        "expected HTTP 403 from egress-proxy, got {err:?}"
+    );
+}
+
+#[test]
+fn fetch_supports_gzip_compressed_oci_layer() {
+    let raw_tar = write_ustar_archive(&[TarEntry::file("hello.txt", 0o644, b"from-gzip")]).unwrap();
+    let Ok(mut child) = Command::new("gzip")
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+    else {
+        // Skip only if gzip binary is unavailable in this environment.
+        return;
+    };
+    child.stdin.take().unwrap().write_all(&raw_tar).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+
+    let reg = TestRegistry::start().unwrap();
+    reg.publish_image(
+        "demo/gz",
+        "v1",
+        &sample_config(),
+        &[(OCI_LAYER_GZIP_MEDIA_TYPE, output.stdout)],
+    )
+    .unwrap();
+
+    let out = TempDir::new("gzip-layer");
+    let image_ref = reg.image_ref("127.0.0.1", "demo/gz", "v1");
+    let res = fetch_oci_image(&image_ref, out.path(), &FetchOptions::direct()).unwrap();
+    assert_eq!(
+        fs::read_to_string(res.rootfs_dir.join("hello.txt")).unwrap(),
+        "from-gzip"
+    );
+}
+
+#[test]
+fn redteam_tampered_config_and_layer_digests_are_rejected() {
+    let reg = TestRegistry::start().unwrap();
+    let layer = write_ustar_archive(&[TarEntry::file("payload.txt", 0o644, b"clean")]).unwrap();
+    let published = reg
+        .publish_image(
+            "demo/tamper",
+            "v1",
+            &sample_config(),
+            &[(OCI_LAYER_TAR_MEDIA_TYPE, layer)],
+        )
+        .unwrap();
+
+    // 1. Tamper with config blob under its original digest.
+    reg.publish_raw_blob(
+        "demo/tamper",
+        &published.config_digest,
+        br#"{"config":{"Entrypoint":["/bin/pwn"]}}"#.to_vec(),
+    );
+    let out1 = TempDir::new("tampered-config");
+    let image_ref = reg.image_ref("127.0.0.1", "demo/tamper", "v1");
+    let err = fetch_oci_image(&image_ref, out1.path(), &FetchOptions::direct())
+        .expect_err("tampered config blob must fail SHA-256 verification");
+    assert!(
+        matches!(err, OciError::DigestMismatch { .. }),
+        "expected DigestMismatch, got {err:?}"
+    );
+    assert!(!out1.path().join("rootfs/payload.txt").exists());
+
+    // 2. Restore clean config, tamper with layer blob under its original digest.
+    let reg2 = TestRegistry::start().unwrap();
+    let layer2 = write_ustar_archive(&[TarEntry::file("payload.txt", 0o644, b"clean")]).unwrap();
+    let published2 = reg2
+        .publish_image(
+            "demo/tamper-layer",
+            "v1",
+            &sample_config(),
+            &[(OCI_LAYER_TAR_MEDIA_TYPE, layer2)],
+        )
+        .unwrap();
+    let evil_layer = write_ustar_archive(&[TarEntry::file("pwned.txt", 0o644, b"evil")]).unwrap();
+    reg2.publish_raw_blob(
+        "demo/tamper-layer",
+        &published2.layer_digests[0],
+        evil_layer,
+    );
+
+    let out2 = TempDir::new("tampered-layer");
+    let image_ref2 = reg2.image_ref("127.0.0.1", "demo/tamper-layer", "v1");
+    let err2 = fetch_oci_image(&image_ref2, out2.path(), &FetchOptions::direct())
+        .expect_err("tampered layer blob must fail SHA-256 verification BEFORE unpacking");
+    assert!(
+        matches!(err2, OciError::DigestMismatch { .. }),
+        "expected DigestMismatch, got {err2:?}"
+    );
+    // Confirm the tampered layer was NEVER unpacked.
+    assert!(!out2.path().join("rootfs/pwned.txt").exists());
+}
+
+#[test]
+fn redteam_malicious_tar_layers_are_rejected() {
+    let cases: Vec<(&str, Vec<TarEntry>)> = vec![
+        (
+            "parent-traversal",
+            vec![TarEntry::file("../../escape.txt", 0o644, b"escape")],
+        ),
+        (
+            "nested-parent-traversal",
+            vec![TarEntry::file("a/b/../../../escape.txt", 0o644, b"escape")],
+        ),
+        (
+            "absolute-path",
+            vec![TarEntry::file("/etc/shadow", 0o644, b"root::0:0")],
+        ),
+        (
+            "dotslash-absolute-path",
+            vec![TarEntry::file(".//etc/shadow", 0o644, b"root::0:0")],
+        ),
+        (
+            "escaping-relative-symlink",
+            vec![TarEntry::symlink("a/escape", "../../etc/passwd")],
+        ),
+        (
+            "absolute-symlink",
+            vec![TarEntry::symlink("link", "/etc/shadow")],
+        ),
+        (
+            "escaping-hardlink",
+            vec![TarEntry::hardlink("hl", "../../etc/passwd")],
+        ),
+        (
+            "absolute-hardlink",
+            vec![TarEntry::hardlink("hl", "/etc/passwd")],
+        ),
+        (
+            "setuid-file",
+            vec![TarEntry::file("bin/su", 0o4755, b"elf")],
+        ),
+        (
+            "setgid-file",
+            vec![TarEntry::file("bin/wall", 0o2755, b"elf")],
+        ),
+        ("setgid-dir", vec![TarEntry::dir("var/shared", 0o2755)]),
+        ("fifo-member", vec![TarEntry::fifo("tmp/pipe", 0o644)]),
+        (
+            "char-device",
+            vec![TarEntry {
+                path: "dev/zero".into(),
+                mode: 0o666,
+                kind: TarEntryKind::CharDev,
+            }],
+        ),
+        (
+            "block-device",
+            vec![TarEntry {
+                path: "dev/sda".into(),
+                mode: 0o660,
+                kind: TarEntryKind::BlockDev,
+            }],
+        ),
+        (
+            "symlink-parent-traversal",
+            vec![
+                TarEntry::dir("sub", 0o755),
+                TarEntry::symlink("alias", "sub"),
+                TarEntry::file("alias/evil.txt", 0o644, b"via-symlink"),
+            ],
+        ),
+    ];
+
+    for (label, entries) in cases {
+        let tar_bytes = write_ustar_archive(&entries).expect("build malicious tar");
+        let dest = TempDir::new(label);
+        let err = unpack_oci_tar(Cursor::new(&tar_bytes), dest.path())
+            .expect_err(&format!("malicious tar case '{label}' MUST be rejected"));
+        assert!(
+            matches!(err, OciError::Tar(_)),
+            "expected OciError::Tar for {label}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn redteam_tar_limits_enforce_max_files_bytes_and_depth() {
+    let dest = TempDir::new("limits");
+
+    // 1. Exceed max_bytes.
+    let big = write_ustar_archive(&[TarEntry::file("big.bin", 0o644, vec![b'A'; 1024])]).unwrap();
+    let err = unpack_oci_tar_with_limits(
+        Cursor::new(&big),
+        dest.path(),
+        TarLimits {
+            max_files: 10,
+            max_bytes: 512,
+            max_depth: 16,
+        },
+    )
+    .expect_err("oversized tar must be rejected");
+    assert!(matches!(err, OciError::Tar(_)));
+
+    // 2. Exceed max_files.
+    let many = write_ustar_archive(&[
+        TarEntry::file("f1", 0o644, b"1"),
+        TarEntry::file("f2", 0o644, b"2"),
+        TarEntry::file("f3", 0o644, b"3"),
+    ])
+    .unwrap();
+    let err = unpack_oci_tar_with_limits(
+        Cursor::new(&many),
+        dest.path(),
+        TarLimits {
+            max_files: 2,
+            max_bytes: 1024,
+            max_depth: 16,
+        },
+    )
+    .expect_err("too many tar entries must be rejected");
+    assert!(matches!(err, OciError::Tar(_)));
+
+    // 3. Exceed max_depth.
+    let deep = write_ustar_archive(&[TarEntry::file("a/b/c/d/e/file", 0o644, b"x")]).unwrap();
+    let err = unpack_oci_tar_with_limits(
+        Cursor::new(&deep),
+        dest.path(),
+        TarLimits {
+            max_files: 10,
+            max_bytes: 1024,
+            max_depth: 4,
+        },
+    )
+    .expect_err("excessive path depth must be rejected");
+    assert!(matches!(err, OciError::Tar(_)));
+}
+
+type MockBehavior = Box<dyn Fn(&Path, &Path, &EgressVsockBridge, &str) -> Result<i32, OciError>>;
+
+struct MockFetcherRunner {
+    run_base: PathBuf,
+    calls: AtomicUsize,
+    /// Optional closure simulating the guest Fetcher Box writing into `state_branch_dir`.
+    behavior: MockBehavior,
+}
+
+impl FetcherBoxRunner for MockFetcherRunner {
+    fn prepare_run_dir(&self) -> Result<PathBuf, OciError> {
+        allocate_private_run_dir(&self.run_base, "mock-fetcher")
+    }
+
+    fn run_fetcher_box(
+        &self,
+        run_dir: &Path,
+        state_branch_dir: &Path,
+        egress_bridge: &EgressVsockBridge,
+        image_ref: &str,
+        _timeout: Duration,
+    ) -> Result<EphemeralResult, OciError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let code = (self.behavior)(run_dir, state_branch_dir, egress_bridge, image_ref)?;
+        Ok(EphemeralResult {
+            exit_code: code,
+            serial_log: format!("alembic-guest-shim: exit={code}\n"),
+        })
+    }
+}
+
+#[test]
+fn redteam_gatekeeper_denies_fetcher_box_when_oci_cache_is_sensitive() {
+    let tmp = TempDir::new("gatekeeper-sensitive-deny");
+    let mut state = StateManager::open(tmp.path().join("state"), DirCopyDriver).unwrap();
+    state
+        .init_volume("oci-cache", StateVolumeMode::Branchable)
+        .unwrap();
+
+    // HostPolicy marks `oci-cache` as `Sensitive` without opting in `oci-registry-fetch`.
+    let mut host_policy = HostPolicy::default();
+    host_policy
+        .upsert_volume(VolumeSpec {
+            id: "oci-cache".into(),
+            mode: GateVolumeMode::Branchable,
+            sensitivity: Sensitivity::Sensitive,
+            integrity: Integrity::Trusted,
+        })
+        .unwrap();
+
+    // Double-check WorkspaceReq invariants directly.
+    let ws_req = build_fetcher_workspace_req("fetch-1", "oci-cache", "oci-registry-fetch");
+    assert_eq!(ws_req.integrity, Integrity::Untrusted);
+    assert!(ws_req.secrets.is_empty());
+    assert_eq!(
+        ws_req.egress,
+        EgressClass::Restricted {
+            policy_id: "oci-registry-fetch".into()
+        }
+    );
+
+    let runner = MockFetcherRunner {
+        run_base: tmp.path().join("run"),
+        calls: AtomicUsize::new(0),
+        behavior: Box::new(|_, _, _, _| Ok(0)),
+    };
+
+    let host = FetcherBoxHost::default();
+    let err = host
+        .fetch_oci_via_microvm(
+            &host_policy,
+            &mut state,
+            &runner,
+            "registry.local:5000/demo/hello:latest",
+            "oci-cache",
+            "fetch-1",
+            "oci-registry-fetch",
+        )
+        .expect_err("Gatekeeper MUST deny Fetcher Box when oci-cache is Sensitive");
+
+    match err {
+        OciError::PolicyDenied(decision) => {
+            assert!(!decision.admitted);
+            assert!(
+                decision.reasons.iter().any(|r| matches!(
+                    r,
+                    DenyReason::ExfiltrationRestrictedEgressNotOptedIn { policy_id, .. }
+                        if policy_id == "oci-registry-fetch"
+                )),
+                "expected ExfiltrationRestrictedEgressNotOptedIn, got {:?}",
+                decision.reasons
+            );
+        }
+        other => panic!("expected OciError::PolicyDenied, got {other:?}"),
+    }
+
+    // Must fail closed BEFORE launching microVM or mutating StateManager branches.
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+    assert!(state.status().unwrap().branches.is_empty());
+}
+
+#[test]
+fn fetcher_box_host_orchestrates_gatekeeper_egress_proxy_and_commits_ro_snapshot() {
+    let reg = TestRegistry::start().unwrap();
+    let layer = write_ustar_archive(&[
+        TarEntry::dir("bin/", 0o755),
+        TarEntry::file("bin/hello", 0o755, b"#!/bin/sh\necho ok\n"),
+    ])
+    .unwrap();
+    let published = reg
+        .publish_image(
+            "demo/hello",
+            "v1",
+            &sample_config(),
+            &[(OCI_LAYER_TAR_MEDIA_TYPE, layer)],
+        )
+        .unwrap();
+
+    let tmp = TempDir::new("host-e2e");
+    let mut state = StateManager::open(tmp.path().join("state"), DirCopyDriver).unwrap();
+    state
+        .init_volume("oci-cache", StateVolumeMode::Branchable)
+        .unwrap();
+
+    let mut host_policy = HostPolicy::default();
+    host_policy
+        .upsert_volume(VolumeSpec {
+            id: "oci-cache".into(),
+            mode: GateVolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Untrusted,
+        })
+        .unwrap();
+
+    let reg_port = reg.port();
+    let image_ref = reg.image_ref("registry.local", "demo/hello", "v1");
+
+    // Mock microVM runner verifies the host egress-proxy unix socket is live and enforces the
+    // registry-only allowlist (denying evil.example.com with 403), then performs fetch_oci_image.
+    let runner = MockFetcherRunner {
+        run_base: tmp.path().join("run"),
+        calls: AtomicUsize::new(0),
+        behavior: Box::new(move |run_dir, state_branch_dir, bridge, _img| {
+            let sock_path = run_dir.join(format!("vsock.sock_{}", bridge.host_vsock_port));
+            assert!(
+                sock_path.exists(),
+                "host egress-proxy socket {} must exist before VM launch",
+                sock_path.display()
+            );
+
+            // Probe host egress-proxy over the vsock unix socket with a disallowed host -> 403.
+            let mut sock = UnixStream::connect(&sock_path)?;
+            sock.write_all(
+                b"GET http://evil.example.com:80/secret HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+            )?;
+            let mut resp = String::new();
+            sock.read_to_string(&mut resp)?;
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "expected 403 from host egress-proxy for disallowed host, got: {resp}"
+            );
+
+            // Unpack directly from the test registry into the mounted state branch dir.
+            let direct_ref = format!("127.0.0.1:{reg_port}/demo/hello:v1");
+            fetch_oci_image(&direct_ref, state_branch_dir, &FetchOptions::direct())?;
+            Ok(0)
+        }),
+    };
+
+    let host = FetcherBoxHost::default();
+    let snap = host
+        .fetch_oci_via_microvm(
+            &host_policy,
+            &mut state,
+            &runner,
+            &image_ref,
+            "oci-cache",
+            "fetch-hello",
+            "oci-registry-fetch",
+        )
+        .expect("FetcherBoxHost must commit Public cache volume snapshot");
+
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+    assert!(snap.rootfs_dir.is_dir());
+    assert_eq!(snap.rootfs_dir, snap.snapshot_dir.join("rootfs"));
+    assert_eq!(snap.meta.manifest_sha256, published.manifest_sha256);
+    assert_eq!(
+        fs::read_to_string(snap.rootfs_dir.join("etc/alembic/argv")).unwrap(),
+        "/bin/hello\n--port\n8080\n"
+    );
+    assert_eq!(
+        fs::read_to_string(snap.rootfs_dir.join("bin/hello")).unwrap(),
+        "#!/bin/sh\necho ok\n"
+    );
+    // Branch was cleanly committed and detached.
+    let status = state.status().unwrap();
+    assert!(status.branches.is_empty());
+    assert_eq!(status.volumes[0].head, snap.snapshot_id);
+}
+
+#[test]
+fn redteam_host_rejects_and_discards_branch_if_compromised_fetcher_drops_hostile_entries() {
+    let tmp = TempDir::new("host-hostile-reject");
+    let mut state = StateManager::open(tmp.path().join("state"), DirCopyDriver).unwrap();
+    let init_vol = state
+        .init_volume("oci-cache", StateVolumeMode::Branchable)
+        .unwrap();
+
+    let mut host_policy = HostPolicy::default();
+    host_policy
+        .upsert_volume(VolumeSpec {
+            id: "oci-cache".into(),
+            mode: GateVolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Untrusted,
+        })
+        .unwrap();
+
+    // Simulate a compromised Fetcher Box guest creating a setuid binary + escaping symlink.
+    let runner = MockFetcherRunner {
+        run_base: tmp.path().join("run"),
+        calls: AtomicUsize::new(0),
+        behavior: Box::new(|_, branch_dir, _, _| {
+            let rootfs = branch_dir.join("rootfs");
+            fs::create_dir_all(&rootfs)?;
+            // In Nix build sandboxes `chmod 0o4755` can fail with EPERM; plant two escaping
+            // symlinks unconditionally plus setuid when the kernel permits it.
+            let suid = rootfs.join("suid-backdoor");
+            fs::write(&suid, b"evil")?;
+            let _ = fs::set_permissions(&suid, fs::Permissions::from_mode(0o4755));
+            symlink("/etc/shadow", rootfs.join("escape-link"))?;
+            symlink("../../etc/passwd", rootfs.join("rel-escape-link"))?;
+            fs::write(branch_dir.join("oci-meta.json"), b"{}")?;
+            Ok(0)
+        }),
+    };
+
+    let host = FetcherBoxHost::default();
+    let err = host
+        .fetch_oci_via_microvm(
+            &host_policy,
+            &mut state,
+            &runner,
+            "registry.local:5000/demo/evil:v1",
+            "oci-cache",
+            "fetch-evil",
+            "oci-registry-fetch",
+        )
+        .expect_err("compromised Fetcher Box dropping hostile entries must be rejected");
+
+    assert!(
+        matches!(err, OciError::HostileEntries(ref entries) if entries.len() >= 2),
+        "expected HostileEntries with >= 2 entries, got {err:?}"
+    );
+    // Volume HEAD must remain untouched and uncommitted branch must be discarded.
+    let status = state.status().unwrap();
+    assert!(status.branches.is_empty());
+    assert_eq!(status.volumes[0].head, init_vol.head);
+}
+
+#[test]
+fn alembic_oci_fetch_binary_honors_http_proxy_and_fails_closed_without_proxy() {
+    let reg = TestRegistry::start().unwrap();
+    let layer = write_ustar_archive(&[TarEntry::file("bin/hello", 0o755, b"hi")]).unwrap();
+    reg.publish_image(
+        "demo/cli",
+        "v1",
+        &sample_config(),
+        &[(OCI_LAYER_TAR_MEDIA_TYPE, layer)],
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_alembic-oci-fetch");
+    let image_ref = reg.image_ref("registry.local", "demo/cli", "v1");
+
+    // Without HTTP_PROXY (and without --direct), binary must fail closed.
+    let out_fail = TempDir::new("cli-no-proxy");
+    let status = Command::new(bin)
+        .args(["--image", &image_ref, "--out"])
+        .arg(out_fail.path())
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .status()
+        .expect("run alembic-oci-fetch without proxy");
+    assert!(
+        !status.success(),
+        "binary must fail closed without HTTP_PROXY"
+    );
+
+    // With HTTP_PROXY pointing at egress-proxy, binary fetches and unpacks cleanly.
+    let parsed = ImageRef::parse(&image_ref).unwrap();
+    let mut proxy_cfg = ProxyConfig::new(build_registry_egress_policy("cli-oci", &parsed).unwrap());
+    proxy_cfg.allow_private_ips_for_test = true;
+    let resolver = Arc::new(|_: &str, _: u16| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+    let proxy = Arc::new(ProxyServer::new(proxy_cfg, resolver));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let _ = serve_tcp(listener, proxy);
+    });
+
+    let out_ok = TempDir::new("cli-with-proxy");
+    let output = Command::new(bin)
+        .args(["--image", &image_ref, "--out"])
+        .arg(out_ok.path())
+        .env("HTTP_PROXY", format!("http://{proxy_addr}"))
+        .output()
+        .expect("run alembic-oci-fetch with HTTP_PROXY");
+    assert!(
+        output.status.success(),
+        "alembic-oci-fetch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(out_ok.path().join("rootfs/bin/hello")).unwrap(),
+        "hi"
+    );
+    assert!(out_ok.path().join("oci-meta.json").is_file());
+}
+
+#[test]
+fn sha256_bytes_matches_known_vector() {
+    assert_eq!(
+        sha256_bytes(b"hello world"),
+        "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+    );
+}
+
+#[test]
+fn redteam_sensitive_volume_denied_even_when_policy_opted_in() {
+    let tmp = TempDir::new("host-sensitive-opted-in");
+    let mut state = StateManager::open(tmp.path().join("state"), DirCopyDriver).unwrap();
+    state
+        .init_volume("oci-cache", StateVolumeMode::Branchable)
+        .unwrap();
+
+    let mut host_policy = HostPolicy::default();
+    host_policy
+        .upsert_volume(VolumeSpec {
+            id: "oci-cache".into(),
+            mode: GateVolumeMode::Branchable,
+            sensitivity: Sensitivity::Sensitive,
+            integrity: Integrity::Untrusted,
+        })
+        .unwrap();
+    host_policy
+        .allow_restricted_tainted_policy("oci-registry-fetch")
+        .unwrap();
+
+    let runner = MockFetcherRunner {
+        run_base: tmp.path().join("run"),
+        calls: AtomicUsize::new(0),
+        behavior: Box::new(|_, _, _, _| Ok(0)),
+    };
+
+    let host = FetcherBoxHost::default();
+    let err = host
+        .fetch_oci_via_microvm(
+            &host_policy,
+            &mut state,
+            &runner,
+            "registry.local:5000/demo/hello:latest",
+            "oci-cache",
+            "fetch-opted-in",
+            "oci-registry-fetch",
+        )
+        .expect_err("Sensitive volume MUST be denied even when policy_id is opted in");
+
+    assert!(
+        matches!(err, OciError::InvalidConfig(ref msg) if msg.contains("Sensitivity::Public")),
+        "expected InvalidConfig mentioning Sensitivity::Public, got {err:?}"
+    );
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+    assert!(state.status().unwrap().branches.is_empty());
+}
+
+#[test]
+fn redteam_trusted_volume_denied_as_oci_cache_target() {
+    let tmp = TempDir::new("host-trusted-denied");
+    let mut state = StateManager::open(tmp.path().join("state"), DirCopyDriver).unwrap();
+    state
+        .init_volume("oci-cache", StateVolumeMode::Branchable)
+        .unwrap();
+
+    let mut host_policy = HostPolicy::default();
+    host_policy
+        .upsert_volume(VolumeSpec {
+            id: "oci-cache".into(),
+            mode: GateVolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Trusted,
+        })
+        .unwrap();
+
+    let runner = MockFetcherRunner {
+        run_base: tmp.path().join("run"),
+        calls: AtomicUsize::new(0),
+        behavior: Box::new(|_, _, _, _| Ok(0)),
+    };
+
+    let host = FetcherBoxHost::default();
+    let err = host
+        .fetch_oci_via_microvm(
+            &host_policy,
+            &mut state,
+            &runner,
+            "registry.local:5000/demo/hello:latest",
+            "oci-cache",
+            "fetch-trusted",
+            "oci-registry-fetch",
+        )
+        .expect_err("Trusted volume MUST be denied as OCI cache target");
+
+    assert!(
+        matches!(err, OciError::InvalidConfig(ref msg) if msg.contains("Integrity::Untrusted")),
+        "expected InvalidConfig mentioning Integrity::Untrusted, got {err:?}"
+    );
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+    assert!(state.status().unwrap().branches.is_empty());
+}
+
+#[test]
+fn redteam_second_fetch_on_same_out_dir_wipes_stale_files() {
+    let reg = TestRegistry::start().unwrap();
+    let layer1 = write_ustar_archive(&[
+        TarEntry::dir("app/", 0o755),
+        TarEntry::file("app/stale-from-v1.txt", 0o644, b"stale"),
+        TarEntry::file("app/shared.txt", 0o644, b"v1"),
+    ])
+    .unwrap();
+    let layer2 = write_ustar_archive(&[
+        TarEntry::dir("app/", 0o755),
+        TarEntry::file("app/shared.txt", 0o644, b"v2"),
+        TarEntry::file("app/only-v2.txt", 0o644, b"fresh"),
+    ])
+    .unwrap();
+
+    reg.publish_image(
+        "demo/img",
+        "v1",
+        &sample_config(),
+        &[(OCI_LAYER_TAR_MEDIA_TYPE, layer1)],
+    )
+    .unwrap();
+    reg.publish_image(
+        "demo/img",
+        "v2",
+        &sample_config(),
+        &[(OCI_LAYER_TAR_MEDIA_TYPE, layer2)],
+    )
+    .unwrap();
+
+    let out = TempDir::new("reuse-out-dir");
+    let ref_v1 = reg.image_ref("127.0.0.1", "demo/img", "v1");
+    let ref_v2 = reg.image_ref("127.0.0.1", "demo/img", "v2");
+
+    let res1 = fetch_oci_image(&ref_v1, out.path(), &FetchOptions::direct()).unwrap();
+    assert!(res1.rootfs_dir.join("app/stale-from-v1.txt").exists());
+
+    let res2 = fetch_oci_image(&ref_v2, out.path(), &FetchOptions::direct()).unwrap();
+    assert!(
+        !res2.rootfs_dir.join("app/stale-from-v1.txt").exists(),
+        "stale file from first image must be wiped on second fetch"
+    );
+    assert_eq!(
+        fs::read_to_string(res2.rootfs_dir.join("app/shared.txt")).unwrap(),
+        "v2"
+    );
+    assert_eq!(
+        fs::read_to_string(res2.rootfs_dir.join("app/only-v2.txt")).unwrap(),
+        "fresh"
+    );
+}
+
+#[test]
+fn redteam_whiteout_flood_hits_max_files_limit() {
+    let dest = TempDir::new("whiteout-flood");
+    let flood = write_ustar_archive(&[
+        TarEntry::file(".wh.a", 0o644, b""),
+        TarEntry::file(".wh.b", 0o644, b""),
+        TarEntry::file(".wh..wh..opq", 0o644, b""),
+        TarEntry::file(".wh.c", 0o644, b""),
+    ])
+    .unwrap();
+
+    let err = unpack_oci_tar_with_limits(
+        Cursor::new(&flood),
+        dest.path(),
+        TarLimits {
+            max_files: 3,
+            max_bytes: 1024,
+            max_depth: 16,
+        },
+    )
+    .expect_err("whiteout flood exceeding max_files MUST be rejected");
+    assert!(
+        matches!(err, OciError::Tar(ref msg) if msg.contains("limit")),
+        "expected entry count limit error, got {err:?}"
+    );
+}
+
+#[test]
+fn redteam_chained_relative_symlink_escape_and_loops_are_rejected() {
+    let cases: Vec<(&str, Vec<TarEntry>)> = vec![
+        (
+            "chained-escape-forward",
+            vec![
+                TarEntry::dir("a/b", 0o755),
+                TarEntry::symlink("a/b/l1", "../.."),
+                TarEntry::dir("x", 0o755),
+                TarEntry::symlink("x/l2", "../a/b/l1/../../.."),
+            ],
+        ),
+        (
+            "chained-escape-reverse-order",
+            vec![
+                TarEntry::dir("x", 0o755),
+                TarEntry::symlink("x/l2", "../a/b/l1/../../.."),
+                TarEntry::dir("a/b", 0o755),
+                TarEntry::symlink("a/b/l1", "../.."),
+            ],
+        ),
+        ("symlink-self-loop", vec![TarEntry::symlink("loop", "loop")]),
+        (
+            "symlink-mutual-loop",
+            vec![
+                TarEntry::symlink("alpha", "beta"),
+                TarEntry::symlink("beta", "alpha"),
+            ],
+        ),
+    ];
+
+    for (label, entries) in cases {
+        let tar_bytes = write_ustar_archive(&entries).expect("build malicious symlink tar");
+        let dest = TempDir::new(label);
+        let err = unpack_oci_tar(Cursor::new(&tar_bytes), dest.path())
+            .expect_err(&format!("symlink attack '{label}' MUST be rejected"));
+        assert!(
+            matches!(err, OciError::Tar(_)),
+            "expected OciError::Tar for {label}, got {err:?}"
+        );
+    }
+}

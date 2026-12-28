@@ -1,0 +1,1795 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use alembic_ab_boot::{
+    BootStore, GenerationMeta, Slot, sha256_bytes, sha256_file, sign_generation,
+    verifying_key_from_signing_key,
+};
+use alembic_control_api::{
+    ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, ErrorCode,
+    MAX_REQUEST_BYTES, call_unix, current_euid, serve_unix_listener_for_role,
+};
+use alembic_gatekeeper::{
+    DEFAULT_POLICY_FILENAME, EgressClass, HostPolicyStore, Integrity, MountIntent, MountSpec,
+    OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, WorkspaceReq,
+    sign_override_grant,
+};
+use state_btrfs::{BranchIntent, DiffKind, DirCopyDriver, StateManager, VolumeMode};
+
+const BOOT_SK: [u8; 32] = [0x11; 32];
+const WRONG_BOOT_SK: [u8; 32] = [0x22; 32];
+const TRUSTED_OVERRIDE_SK: [u8; 32] = [0x42; 32];
+const UNTRUSTED_OVERRIDE_SK: [u8; 32] = [0x99; 32];
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "alembic-control-api-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn current_epoch_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn override_pubkey_hex(sk: &[u8; 32]) -> String {
+    let dummy = sign_override_grant(
+        OverrideGrant {
+            spec_hash: String::new(),
+            target_egress: EgressClass::None,
+            expires_at: 0,
+            reason: String::new(),
+            principal: String::new(),
+            signer_pubkey_hex: String::new(),
+            signature_hex: String::new(),
+        },
+        sk,
+    );
+    dummy.signer_pubkey_hex
+}
+
+fn signed_gen(
+    id: &str,
+    version: u64,
+    security_version: u64,
+    sha256: String,
+    sk: &[u8; 32],
+) -> GenerationMeta {
+    sign_generation(
+        &GenerationMeta {
+            id: id.into(),
+            image_sha256: sha256,
+            version,
+            security_version,
+            signature_hex: String::new(),
+        },
+        sk,
+    )
+    .expect("sign generation")
+}
+
+struct TestSockets {
+    operator: PathBuf,
+    planner: PathBuf,
+    state_root: PathBuf,
+}
+
+fn spawn_test_servers(root: &Path, operator_uids: Vec<u32>, planner_uids: Vec<u32>) -> TestSockets {
+    let state_root = root.join("state");
+    let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
+    let boot = BootStore::new(state_root.join("boot_state.json"));
+    let policy = HostPolicyStore::new(state_root.join(DEFAULT_POLICY_FILENAME));
+    let boot_vk = verifying_key_from_signing_key(&BOOT_SK);
+
+    let gen1 = signed_gen("gen-1", 1, 5, "a".repeat(64), &BOOT_SK);
+    boot.init(Slot::A, gen1).unwrap();
+
+    let server = Arc::new(ControlServer::with_config(
+        state,
+        boot,
+        policy,
+        state_root.clone(),
+        boot_vk,
+        operator_uids,
+        planner_uids,
+    ));
+
+    let op_sock = root.join("control.sock");
+    let pl_sock = root.join("planner.sock");
+    let op_listener = UnixListener::bind(&op_sock).unwrap();
+    let pl_listener = UnixListener::bind(&pl_sock).unwrap();
+
+    let op_srv = Arc::clone(&server);
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(op_listener, op_srv, ClientRole::Operator);
+    });
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(pl_listener, server, ClientRole::Planner);
+    });
+
+    TestSockets {
+        operator: op_sock,
+        planner: pl_sock,
+        state_root,
+    }
+}
+
+fn spawn_default_servers(root: &Path) -> TestSockets {
+    let uid = current_euid();
+    spawn_test_servers(root, vec![uid], vec![uid])
+}
+
+fn send_raw_line(sock_path: &Path, raw: &[u8]) -> ControlResponse {
+    let mut stream = UnixStream::connect(sock_path).unwrap();
+    stream.write_all(raw).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.flush().unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    serde_json::from_str(line.trim()).unwrap()
+}
+
+fn workspace_for_branch(
+    volume: &str,
+    branch_id: &str,
+    intent: MountIntent,
+    egress: EgressClass,
+) -> WorkspaceReq {
+    WorkspaceReq {
+        id: format!("ws-{branch_id}"),
+        integrity: Integrity::Untrusted,
+        egress,
+        mounts: vec![MountSpec {
+            volume_id: volume.into(),
+            intent,
+            branch_id: Some(branch_id.into()),
+        }],
+        secrets: vec![],
+    }
+}
+
+fn flip_first_hex_char(hex: &str) -> String {
+    let mut chars: Vec<char> = hex.chars().collect();
+    chars[0] = if chars[0] == '0' { '1' } else { '0' };
+    chars.into_iter().collect()
+}
+
+#[test]
+fn operator_end_to_end_lifecycle_and_host_policy_ops() {
+    let root = temp_dir("operator-e2e");
+    let socks = spawn_default_servers(&root);
+
+    // 1. Initial status shows active Slot A gen-1 (sv=5) and empty volumes.
+    match call_unix(&socks.operator, &ControlRequest::Status {}).unwrap() {
+        ControlResponse::Ok {
+            result:
+                ControlResult::Status {
+                    volumes,
+                    snapshots,
+                    branches,
+                    boot,
+                },
+        } => {
+            assert!(volumes.is_empty());
+            assert!(snapshots.is_empty());
+            assert!(branches.is_empty());
+            let b = boot.expect("boot state initialized");
+            assert_eq!(b.active_slot, Slot::A);
+            assert_eq!(b.min_security_version, 5);
+            assert_eq!(b.gen_a.unwrap().id, "gen-1");
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
+
+    // 2. InitVolume defaults to Sensitive + Trusted and persists into HostPolicy.
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::InitVolume {
+                name: "notes".into(),
+                mode: VolumeMode::Branchable,
+                sensitivity: Sensitivity::default(),
+                integrity: Integrity::default(),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::InitVolume { .. }
+        }
+    ));
+
+    match call_unix(&socks.operator, &ControlRequest::GetHostPolicy {}).unwrap() {
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { policy },
+        } => {
+            assert_eq!(policy.volumes.len(), 1);
+            assert_eq!(policy.volumes[0].id, "notes");
+            assert_eq!(policy.volumes[0].sensitivity, Sensitivity::Sensitive);
+            assert_eq!(policy.volumes[0].integrity, Integrity::Trusted);
+        }
+        other => panic!("unexpected GetHostPolicy: {other:?}"),
+    }
+
+    // 3. Operator policy management: UpsertSecret, UpsertService, AddPipe, Allow/Revoke policy, AddOverrideKey.
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::UpsertSecret {
+                secret: SecretSpec {
+                    id: "api-token".into()
+                },
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { .. }
+        }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::UpsertService {
+                service: ServiceSpec {
+                    id: "indexer".into(),
+                    integrity: Integrity::Trusted,
+                    has_ingress: false,
+                    egress: EgressClass::None,
+                    mounts: vec![MountSpec {
+                        volume_id: "notes".into(),
+                        intent: MountIntent::Ro,
+                        branch_id: None,
+                    }],
+                    secrets: vec![],
+                },
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { .. }
+        }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::UpsertService {
+                service: ServiceSpec {
+                    id: "search-api".into(),
+                    integrity: Integrity::Trusted,
+                    has_ingress: false,
+                    egress: EgressClass::None,
+                    mounts: vec![],
+                    secrets: vec![],
+                },
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { .. }
+        }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::AddPipe {
+                pipe: PipeSpec {
+                    from: "indexer".into(),
+                    to: "search-api".into(),
+                },
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { .. }
+        }
+    ));
+
+    // Restricted egress on Sensitive+Untrusted is denied until operator explicitly opts policy in.
+    let restricted_ws = workspace_for_branch(
+        "notes",
+        "b-rest",
+        MountIntent::BranchCommit,
+        EgressClass::Restricted {
+            policy_id: "docs-ro".into(),
+        },
+    );
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::CheckWorkspace {
+            workspace: restricted_ws.clone(),
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace { admitted, .. },
+        } => assert!(!admitted, "unapproved restricted policy must be denied"),
+        other => panic!("unexpected CheckWorkspace: {other:?}"),
+    }
+
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::AllowRestrictedPolicy {
+                policy_id: "docs-ro".into(),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { .. }
+        }
+    ));
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::CheckWorkspace {
+            workspace: restricted_ws.clone(),
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace { admitted, .. },
+        } => assert!(admitted, "operator-approved restricted policy must admit"),
+        other => panic!("unexpected CheckWorkspace: {other:?}"),
+    }
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::RevokeRestrictedPolicy {
+                policy_id: "docs-ro".into(),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { .. }
+        }
+    ));
+
+    // 4. AddOverrideKey + Ed25519 OverrideGrant workflow (expired & untrusted denied, valid admitted).
+    let trusted_pk_hex = override_pubkey_hex(&TRUSTED_OVERRIDE_SK);
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::AddOverrideKey {
+                pubkey_hex: trusted_pk_hex,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { .. }
+        }
+    ));
+
+    let exfil_ws = workspace_for_branch(
+        "notes",
+        "b-ovr",
+        MountIntent::BranchCommit,
+        EgressClass::Unrestricted,
+    );
+    let target_spec_hash = match call_unix(
+        &socks.operator,
+        &ControlRequest::CheckWorkspace {
+            workspace: exfil_ws.clone(),
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result:
+                ControlResult::CheckWorkspace {
+                    admitted: false,
+                    spec_hash,
+                    ..
+                },
+        } => spec_hash,
+        other => panic!("expected denied CheckWorkspace, got {other:?}"),
+    };
+
+    // Untrusted key override -> denied.
+    let bad_key_grant = sign_override_grant(
+        OverrideGrant {
+            spec_hash: target_spec_hash.clone(),
+            target_egress: EgressClass::Unrestricted,
+            expires_at: current_epoch_s() + 300,
+            reason: "untrusted signer".into(),
+            principal: "mallory".into(),
+            signer_pubkey_hex: String::new(),
+            signature_hex: String::new(),
+        },
+        &UNTRUSTED_OVERRIDE_SK,
+    );
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::BranchVolume {
+                volume: "notes".into(),
+                branch_id: "b-ovr".into(),
+                intent: BranchIntent::Commit,
+                workspace: exfil_ws.clone(),
+                override_grant: Some(bad_key_grant),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+
+    // Expired grant signed by trusted key -> denied (host clock wins).
+    let expired_grant = sign_override_grant(
+        OverrideGrant {
+            spec_hash: target_spec_hash.clone(),
+            target_egress: EgressClass::Unrestricted,
+            expires_at: 100,
+            reason: "expired".into(),
+            principal: "adrian".into(),
+            signer_pubkey_hex: String::new(),
+            signature_hex: String::new(),
+        },
+        &TRUSTED_OVERRIDE_SK,
+    );
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::BranchVolume {
+                volume: "notes".into(),
+                branch_id: "b-ovr".into(),
+                intent: BranchIntent::Commit,
+                workspace: exfil_ws.clone(),
+                override_grant: Some(expired_grant),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+
+    // Valid Ed25519 grant -> admitted!
+    let valid_grant = sign_override_grant(
+        OverrideGrant {
+            spec_hash: target_spec_hash,
+            target_egress: EgressClass::Unrestricted,
+            expires_at: current_epoch_s() + 300,
+            reason: "human approved debug".into(),
+            principal: "adrian@tty".into(),
+            signer_pubkey_hex: String::new(),
+            signature_hex: String::new(),
+        },
+        &TRUSTED_OVERRIDE_SK,
+    );
+    let branch_path = match call_unix(
+        &socks.operator,
+        &ControlRequest::BranchVolume {
+            volume: "notes".into(),
+            branch_id: "b-ovr".into(),
+            intent: BranchIntent::Commit,
+            workspace: exfil_ws,
+            override_grant: Some(valid_grant),
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::BranchVolume { path, .. },
+        } => PathBuf::from(path),
+        other => panic!("expected admitted BranchVolume with valid override, got {other:?}"),
+    };
+    fs::write(branch_path.join("hello.txt"), "from-control-api\n").unwrap();
+
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::DiffBranch {
+            volume: "notes".into(),
+            branch_id: "b-ovr".into(),
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::DiffBranch { entries, .. },
+        } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].path, "hello.txt");
+            assert_eq!(entries[0].kind, DiffKind::Added);
+        }
+        other => panic!("unexpected DiffBranch: {other:?}"),
+    }
+
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::CommitBranch {
+            volume: "notes".into(),
+            branch_id: "b-ovr".into(),
+            declassify: false,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result:
+                ControlResult::CommitBranch {
+                    snapshot, tainted, ..
+                },
+        } => {
+            assert!(!snapshot.is_empty());
+            assert!(
+                tainted,
+                "untrusted branch commit without declassify must report tainted=true"
+            );
+        }
+        other => panic!("unexpected CommitBranch: {other:?}"),
+    }
+
+    // 5. Operator SetVolumeLabels to Public allows unrestricted egress without override.
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::SetVolumeLabels {
+                name: "notes".into(),
+                sensitivity: Sensitivity::Public,
+                integrity: Integrity::Trusted,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { .. }
+        }
+    ));
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::CheckWorkspace {
+            workspace: workspace_for_branch(
+                "notes",
+                "b-pub",
+                MountIntent::ForkDiscard,
+                EgressClass::Unrestricted,
+            ),
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace { admitted, .. },
+        } => assert!(
+            admitted,
+            "public volume fork_discard with unrestricted egress should admit"
+        ),
+        other => panic!("unexpected CheckWorkspace: {other:?}"),
+    }
+
+    // 6. Valid signed StageUpgrade installs slots/b/gen atomically and ConfirmBoot promotes + raises min_sv.
+    let gen2_artifact = root.join("gen2.bin");
+    let gen2_bytes = b"#!/bin/sh\necho gen-2-verified\n";
+    fs::write(&gen2_artifact, gen2_bytes).unwrap();
+    let gen2_sha = sha256_bytes(gen2_bytes);
+    let gen2_meta = signed_gen("gen-2", 2, 7, gen2_sha.clone(), &BOOT_SK);
+
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::StageUpgrade {
+            generation: gen2_meta.id.clone(),
+            version: gen2_meta.version,
+            artifact_sha256: gen2_meta.image_sha256.clone(),
+            security_version: gen2_meta.security_version,
+            signature_hex: gen2_meta.signature_hex.clone(),
+            artifact_path: gen2_artifact.display().to_string(),
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::StageUpgrade { boot },
+        } => {
+            assert_eq!(boot.active_slot, Slot::A);
+            assert_eq!(boot.pending_slot, Some(Slot::B));
+            assert_eq!(boot.gen_b.as_ref().unwrap().id, "gen-2");
+            assert_eq!(boot.gen_b.as_ref().unwrap().version, 2);
+            assert_eq!(boot.gen_b.as_ref().unwrap().security_version, 7);
+        }
+        other => panic!("unexpected StageUpgrade: {other:?}"),
+    }
+
+    let slot_b_bin = socks.state_root.join("slots").join("b").join("gen");
+    assert_eq!(sha256_file(&slot_b_bin).unwrap(), gen2_sha);
+    assert_eq!(
+        fs::metadata(&slot_b_bin).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::ConfirmBoot { slot: Slot::B },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::ConfirmBoot { boot },
+        } => {
+            assert_eq!(boot.active_slot, Slot::B);
+            assert_eq!(boot.pending_slot, None);
+            assert_eq!(boot.min_security_version, 7);
+        }
+        other => panic!("unexpected ConfirmBoot: {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn planner_role_is_strictly_sandboxed_and_cannot_tamper_policy_or_commit() {
+    let root = temp_dir("planner-redteam");
+    let socks = spawn_default_servers(&root);
+
+    // Operator initializes a Sensitive + Trusted branchable volume.
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::InitVolume {
+                name: "vault".into(),
+                mode: VolumeMode::Branchable,
+                sensitivity: Sensitivity::Sensitive,
+                integrity: Integrity::Trusted,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok { .. }
+    ));
+
+    // Every operator-only op MUST return Unauthorized on the Planner socket.
+    let artifact = root.join("upgrade.bin");
+    fs::write(&artifact, b"payload").unwrap();
+    let gen2 = signed_gen("gen-2", 2, 6, sha256_bytes(b"payload"), &BOOT_SK);
+
+    let forbidden_ops: Vec<ControlRequest> = vec![
+        ControlRequest::GetHostPolicy {},
+        ControlRequest::InitVolume {
+            name: "evil".into(),
+            mode: VolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Trusted,
+        },
+        ControlRequest::SetVolumeLabels {
+            name: "vault".into(),
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Trusted,
+        },
+        ControlRequest::AllowRestrictedPolicy {
+            policy_id: "exfil-tunnel".into(),
+        },
+        ControlRequest::RevokeRestrictedPolicy {
+            policy_id: "exfil-tunnel".into(),
+        },
+        ControlRequest::AddOverrideKey {
+            pubkey_hex: override_pubkey_hex(&UNTRUSTED_OVERRIDE_SK),
+        },
+        ControlRequest::UpsertService {
+            service: ServiceSpec {
+                id: "rogue".into(),
+                integrity: Integrity::Trusted,
+                has_ingress: false,
+                egress: EgressClass::Unrestricted,
+                mounts: vec![],
+                secrets: vec![],
+            },
+        },
+        ControlRequest::AddPipe {
+            pipe: PipeSpec {
+                from: "a".into(),
+                to: "b".into(),
+            },
+        },
+        ControlRequest::UpsertSecret {
+            secret: SecretSpec {
+                id: "leaked".into(),
+            },
+        },
+        ControlRequest::CommitBranch {
+            volume: "vault".into(),
+            branch_id: "b1".into(),
+            declassify: false,
+        },
+        ControlRequest::RewindVolume {
+            volume: "vault".into(),
+            snapshot: "vault-s0".into(),
+        },
+        ControlRequest::StageUpgrade {
+            generation: gen2.id,
+            version: gen2.version,
+            artifact_sha256: gen2.image_sha256,
+            security_version: gen2.security_version,
+            signature_hex: gen2.signature_hex,
+            artifact_path: artifact.display().to_string(),
+        },
+        ControlRequest::ConfirmBoot { slot: Slot::B },
+    ];
+
+    for op in forbidden_ops {
+        let resp = call_unix(&socks.planner, &op).unwrap();
+        assert!(
+            matches!(
+                resp,
+                ControlResponse::Error {
+                    code: ErrorCode::Unauthorized,
+                    ..
+                }
+            ),
+            "Planner MUST get Unauthorized for {op:?}, got {resp:?}"
+        );
+    }
+
+    // Planner attempting Restricted egress on Sensitive + Untrusted fails PolicyDenied (and CheckWorkspace denies).
+    let restricted_ws = workspace_for_branch(
+        "vault",
+        "b-exfil",
+        MountIntent::BranchCommit,
+        EgressClass::Restricted {
+            policy_id: "exfil-tunnel".into(),
+        },
+    );
+    match call_unix(
+        &socks.planner,
+        &ControlRequest::CheckWorkspace {
+            workspace: restricted_ws.clone(),
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace { admitted, .. },
+        } => assert!(
+            !admitted,
+            "Restricted egress on Sensitive+Untrusted must deny"
+        ),
+        other => panic!("unexpected CheckWorkspace: {other:?}"),
+    }
+    assert!(matches!(
+        call_unix(
+            &socks.planner,
+            &ControlRequest::BranchVolume {
+                volume: "vault".into(),
+                branch_id: "b-exfil".into(),
+                intent: BranchIntent::Commit,
+                workspace: restricted_ws,
+                override_grant: None,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+
+    // Planner trying to smuggle host-policy fields (`volumes`, `allowed_restricted_tainted_policies`) -> InvalidJson.
+    for smuggled in [
+        br#"{"op":"check_workspace","volumes":[{"id":"vault","mode":"branchable","sensitivity":"public","integrity":"trusted"}],"workspace":{"id":"ws","egress":{"kind":"unrestricted"}}}"#
+            .as_slice(),
+        br#"{"op":"check_workspace","allowed_restricted_tainted_policies":["exfil-tunnel"],"workspace":{"id":"ws","egress":{"kind":"restricted","policy_id":"exfil-tunnel"}}}"#
+            .as_slice(),
+        br#"{"op":"branch_volume","volume":"vault","branch_id":"b1","intent":"commit","spec":null}"#
+            .as_slice(),
+        br#"{"op":"branch_volume","volume":"vault","branch_id":"b1","intent":"commit"}"#
+            .as_slice(),
+        br#"{"op":"check_spec","spec":{"workspace":{"id":"ws"}}}"#.as_slice(),
+    ] {
+        let resp = send_raw_line(&socks.planner, smuggled);
+        assert!(
+            matches!(
+                resp,
+                ControlResponse::Error {
+                    code: ErrorCode::InvalidJson,
+                    ..
+                }
+            ),
+            "smuggled/legacy payload must fail InvalidJson, got {resp:?}"
+        );
+    }
+
+    // Planner CAN execute Status, compliant BranchVolume, DiffBranch, and DiscardBranch.
+    assert!(matches!(
+        call_unix(&socks.planner, &ControlRequest::Status {}).unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::Status { .. }
+        }
+    ));
+    let safe_ws = workspace_for_branch(
+        "vault",
+        "b-safe",
+        MountIntent::ForkDiscard,
+        EgressClass::None,
+    );
+    let br_path = match call_unix(
+        &socks.planner,
+        &ControlRequest::BranchVolume {
+            volume: "vault".into(),
+            branch_id: "b-safe".into(),
+            intent: BranchIntent::Discard,
+            workspace: safe_ws,
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::BranchVolume { path, .. },
+        } => PathBuf::from(path),
+        other => panic!("Planner compliant BranchVolume failed: {other:?}"),
+    };
+    fs::write(br_path.join("draft.txt"), "speculative").unwrap();
+    assert!(matches!(
+        call_unix(
+            &socks.planner,
+            &ControlRequest::DiffBranch {
+                volume: "vault".into(),
+                branch_id: "b-safe".into(),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::DiffBranch { entries, .. }
+        } if entries.len() == 1
+    ));
+    // Planner STILL cannot commit the branch it just created.
+    assert!(matches!(
+        call_unix(
+            &socks.planner,
+            &ControlRequest::CommitBranch {
+                volume: "vault".into(),
+                branch_id: "b-safe".into(),
+                declassify: false,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.planner,
+            &ControlRequest::DiscardBranch {
+                branch_id: "b-safe".into(),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::DiscardBranch { .. }
+        }
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stage_upgrade_rejects_tampering_forged_sig_wrong_key_symlink_and_sv_downgrade() {
+    let root = temp_dir("stage-redteam");
+    let socks = spawn_default_servers(&root);
+
+    // Pre-populate sentinel content in inactive Slot B to prove rejected upgrades NEVER touch it.
+    let slot_b = socks.state_root.join("slots").join("b").join("gen");
+    fs::create_dir_all(slot_b.parent().unwrap()).unwrap();
+    let sentinel = b"original-slot-b-sentinel";
+    fs::write(&slot_b, sentinel).unwrap();
+
+    let good_art = root.join("good-gen2.bin");
+    let good_bytes = b"genuine-upgrade-binary";
+    fs::write(&good_art, good_bytes).unwrap();
+    let good_sha = sha256_bytes(good_bytes);
+    let good_meta = signed_gen("gen-2", 2, 6, good_sha.clone(), &BOOT_SK);
+
+    // 1. Tampered artifact bytes on disk (valid signature for original hash, bytes mutated).
+    let tampered_art = root.join("tampered.bin");
+    fs::write(&tampered_art, b"evil-modified-bytes").unwrap();
+    let resp_tampered = call_unix(
+        &socks.operator,
+        &ControlRequest::StageUpgrade {
+            generation: good_meta.id.clone(),
+            version: good_meta.version,
+            artifact_sha256: good_meta.image_sha256.clone(),
+            security_version: good_meta.security_version,
+            signature_hex: good_meta.signature_hex.clone(),
+            artifact_path: tampered_art.display().to_string(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        resp_tampered,
+        ControlResponse::Error {
+            code: ErrorCode::BootError,
+            ..
+        }
+    ));
+
+    // 2. Forged Ed25519 signature (flipped nibble).
+    let resp_forged = call_unix(
+        &socks.operator,
+        &ControlRequest::StageUpgrade {
+            generation: good_meta.id.clone(),
+            version: good_meta.version,
+            artifact_sha256: good_meta.image_sha256.clone(),
+            security_version: good_meta.security_version,
+            signature_hex: flip_first_hex_char(&good_meta.signature_hex),
+            artifact_path: good_art.display().to_string(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        resp_forged,
+        ControlResponse::Error {
+            code: ErrorCode::BootError,
+            ..
+        }
+    ));
+
+    // 3. Valid signature from WRONG Ed25519 key.
+    let wrong_key_meta = signed_gen("gen-2", 2, 6, good_sha.clone(), &WRONG_BOOT_SK);
+    let resp_wrong_key = call_unix(
+        &socks.operator,
+        &ControlRequest::StageUpgrade {
+            generation: wrong_key_meta.id,
+            version: wrong_key_meta.version,
+            artifact_sha256: wrong_key_meta.image_sha256,
+            security_version: wrong_key_meta.security_version,
+            signature_hex: wrong_key_meta.signature_hex,
+            artifact_path: good_art.display().to_string(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        resp_wrong_key,
+        ControlResponse::Error {
+            code: ErrorCode::BootError,
+            ..
+        }
+    ));
+
+    // 4. Security-version downgrade (genuinely signed with BOOT_SK, sv=4 < min_sv=5).
+    let downgrade_meta = signed_gen("gen-2", 2, 4, good_sha.clone(), &BOOT_SK);
+    let resp_downgrade = call_unix(
+        &socks.operator,
+        &ControlRequest::StageUpgrade {
+            generation: downgrade_meta.id,
+            version: downgrade_meta.version,
+            artifact_sha256: downgrade_meta.image_sha256,
+            security_version: downgrade_meta.security_version,
+            signature_hex: downgrade_meta.signature_hex,
+            artifact_path: good_art.display().to_string(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        resp_downgrade,
+        ControlResponse::Error {
+            code: ErrorCode::BootError,
+            ..
+        }
+    ));
+
+    // 5. Version non-monotonic (version=1 <= current_max_version=1).
+    let same_ver_meta = signed_gen("gen-dup", 1, 6, good_sha.clone(), &BOOT_SK);
+    let resp_same_ver = call_unix(
+        &socks.operator,
+        &ControlRequest::StageUpgrade {
+            generation: same_ver_meta.id,
+            version: same_ver_meta.version,
+            artifact_sha256: same_ver_meta.image_sha256,
+            security_version: same_ver_meta.security_version,
+            signature_hex: same_ver_meta.signature_hex,
+            artifact_path: good_art.display().to_string(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        resp_same_ver,
+        ControlResponse::Error {
+            code: ErrorCode::BootError,
+            ..
+        }
+    ));
+
+    // 6. Symlink artifact_path rejected.
+    let link_art = root.join("link-gen2.bin");
+    symlink(&good_art, &link_art).unwrap();
+    let resp_symlink = call_unix(
+        &socks.operator,
+        &ControlRequest::StageUpgrade {
+            generation: good_meta.id.clone(),
+            version: good_meta.version,
+            artifact_sha256: good_meta.image_sha256.clone(),
+            security_version: good_meta.security_version,
+            signature_hex: good_meta.signature_hex.clone(),
+            artifact_path: link_art.display().to_string(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        resp_symlink,
+        ControlResponse::Error {
+            code: ErrorCode::BootError,
+            ..
+        }
+    ));
+
+    // Confirm NONE of the 6 rejected upgrades overwrote slots/b/gen or staged boot_state.json!
+    assert_eq!(fs::read(&slot_b).unwrap(), sentinel);
+    match call_unix(&socks.operator, &ControlRequest::Status {}).unwrap() {
+        ControlResponse::Ok {
+            result: ControlResult::Status { boot: Some(b), .. },
+        } => {
+            assert_eq!(b.pending_slot, None);
+            assert!(b.gen_b.is_none());
+        }
+        other => panic!("unexpected status: {other:?}"),
+    }
+
+    // 7. Genuine signed upgrade now succeeds and atomically replaces slots/b/gen.
+    let resp_ok = call_unix(
+        &socks.operator,
+        &ControlRequest::StageUpgrade {
+            generation: good_meta.id,
+            version: good_meta.version,
+            artifact_sha256: good_meta.image_sha256,
+            security_version: good_meta.security_version,
+            signature_hex: good_meta.signature_hex,
+            artifact_path: good_art.display().to_string(),
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        resp_ok,
+        ControlResponse::Ok {
+            result: ControlResult::StageUpgrade { .. }
+        }
+    ));
+    assert_eq!(fs::read(&slot_b).unwrap(), good_bytes);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn peer_cred_uid_allowlists_are_enforced_independently_per_role_socket() {
+    let root = temp_dir("peer-cred-roles");
+    let me = current_euid();
+    let other_uid = me.wrapping_add(1);
+    // Allow current UID on Planner ONLY, disallow on Operator.
+    let socks = spawn_test_servers(&root, vec![other_uid], vec![me]);
+
+    // Operator socket rejects immediately without reading request bytes.
+    {
+        let stream = UnixStream::connect(&socks.operator).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0);
+        let resp: ControlResponse = serde_json::from_str(line.trim()).unwrap();
+        assert!(matches!(
+            resp,
+            ControlResponse::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ));
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+    }
+
+    // Planner socket accepts our UID for Status.
+    assert!(matches!(
+        call_unix(&socks.planner, &ControlRequest::Status {}).unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::Status { .. }
+        }
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rejects_oversized_frames_unknown_fields_and_live_lease_conflicts() {
+    let root = temp_dir("framing-and-leases");
+    let socks = spawn_default_servers(&root);
+
+    // 1. Oversized frame (> 64 KiB) with and without trailing newline.
+    let mut huge = Vec::with_capacity(MAX_REQUEST_BYTES + 256);
+    huge.extend_from_slice(br#"{"op":"init_volume","mode":"exclusive","name":""#);
+    huge.resize(MAX_REQUEST_BYTES + 128, b'a');
+    huge.extend_from_slice(br#""}"#);
+    assert!(matches!(
+        send_raw_line(&socks.operator, &huge),
+        ControlResponse::Error {
+            code: ErrorCode::RequestTooLarge,
+            ..
+        }
+    ));
+    {
+        let mut stream = UnixStream::connect(&socks.operator).unwrap();
+        stream
+            .write_all(&vec![b'x'; MAX_REQUEST_BYTES + 64])
+            .unwrap();
+        stream.flush().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let resp: ControlResponse = serde_json::from_str(line.trim()).unwrap();
+        assert!(matches!(
+            resp,
+            ControlResponse::Error {
+                code: ErrorCode::RequestTooLarge,
+                ..
+            }
+        ));
+    }
+
+    // 2. Exclusive volume: Commit denied; two concurrent Maint branches caught via live leases.
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::InitVolume {
+                name: "db".into(),
+                mode: VolumeMode::Exclusive,
+                sensitivity: Sensitivity::Sensitive,
+                integrity: Integrity::Trusted,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::BranchVolume {
+                volume: "db".into(),
+                branch_id: "bad-commit".into(),
+                intent: BranchIntent::Commit,
+                workspace: workspace_for_branch(
+                    "db",
+                    "bad-commit",
+                    MountIntent::BranchCommit,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+    // Mount mismatch (branch_id in workspace != requested branch_id) -> PolicyDenied.
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::BranchVolume {
+                volume: "db".into(),
+                branch_id: "m1".into(),
+                intent: BranchIntent::Maint,
+                workspace: workspace_for_branch(
+                    "db",
+                    "other-id",
+                    MountIntent::ExclusiveMaintenance,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+    // First Maint succeeds; second concurrent Maint is denied by live lease hydration.
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::BranchVolume {
+                volume: "db".into(),
+                branch_id: "m1".into(),
+                intent: BranchIntent::Maint,
+                workspace: workspace_for_branch(
+                    "db",
+                    "m1",
+                    MountIntent::ExclusiveMaintenance,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::BranchVolume {
+                volume: "db".into(),
+                branch_id: "m2".into(),
+                intent: BranchIntent::Maint,
+                workspace: workspace_for_branch(
+                    "db",
+                    "m2",
+                    MountIntent::ExclusiveMaintenance,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+
+    // 3. ControlResponse enforces deny_unknown_fields.
+    assert!(
+        serde_json::from_str::<ControlResponse>(
+            r#"{"status":"error","code":"invalid_json","message":"x","extra":1}"#
+        )
+        .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn commit_branch_preserves_taint_or_declassifies_and_rewind_volume_enforces_roles() {
+    let root = temp_dir("taint-and-rewind");
+    let socks = spawn_default_servers(&root);
+
+    // 1. Initialize two Sensitive + Trusted branchable volumes: `v-taint` and `v-declass`.
+    for name in ["v-taint", "v-declass"] {
+        assert!(matches!(
+            call_unix(
+                &socks.operator,
+                &ControlRequest::InitVolume {
+                    name: name.into(),
+                    mode: VolumeMode::Branchable,
+                    sensitivity: Sensitivity::Sensitive,
+                    integrity: Integrity::Trusted,
+                },
+            )
+            .unwrap(),
+            ControlResponse::Ok {
+                result: ControlResult::InitVolume { .. }
+            }
+        ));
+    }
+
+    // 2. Untrusted workspace branch commit WITHOUT declassify marks `v-taint` as Integrity::Untrusted (`tainted: true`).
+    let br_taint = match call_unix(
+        &socks.operator,
+        &ControlRequest::BranchVolume {
+            volume: "v-taint".into(),
+            branch_id: "b-untrusted".into(),
+            intent: BranchIntent::Commit,
+            workspace: workspace_for_branch(
+                "v-taint",
+                "b-untrusted",
+                MountIntent::BranchCommit,
+                EgressClass::None,
+            ),
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::BranchVolume { path, .. },
+        } => PathBuf::from(path),
+        other => panic!("unexpected BranchVolume: {other:?}"),
+    };
+    fs::write(br_taint.join("output.txt"), "untrusted-agent-output\n").unwrap();
+
+    let committed_snap = match call_unix(
+        &socks.operator,
+        &ControlRequest::CommitBranch {
+            volume: "v-taint".into(),
+            branch_id: "b-untrusted".into(),
+            declassify: false,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result:
+                ControlResult::CommitBranch {
+                    snapshot, tainted, ..
+                },
+        } => {
+            assert!(tainted, "untrusted branch commit must preserve taint");
+            snapshot
+        }
+        other => panic!("unexpected CommitBranch: {other:?}"),
+    };
+
+    // HostPolicy must now reflect Integrity::Untrusted (while keeping Sensitivity::Sensitive).
+    match call_unix(&socks.operator, &ControlRequest::GetHostPolicy {}).unwrap() {
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { policy },
+        } => {
+            let v = policy.volumes.iter().find(|v| v.id == "v-taint").unwrap();
+            assert_eq!(v.sensitivity, Sensitivity::Sensitive);
+            assert_eq!(v.integrity, Integrity::Untrusted);
+        }
+        other => panic!("unexpected GetHostPolicy: {other:?}"),
+    }
+
+    // 3. Untrusted workspace branch commit WITH explicit Operator `declassify: true` preserves Integrity::Trusted (`tainted: false`).
+    let br_declass = match call_unix(
+        &socks.operator,
+        &ControlRequest::BranchVolume {
+            volume: "v-declass".into(),
+            branch_id: "b-declass".into(),
+            intent: BranchIntent::Commit,
+            workspace: workspace_for_branch(
+                "v-declass",
+                "b-declass",
+                MountIntent::BranchCommit,
+                EgressClass::None,
+            ),
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::BranchVolume { path, .. },
+        } => PathBuf::from(path),
+        other => panic!("unexpected BranchVolume: {other:?}"),
+    };
+    fs::write(br_declass.join("reviewed.txt"), "human-reviewed\n").unwrap();
+
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::CommitBranch {
+            volume: "v-declass".into(),
+            branch_id: "b-declass".into(),
+            declassify: true,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::CommitBranch { tainted, .. },
+        } => {
+            assert!(!tainted, "declassify=true must return tainted=false");
+        }
+        other => panic!("unexpected CommitBranch: {other:?}"),
+    }
+
+    match call_unix(&socks.operator, &ControlRequest::GetHostPolicy {}).unwrap() {
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { policy },
+        } => {
+            let v = policy.volumes.iter().find(|v| v.id == "v-declass").unwrap();
+            assert_eq!(v.sensitivity, Sensitivity::Sensitive);
+            assert_eq!(v.integrity, Integrity::Trusted);
+        }
+        other => panic!("unexpected GetHostPolicy: {other:?}"),
+    }
+
+    // 4. RewindVolume: Planner gets Unauthorized, Operator succeeds and rewinds HEAD to `v-taint-s0`.
+    assert!(matches!(
+        call_unix(
+            &socks.planner,
+            &ControlRequest::RewindVolume {
+                volume: "v-taint".into(),
+                snapshot: "v-taint-s0".into(),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::RewindVolume {
+            volume: "v-taint".into(),
+            snapshot: "v-taint-s0".into(),
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::RewindVolume { volume },
+        } => {
+            assert_eq!(volume.name, "v-taint");
+            assert_eq!(volume.head, "v-taint-s0");
+        }
+        other => panic!("unexpected RewindVolume: {other:?}"),
+    }
+
+    // Confirm HEAD is now `v-taint-s0` and can be rewound forward again to `committed_snap`.
+    match call_unix(
+        &socks.operator,
+        &ControlRequest::RewindVolume {
+            volume: "v-taint".into(),
+            snapshot: committed_snap.clone(),
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::RewindVolume { volume },
+        } => assert_eq!(volume.head, committed_snap),
+        other => panic!("unexpected RewindVolume forward: {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn red_team_planner_forced_untrusted_propagated_taint_branch_ownership_and_rewind_taint() {
+    let root = temp_dir("l1-panel-redteam");
+    let socks = spawn_default_servers(&root);
+
+    // Operator creates Sensitive+Trusted `clean` and Public+Untrusted `dirty`.
+    for (name, sens, integ) in [
+        ("clean", Sensitivity::Sensitive, Integrity::Trusted),
+        ("dirty", Sensitivity::Public, Integrity::Untrusted),
+    ] {
+        assert!(matches!(
+            call_unix(
+                &socks.operator,
+                &ControlRequest::InitVolume {
+                    name: name.into(),
+                    mode: VolumeMode::Branchable,
+                    sensitivity: sens,
+                    integrity: integ,
+                },
+            )
+            .unwrap(),
+            ControlResponse::Ok { .. }
+        ));
+    }
+
+    // 1. Planner sends `integrity: Trusted` (and also omits integrity) with Unrestricted egress on
+    //    Sensitive `clean` -> MUST be forced Untrusted and DENIED by Gatekeeper!
+    let spoofed_ws = WorkspaceReq {
+        id: "ws-spoof".into(),
+        integrity: Integrity::Trusted,
+        egress: EgressClass::Unrestricted,
+        mounts: vec![MountSpec {
+            volume_id: "clean".into(),
+            intent: MountIntent::BranchCommit,
+            branch_id: Some("b-spoof".into()),
+        }],
+        secrets: vec![],
+    };
+    match call_unix(
+        &socks.planner,
+        &ControlRequest::CheckWorkspace {
+            workspace: spoofed_ws.clone(),
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace { admitted, .. },
+        } => assert!(
+            !admitted,
+            "Planner claiming Trusted with Unrestricted egress on Sensitive vol must be denied"
+        ),
+        other => panic!("unexpected CheckWorkspace: {other:?}"),
+    }
+    assert!(matches!(
+        call_unix(
+            &socks.planner,
+            &ControlRequest::BranchVolume {
+                volume: "clean".into(),
+                branch_id: "b-spoof".into(),
+                intent: BranchIntent::Commit,
+                workspace: spoofed_ws,
+                override_grant: None,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+
+    // Omitted integrity in raw JSON on Planner socket also defaults to Untrusted and is denied.
+    let omitted_resp = send_raw_line(
+        &socks.planner,
+        br#"{"op":"check_workspace","workspace":{"id":"ws-omit","egress":{"kind":"unrestricted"},"mounts":[{"volume_id":"clean","intent":"ro"}]}}"#,
+    );
+    assert!(matches!(
+        omitted_resp,
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace {
+                admitted: false,
+                ..
+            }
+        }
+    ));
+
+    // 2. Cross-volume propagated taint: Operator declares workspace `Trusted`, mounts `dirty`
+    //    (Untrusted) RO and `clean` (Trusted) BranchCommit -> branch & commit MUST be tainted!
+    let prop_ws = WorkspaceReq {
+        id: "ws-prop".into(),
+        integrity: Integrity::Trusted,
+        egress: EgressClass::None,
+        mounts: vec![
+            MountSpec {
+                volume_id: "dirty".into(),
+                intent: MountIntent::Ro,
+                branch_id: None,
+            },
+            MountSpec {
+                volume_id: "clean".into(),
+                intent: MountIntent::BranchCommit,
+                branch_id: Some("b-prop".into()),
+            },
+        ],
+        secrets: vec![],
+    };
+    let prop_path = match call_unix(
+        &socks.operator,
+        &ControlRequest::BranchVolume {
+            volume: "clean".into(),
+            branch_id: "b-prop".into(),
+            intent: BranchIntent::Commit,
+            workspace: prop_ws,
+            override_grant: None,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result: ControlResult::BranchVolume { path, .. },
+        } => PathBuf::from(path),
+        other => panic!("unexpected BranchVolume: {other:?}"),
+    };
+    fs::write(prop_path.join("prop.txt"), b"from-dirty").unwrap();
+
+    // 3. Planner MUST be denied DiffBranch, DiscardBranch, AttachBranch, and DetachBranch on Operator branch!
+    for forbidden in [
+        ControlRequest::DiffBranch {
+            volume: "clean".into(),
+            branch_id: "b-prop".into(),
+        },
+        ControlRequest::DiscardBranch {
+            branch_id: "b-prop".into(),
+        },
+        ControlRequest::AttachBranch {
+            branch_id: "b-prop".into(),
+            pid: std::process::id(),
+        },
+        ControlRequest::DetachBranch {
+            branch_id: "b-prop".into(),
+        },
+    ] {
+        assert!(
+            matches!(
+                call_unix(&socks.planner, &forbidden).unwrap(),
+                ControlResponse::Error {
+                    code: ErrorCode::Unauthorized,
+                    ..
+                }
+            ),
+            "Planner must get Unauthorized for {forbidden:?}"
+        );
+    }
+
+    // Operator AttachBranch blocks CommitBranch until DetachBranch.
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::AttachBranch {
+                branch_id: "b-prop".into(),
+                pid: std::process::id(),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::AttachBranch { .. }
+        }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::CommitBranch {
+                volume: "clean".into(),
+                branch_id: "b-prop".into(),
+                declassify: false,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::StateError,
+            ..
+        }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::DetachBranch {
+                branch_id: "b-prop".into(),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok {
+            result: ControlResult::DetachBranch { .. }
+        }
+    ));
+
+    // Commit propagated-taint branch: must report tainted=true and mark `clean` Untrusted.
+    let tainted_snap = match call_unix(
+        &socks.operator,
+        &ControlRequest::CommitBranch {
+            volume: "clean".into(),
+            branch_id: "b-prop".into(),
+            declassify: false,
+        },
+    )
+    .unwrap()
+    {
+        ControlResponse::Ok {
+            result:
+                ControlResult::CommitBranch {
+                    snapshot, tainted, ..
+                },
+        } => {
+            assert!(tainted, "propagated taint must mark commit tainted=true");
+            snapshot
+        }
+        other => panic!("unexpected CommitBranch: {other:?}"),
+    };
+
+    // 4. Operator manually restores `clean` to Trusted while HEAD is at `clean-s0`, then rewinds
+    //    back onto `tainted_snap` -> HostPolicy MUST automatically flip back to Untrusted!
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::RewindVolume {
+                volume: "clean".into(),
+                snapshot: "clean-s0".into(),
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::SetVolumeLabels {
+                name: "clean".into(),
+                sensitivity: Sensitivity::Sensitive,
+                integrity: Integrity::Trusted,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        call_unix(
+            &socks.operator,
+            &ControlRequest::RewindVolume {
+                volume: "clean".into(),
+                snapshot: tainted_snap,
+            },
+        )
+        .unwrap(),
+        ControlResponse::Ok { .. }
+    ));
+    match call_unix(&socks.operator, &ControlRequest::GetHostPolicy {}).unwrap() {
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { policy },
+        } => {
+            let v = policy.volumes.iter().find(|v| v.id == "clean").unwrap();
+            assert_eq!(
+                v.integrity,
+                Integrity::Untrusted,
+                "rewinding to a tainted snapshot must mark volume Untrusted"
+            );
+        }
+        other => panic!("unexpected GetHostPolicy: {other:?}"),
+    }
+
+    // 5. Missing-policy auto-reconciliation seeds orphaned volumes with Sensitive + Untrusted.
+    let orphan_dir = root.join("orphan-state");
+    let mut orphan_state = StateManager::open(&orphan_dir, DirCopyDriver).unwrap();
+    orphan_state
+        .init_volume("legacy", VolumeMode::Branchable)
+        .unwrap();
+    let orphan_boot = BootStore::new(orphan_dir.join("boot_state.json"));
+    orphan_boot
+        .init(Slot::A, signed_gen("gen-1", 1, 1, "a".repeat(64), &BOOT_SK))
+        .unwrap();
+    let orphan_policy = HostPolicyStore::new(orphan_dir.join(DEFAULT_POLICY_FILENAME));
+    let orphan_server = ControlServer::with_config(
+        orphan_state,
+        orphan_boot,
+        orphan_policy,
+        orphan_dir.clone(),
+        verifying_key_from_signing_key(&BOOT_SK),
+        vec![current_euid()],
+        vec![current_euid()],
+    );
+    assert_eq!(orphan_server.reconcile_policy().unwrap(), 1);
+    match orphan_server.handle_request(ControlRequest::GetHostPolicy {}) {
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { policy },
+        } => {
+            let v = policy.volumes.iter().find(|v| v.id == "legacy").unwrap();
+            assert_eq!(v.sensitivity, Sensitivity::Sensitive);
+            assert_eq!(v.integrity, Integrity::Untrusted);
+        }
+        other => panic!("unexpected reconciled HostPolicy: {other:?}"),
+    }
+
+    // InitVolume with invalid name never leaves a policy entry behind.
+    assert!(matches!(
+        orphan_server.handle_request(ControlRequest::InitVolume {
+            name: "../bad".into(),
+            mode: VolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Trusted,
+        }),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+
+    // InitVolume on existing volume preserves its existing HostPolicy labels (does not overwrite).
+    assert!(matches!(
+        orphan_server.handle_request(ControlRequest::InitVolume {
+            name: "legacy".into(),
+            mode: VolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Trusted,
+        }),
+        ControlResponse::Error {
+            code: ErrorCode::StateError,
+            ..
+        }
+    ));
+    match orphan_server.handle_request(ControlRequest::GetHostPolicy {}) {
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { policy },
+        } => {
+            let v = policy.volumes.iter().find(|v| v.id == "legacy").unwrap();
+            assert_eq!(v.sensitivity, Sensitivity::Sensitive);
+            assert_eq!(v.integrity, Integrity::Untrusted);
+        }
+        other => panic!("unexpected HostPolicy after duplicate InitVolume: {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

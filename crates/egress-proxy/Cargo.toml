@@ -1,0 +1,24 @@
+[package]
+name = "alembic-egress-proxy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "alembic_egress_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alembic-egress-proxy"
+path = "src/main.rs"
+
+[features]
+test-hooks = []
+
+[[test]]
+name = "redteam"
+required-features = ["test-hooks"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

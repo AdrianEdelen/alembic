@@ -1,0 +1,7 @@
+[package]
+name = "alembic-vmm"
+version = "0.1.0"
+edition = "2024"
+description = "Narrow Cloud Hypervisor + virtiofsd + vsock Supervisor VMM launcher for Alembic"
+
+[dependencies]

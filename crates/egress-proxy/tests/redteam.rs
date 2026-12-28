@@ -1,0 +1,750 @@
+#![forbid(unsafe_code)]
+
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use alembic_egress_proxy::{
+    AllowedTarget, DnsResolver, EgressPolicy, MAX_RESP_BYTES, ProxyConfig, ProxyServer,
+    is_public_routable_ip, normalize_domain_host, serve_tcp, serve_unix, serve_unix_listener_until,
+};
+
+fn spawn_proxy(config: ProxyConfig, resolver: Arc<dyn DnsResolver>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy listener");
+    let addr = listener.local_addr().expect("proxy local addr");
+    let server = Arc::new(ProxyServer::new(config, resolver));
+    thread::spawn(move || {
+        let _ = serve_tcp(listener, server);
+    });
+    addr
+}
+
+fn spawn_mock_upstream<F>(handler: F) -> u16
+where
+    F: Fn(String, &mut TcpStream) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+    let port = listener.local_addr().expect("upstream addr").port();
+    let handler = Arc::new(handler);
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let h = Arc::clone(&handler);
+            thread::spawn(move || {
+                let mut stream = conn;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut data = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&data[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= pos + 4 + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&data).into_owned();
+                h(req, &mut stream);
+            });
+        }
+    });
+    port
+}
+
+fn send_raw(addr: SocketAddr, req: &[u8]) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect proxy");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set timeout");
+    stream.write_all(req).expect("write request");
+    let _ = stream.flush();
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let status = resp
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, resp)
+}
+
+fn counting_resolver(ips: Vec<IpAddr>) -> (Arc<AtomicUsize>, Arc<dyn DnsResolver>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let resolver: Arc<dyn DnsResolver> = Arc::new(move |_host: &str, _port: u16| {
+        c.fetch_add(1, Ordering::SeqCst);
+        Ok(ips.clone())
+    });
+    (calls, resolver)
+}
+
+fn base_policy(port: u16) -> EgressPolicy {
+    EgressPolicy {
+        policy_id: "test-policy".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "allowed.example".into(),
+            port,
+            allow_connect: false,
+        }],
+    }
+}
+
+#[test]
+fn disallowed_domain_and_empty_policy_return_403_without_dns_lookup() {
+    let (calls, resolver) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    let proxy = spawn_proxy(ProxyConfig::new(base_policy(80)), resolver);
+
+    let (status, resp) = send_raw(
+        proxy,
+        b"GET http://evil.example/secret HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+    );
+    assert_eq!(status, 403, "disallowed domain must be 403: {resp}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "DNS must NEVER be resolved for disallowed hosts (kills DNS covert channels)"
+    );
+
+    // Empty allowlist denies everything fail-closed.
+    let empty_policy = EgressPolicy {
+        policy_id: "deny-all".into(),
+        allowed_targets: vec![],
+    };
+    let (calls2, resolver2) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    let empty_proxy = spawn_proxy(ProxyConfig::new(empty_policy), resolver2);
+    let (status2, _) = send_raw(
+        empty_proxy,
+        b"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+    );
+    assert_eq!(status2, 403);
+    assert_eq!(calls2.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn raw_ip_literals_and_obfuscated_ips_are_rejected_403() {
+    // Even if a misconfigured policy tried to allow raw IPs, normalize_domain_host rejects them.
+    let policy = EgressPolicy {
+        policy_id: "raw-ip-test".into(),
+        allowed_targets: vec![
+            AllowedTarget {
+                host: "127.0.0.1".into(),
+                port: 80,
+                allow_connect: true,
+            },
+            AllowedTarget {
+                host: "169.254.169.254".into(),
+                port: 80,
+                allow_connect: true,
+            },
+            AllowedTarget {
+                host: "[::1]".into(),
+                port: 80,
+                allow_connect: true,
+            },
+        ],
+    };
+    let (calls, resolver) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    let proxy = spawn_proxy(ProxyConfig::new(policy), resolver);
+
+    let ip_hosts = [
+        "127.0.0.1",
+        "169.254.169.254",
+        "[::1]",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "127.1",
+        "0x7f.0.0.1",
+        "127.0.0.1.",
+    ];
+
+    for host in ip_hosts {
+        let abs_req =
+            format!("GET http://{host}/latest/meta-data/ HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let (status, resp) = send_raw(proxy, abs_req.as_bytes());
+        assert_eq!(
+            status, 403,
+            "raw IP literal (absolute) '{host}' must return 403, got {resp}"
+        );
+
+        let orig_req = format!("GET /latest/meta-data/ HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let (status2, resp2) = send_raw(proxy, orig_req.as_bytes());
+        assert_eq!(
+            status2, 403,
+            "raw IP literal (origin-form) '{host}' must return 403, got {resp2}"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "DNS resolver must never be invoked for raw IP literals"
+    );
+}
+
+#[test]
+fn dns_rebinding_to_private_or_metadata_ips_is_blocked_403() {
+    let rebind_targets: Vec<IpAddr> = vec![
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(172, 16, 0, 5)),
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+        IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
+        IpAddr::V6("::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap()),
+        IpAddr::V6("::ffff:169.254.169.254".parse::<Ipv6Addr>().unwrap()),
+        IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap()),
+        IpAddr::V6("fc00::1".parse::<Ipv6Addr>().unwrap()),
+        IpAddr::V6("::1".parse::<Ipv6Addr>().unwrap()),
+    ];
+
+    for ip in rebind_targets {
+        // NEVER enable allow_private_ips_for_test on SSRF/rebinding tests!
+        let cfg = ProxyConfig::new(base_policy(80));
+        assert!(!cfg.allow_private_ips_for_test);
+        let (_, resolver) = counting_resolver(vec![ip]);
+        let proxy = spawn_proxy(cfg, resolver);
+
+        let (status, resp) = send_raw(
+            proxy,
+            b"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+        );
+        assert_eq!(
+            status, 403,
+            "DNS rebinding to {ip} must be blocked with 403, got: {resp}"
+        );
+    }
+
+    // Mixed record [public, loopback] must STILL fail closed with 403.
+    let cfg = ProxyConfig::new(base_policy(80));
+    let (_, resolver) = counting_resolver(vec![
+        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+    ]);
+    let proxy = spawn_proxy(cfg, resolver);
+    let (status, resp) = send_raw(
+        proxy,
+        b"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+    );
+    assert_eq!(
+        status, 403,
+        "mixed public+private DNS must fail closed: {resp}"
+    );
+}
+
+#[test]
+fn redirect_bypass_to_disallowed_host_or_ip_is_blocked_403() {
+    let upstream_port = spawn_mock_upstream(|req, stream| {
+        let location = if req.starts_with("GET /to-evil ") {
+            "http://evil.example/exfil"
+        } else if req.starts_with("GET /to-metadata ") {
+            "http://169.254.169.254/latest/meta-data/"
+        } else if req.starts_with("GET /to-ipv6 ") {
+            "http://[::1]/"
+        } else if req.starts_with("GET /to-scheme-rel ") {
+            "//evil.example/exfil"
+        } else if req.starts_with("GET /to-file ") {
+            "file:///etc/passwd"
+        } else if req.starts_with("GET /to-same-origin ") {
+            "/safe-relative-path"
+        } else {
+            "http://evil.example/"
+        };
+        let resp =
+            format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 4\r\n\r\nmove");
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    // Test-only loopback flag ONLY so the proxy can reach our local mock origin.
+    let mut cfg = ProxyConfig::new(base_policy(upstream_port));
+    cfg.allow_private_ips_for_test = true;
+    let (_, resolver) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let proxy = spawn_proxy(cfg, resolver);
+
+    for path in [
+        "/to-evil",
+        "/to-metadata",
+        "/to-ipv6",
+        "/to-scheme-rel",
+        "/to-file",
+    ] {
+        let req = format!(
+            "GET http://allowed.example:{upstream_port}{path} HTTP/1.1\r\nHost: allowed.example:{upstream_port}\r\n\r\n"
+        );
+        let (status, resp) = send_raw(proxy, req.as_bytes());
+        assert_eq!(
+            status, 403,
+            "redirect {path} must be stripped and blocked with 403, got: {resp}"
+        );
+        assert!(
+            resp.contains("redirect to disallowed host blocked"),
+            "expected explicit redirect block body, got: {resp}"
+        );
+        assert!(
+            !resp.contains("Location:"),
+            "blocked redirect must never leak upstream Location header: {resp}"
+        );
+    }
+
+    // Same-origin relative redirect is returned as 302 (never auto-followed by proxy).
+    let req = format!(
+        "GET http://allowed.example:{upstream_port}/to-same-origin HTTP/1.1\r\nHost: allowed.example:{upstream_port}\r\n\r\n"
+    );
+    let (status, resp) = send_raw(proxy, req.as_bytes());
+    assert_eq!(
+        status, 302,
+        "same-origin relative redirect should pass as 302: {resp}"
+    );
+    assert!(resp.contains("Location: /safe-relative-path"));
+}
+
+#[test]
+fn http_smuggling_and_parser_attacks_are_rejected() {
+    let (_, resolver) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    let proxy = spawn_proxy(ProxyConfig::new(base_policy(80)), resolver);
+
+    let attacks: &[(&str, Vec<u8>)] = &[
+        (
+            "CL + TE conflict",
+            b"POST http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_vec(),
+        ),
+        (
+            "duplicate Content-Length",
+            b"POST http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+        ),
+        (
+            "mismatched Host header",
+            b"GET http://allowed.example/ HTTP/1.1\r\nHost: evil.example\r\n\r\n".to_vec(),
+        ),
+        (
+            "missing Host header",
+            b"GET http://allowed.example/ HTTP/1.1\r\n\r\n".to_vec(),
+        ),
+        (
+            "multiple Host headers",
+            b"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\nHost: evil.example\r\n\r\n".to_vec(),
+        ),
+        (
+            "obs-fold continuation header",
+            b"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\nX-Test: a\r\n b\r\n\r\n".to_vec(),
+        ),
+        (
+            "bare LF header injection",
+            b"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\nX-Evil: 1\r\n\r\n".to_vec(),
+        ),
+        (
+            "whitespace before header colon",
+            b"GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\nContent-Length : 0\r\n\r\n".to_vec(),
+        ),
+        (
+            "userinfo authority confusion",
+            b"GET http://allowed.example@evil.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n".to_vec(),
+        ),
+        (
+            "oversized headers > 16 KiB",
+            format!(
+                "GET http://allowed.example/ HTTP/1.1\r\nHost: allowed.example\r\nX-Pad: {}\r\n\r\n",
+                "A".repeat(17 * 1024)
+            )
+            .into_bytes(),
+        ),
+    ];
+
+    for (name, payload) in attacks {
+        let (status, resp) = send_raw(proxy, payload);
+        assert!(
+            status == 400 || status == 403,
+            "smuggling attack '{name}' must return 400 or 403, got {status}: {resp}"
+        );
+    }
+}
+
+#[test]
+fn connect_bypass_attacks_are_blocked_403() {
+    let policy = EgressPolicy {
+        policy_id: "connect-policy".into(),
+        allowed_targets: vec![
+            AllowedTarget {
+                host: "allowed.example".into(),
+                port: 443,
+                allow_connect: true,
+            },
+            AllowedTarget {
+                host: "no-connect.example".into(),
+                port: 443,
+                allow_connect: false,
+            },
+        ],
+    };
+    let (calls, resolver) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    let proxy = spawn_proxy(ProxyConfig::new(policy.clone()), resolver);
+
+    let connect_attacks = [
+        (
+            "disallowed domain",
+            "CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
+        ),
+        (
+            "raw IPv4 literal",
+            "CONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n",
+        ),
+        (
+            "raw IPv6 literal",
+            "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",
+        ),
+        (
+            "disallowed port on allowed host",
+            "CONNECT allowed.example:22 HTTP/1.1\r\nHost: allowed.example:22\r\n\r\n",
+        ),
+        (
+            "allow_connect=false target",
+            "CONNECT no-connect.example:443 HTTP/1.1\r\nHost: no-connect.example:443\r\n\r\n",
+        ),
+    ];
+
+    for (name, req) in connect_attacks {
+        let (status, resp) = send_raw(proxy, req.as_bytes());
+        assert_eq!(
+            status, 403,
+            "CONNECT bypass '{name}' must return 403, got: {resp}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // CONNECT DNS rebinding to loopback must also be 403 (with allow_private_ips_for_test=false).
+    let (_, rebind_resolver) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let rebind_proxy = spawn_proxy(ProxyConfig::new(policy), rebind_resolver);
+    let (status, resp) = send_raw(
+        rebind_proxy,
+        b"CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n",
+    );
+    assert_eq!(status, 403, "CONNECT DNS rebinding must be 403: {resp}");
+}
+
+#[test]
+fn positive_happy_path_http_connect_and_unix_socket() {
+    // 1. Mock HTTP origin
+    let upstream_port = spawn_mock_upstream(|req, stream| {
+        let body = if req.starts_with("POST /echo ") {
+            req.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+        } else {
+            format!("ok:{}", req.lines().next().unwrap_or(""))
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    });
+
+    // 2. Mock CONNECT echo tunnel target
+    let tunnel_listener = TcpListener::bind("127.0.0.1:0").expect("bind tunnel target");
+    let tunnel_port = tunnel_listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        if let Ok((mut s, _)) = tunnel_listener.accept() {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf) {
+                let _ = s.write_all(b"pong:");
+                let _ = s.write_all(&buf[..n]);
+            }
+        }
+    });
+
+    let policy = EgressPolicy {
+        policy_id: "happy-path".into(),
+        allowed_targets: vec![
+            AllowedTarget {
+                host: "allowed.example".into(),
+                port: upstream_port,
+                allow_connect: false,
+            },
+            AllowedTarget {
+                host: "tunnel.example".into(),
+                port: tunnel_port,
+                allow_connect: true,
+            },
+        ],
+    };
+
+    // Test-only flag ONLY on the positive local mock test!
+    let mut cfg = ProxyConfig::new(policy);
+    cfg.allow_private_ips_for_test = true;
+    let (_, resolver) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let proxy = spawn_proxy(cfg.clone(), Arc::clone(&resolver));
+
+    // Case-insensitive + trailing-dot absolute-form GET
+    let get_req = format!(
+        "GET http://ALLOWED.EXAMPLE.:{upstream_port}/hello HTTP/1.1\r\nHost: allowed.example:{upstream_port}\r\n\r\n"
+    );
+    let (status, resp) = send_raw(proxy, get_req.as_bytes());
+    assert_eq!(status, 200, "happy-path GET failed: {resp}");
+    assert!(
+        resp.ends_with("ok:GET /hello HTTP/1.1"),
+        "unexpected body: {resp}"
+    );
+
+    // Origin-form POST with Content-Length
+    let post_req = format!(
+        "POST /echo HTTP/1.1\r\nHost: allowed.example:{upstream_port}\r\nContent-Length: 12\r\n\r\nalembic-data"
+    );
+    let (status, resp) = send_raw(proxy, post_req.as_bytes());
+    assert_eq!(status, 200, "happy-path POST failed: {resp}");
+    assert!(
+        resp.ends_with("alembic-data"),
+        "unexpected POST body: {resp}"
+    );
+
+    // Policy-gated CONNECT tunnel
+    let mut conn = TcpStream::connect(proxy).expect("connect for CONNECT");
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let connect_req = format!(
+        "CONNECT tunnel.example:{tunnel_port} HTTP/1.1\r\nHost: tunnel.example:{tunnel_port}\r\n\r\n"
+    );
+    conn.write_all(connect_req.as_bytes()).unwrap();
+    let mut head = [0u8; 64];
+    let n = conn.read(&mut head).unwrap();
+    assert!(
+        std::str::from_utf8(&head[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 200 Connection Established"),
+        "expected 200 Connection Established"
+    );
+    conn.write_all(b"ping").unwrap();
+    let mut reply = String::new();
+    let _ = conn.read_to_string(&mut reply);
+    assert_eq!(reply, "pong:ping");
+
+    // Unix socket listener (vsock-ready path)
+    let sock_path =
+        std::env::temp_dir().join(format!("alembic-egress-test-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let srv = Arc::new(ProxyServer::new(cfg, resolver));
+    let sock_clone = sock_path.clone();
+    thread::spawn(move || {
+        let _ = serve_unix(&sock_clone, srv);
+    });
+    // Brief wait for UnixListener::bind
+    let mut ustream = loop {
+        match UnixStream::connect(&sock_path) {
+            Ok(s) => break s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("failed connecting unix socket: {e}"),
+        }
+    };
+    ustream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let unix_req =
+        format!("GET /via-unix HTTP/1.1\r\nHost: allowed.example:{upstream_port}\r\n\r\n");
+    ustream.write_all(unix_req.as_bytes()).unwrap();
+    let mut unix_resp = String::new();
+    let _ = ustream.read_to_string(&mut unix_resp);
+    let _ = std::fs::remove_file(&sock_path);
+    assert!(
+        unix_resp.starts_with("HTTP/1.1 200 OK")
+            && unix_resp.ends_with("ok:GET /via-unix HTTP/1.1"),
+        "unix socket request failed: {unix_resp}"
+    );
+}
+
+#[test]
+fn unit_ip_classifier_and_host_normalizer() {
+    assert_eq!(
+        normalize_domain_host("API.GitHub.COM."),
+        Some("api.github.com".into())
+    );
+    for bad in [
+        "",
+        ".",
+        "example.com..",
+        "-bad.example",
+        "bad-.example",
+        "127.0.0.1",
+        "0177.0.0.1",
+        "2130706433",
+        "0x7f000001",
+        "[::1]",
+        "::1",
+        "foo.123",
+    ] {
+        assert_eq!(normalize_domain_host(bad), None, "must reject '{bad}'");
+    }
+
+    assert!(is_public_routable_ip("93.184.216.34".parse().unwrap()));
+    assert!(is_public_routable_ip("1.1.1.1".parse().unwrap()));
+    assert!(is_public_routable_ip(
+        "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+    ));
+
+    for non_public in [
+        "0.0.0.0",
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+        "fd00::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "2001:db8::1",
+        "2001:0000::1",
+        "2001:0002::1",
+        "2002:7f00:0001::1",
+    ] {
+        assert!(
+            !is_public_routable_ip(non_public.parse().unwrap()),
+            "must reject non-public IP {non_public}"
+        );
+    }
+}
+
+#[test]
+fn cli_usage_and_invalid_policy_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_alembic-egress-proxy");
+    let help = std::process::Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(help.status.success());
+
+    let bad = std::process::Command::new(bin)
+        .args([
+            "--policy",
+            "/nonexistent/policy.json",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .expect("run invalid policy");
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn cl0_connection_header_preserves_content_length_and_response_parity() {
+    let upstream_port = spawn_mock_upstream(|req, stream| {
+        if req.starts_with("POST /cl0 ") {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req}",
+                req.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        } else if req.starts_with("GET /info ") {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        } else if req.starts_with("GET /conflict ") {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            );
+        } else if req.starts_with("GET /huge ") {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                MAX_RESP_BYTES + 1
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        } else if req.starts_with("GET /empty204 ") {
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\nignored");
+        } else if req.starts_with("GET /notmod304 ") {
+            let _ = stream.write_all(b"HTTP/1.1 304 Not Modified\r\n\r\nignored");
+        }
+    });
+
+    let mut cfg = ProxyConfig::new(base_policy(upstream_port));
+    cfg.allow_private_ips_for_test = true;
+    let (_, resolver) = counting_resolver(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    let proxy = spawn_proxy(cfg.clone(), Arc::clone(&resolver));
+
+    // CL.0 smuggling attempt: Connection: content-length must NOT strip Content-Length or Host.
+    let cl0_req = format!(
+        "POST http://allowed.example:{upstream_port}/cl0 HTTP/1.1\r\nHost: allowed.example:{upstream_port}\r\nConnection: content-length, host, X-Drop\r\nX-Drop: secret\r\nContent-Length: 12\r\n\r\nalembic-body"
+    );
+    let (st, resp) = send_raw(proxy, cl0_req.as_bytes());
+    assert_eq!(st, 200, "CL.0 regression request failed: {resp}");
+    assert!(
+        resp.contains("Content-Length: 12\r\n"),
+        "Content-Length was stripped via Connection header (CL.0 smuggling!): {resp}"
+    );
+    assert!(
+        resp.contains(&format!("Host: allowed.example:{upstream_port}\r\n")),
+        "Host was stripped via Connection header: {resp}"
+    );
+    assert!(
+        !resp.contains("X-Drop"),
+        "non-framing hop-by-hop header should still be stripped: {resp}"
+    );
+    assert!(resp.ends_with("alembic-body"), "body missing: {resp}");
+
+    // Upstream response parity checks: <200, CL+TE conflict, >MAX_RESP_BYTES -> 502.
+    for (label, path) in [
+        ("1xx status", "/info"),
+        ("CL+TE conflict", "/conflict"),
+        ("oversized Content-Length", "/huge"),
+    ] {
+        let req = format!(
+            "GET http://allowed.example:{upstream_port}{path} HTTP/1.1\r\nHost: allowed.example:{upstream_port}\r\n\r\n"
+        );
+        let (st, resp) = send_raw(proxy, req.as_bytes());
+        assert_eq!(
+            st, 502,
+            "upstream {label} must return 502, got {st}: {resp}"
+        );
+    }
+
+    // 204 / 304 must skip body relay cleanly.
+    for (path, expected) in [("/empty204", 204u16), ("/notmod304", 304u16)] {
+        let req = format!(
+            "GET http://allowed.example:{upstream_port}{path} HTTP/1.1\r\nHost: allowed.example:{upstream_port}\r\n\r\n"
+        );
+        let (st, resp) = send_raw(proxy, req.as_bytes());
+        assert_eq!(st, expected, "expected {expected} for {path}, got: {resp}");
+        assert!(
+            resp.ends_with("\r\n\r\n"),
+            "{expected} must not relay body bytes: {resp}"
+        );
+    }
+
+    // Verify serve_unix_listener_until exits promptly on shutdown signal.
+    let sock_path = std::env::temp_dir().join(format!(
+        "alembic-egress-shutdown-{}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind unix listener");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let srv = Arc::new(ProxyServer::new(cfg, resolver));
+    let flag = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        let _ = serve_unix_listener_until(listener, srv, flag);
+    });
+    shutdown.store(true, Ordering::Release);
+    handle.join().expect("listener thread must exit cleanly");
+    let _ = std::fs::remove_file(&sock_path);
+}

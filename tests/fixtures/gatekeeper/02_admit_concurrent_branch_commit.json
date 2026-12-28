@@ -1,0 +1,36 @@
+{
+  "volumes": [
+    {
+      "id": "app-repo",
+      "mode": "branchable",
+      "sensitivity": "public",
+      "integrity": "trusted"
+    }
+  ],
+  "secrets": [],
+  "services": [],
+  "pipes": [],
+  "active_leases": [
+    {
+      "volume_id": "app-repo",
+      "holder": "ws-peer",
+      "kind": "branch",
+      "branch_id": "feat-a"
+    }
+  ],
+  "allowed_restricted_tainted_policies": [],
+  "workspace": {
+    "id": "ws-refactor",
+    "integrity": "untrusted",
+    "egress": { "kind": "none" },
+    "mounts": [
+      {
+        "volume_id": "app-repo",
+        "intent": "branch_commit",
+        "branch_id": "feat-b"
+      }
+    ],
+    "secrets": []
+  },
+  "now_epoch_s": 1700000000
+}

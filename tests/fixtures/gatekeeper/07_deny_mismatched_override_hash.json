@@ -1,0 +1,37 @@
+{
+  "volumes": [
+    {
+      "id": "prod-config",
+      "mode": "branchable",
+      "sensitivity": "sensitive",
+      "integrity": "trusted"
+    }
+  ],
+  "secrets": [
+    { "id": "deploy-token" }
+  ],
+  "services": [],
+  "pipes": [],
+  "active_leases": [],
+  "allowed_restricted_tainted_policies": [],
+  "workspace": {
+    "id": "ws-incident-hotfix",
+    "integrity": "untrusted",
+    "egress": { "kind": "unrestricted" },
+    "mounts": [
+      {
+        "volume_id": "prod-config",
+        "intent": "ro"
+      }
+    ],
+    "secrets": ["deploy-token"]
+  },
+  "now_epoch_s": 1700000000,
+  "override_grant": {
+    "spec_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "target_egress": { "kind": "unrestricted" },
+    "expires_at": 1700000600,
+    "reason": "Tampered spec after override approval",
+    "principal": "adrian@local-tty"
+  }
+}

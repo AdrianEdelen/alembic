@@ -1,0 +1,36 @@
+[package]
+name = "alembic-verify"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Off-TCB verification, differential fuzzing, and appliance QEMU selftest harnesses for Alembic"
+
+[lib]
+name = "alembic_verify"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alembic-verify"
+path = "src/bin/alembic-verify.rs"
+
+[[bin]]
+name = "alembic-fuzz-diff"
+path = "src/bin/alembic-fuzz-diff.rs"
+
+[[bin]]
+name = "alembic-appliance-selftest"
+path = "src/bin/alembic-appliance-selftest.rs"
+
+[dependencies]
+alembic = { path = "../alembic", features = ["test-hooks"] }
+alembic-ab-boot = { path = "../ab-boot" }
+alembic-control-api = { path = "../control-api" }
+alembic-egress-proxy = { path = "../egress-proxy", features = ["test-hooks"] }
+alembic-gatekeeper = { path = "../gatekeeper" }
+alembic-ingress-proxy = { path = "../ingress-proxy" }
+alembic-oci-fetcher = { path = "../oci-fetcher", features = ["test-hooks"] }
+alembic-secret-broker = { path = "../secret-broker" }
+alembic-vmm = { path = "../vmm" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+state-btrfs = { path = "../state-btrfs" }

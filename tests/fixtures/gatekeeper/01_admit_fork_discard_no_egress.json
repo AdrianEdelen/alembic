@@ -1,0 +1,45 @@
+{
+  "volumes": [
+    {
+      "id": "pg-data",
+      "mode": "exclusive",
+      "sensitivity": "sensitive",
+      "integrity": "trusted"
+    }
+  ],
+  "secrets": [
+    { "id": "db-ro-token" }
+  ],
+  "services": [
+    {
+      "id": "postgres",
+      "integrity": "trusted",
+      "has_ingress": false,
+      "egress": { "kind": "none" },
+      "mounts": [],
+      "secrets": []
+    }
+  ],
+  "pipes": [],
+  "active_leases": [
+    {
+      "volume_id": "pg-data",
+      "holder": "postgres",
+      "kind": "permanent"
+    }
+  ],
+  "allowed_restricted_tainted_policies": [],
+  "workspace": {
+    "id": "ws-ai-dryrun",
+    "integrity": "untrusted",
+    "egress": { "kind": "none" },
+    "mounts": [
+      {
+        "volume_id": "pg-data",
+        "intent": "fork_discard"
+      }
+    ],
+    "secrets": ["db-ro-token"]
+  },
+  "now_epoch_s": 1700000000
+}

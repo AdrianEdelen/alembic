@@ -1,0 +1,20 @@
+[package]
+name = "alembic"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Unified Layer 1 supervisor and Stage 1 vertical-slice CLI for Alembic"
+
+[features]
+test-hooks = ["alembic-egress-proxy/test-hooks"]
+
+[dependencies]
+alembic-egress-proxy = { path = "../egress-proxy" }
+alembic-gatekeeper = { path = "../gatekeeper" }
+alembic-secret-broker = { path = "../secret-broker" }
+alembic-vmm = { path = "../vmm" }
+serde_json = "1.0"
+state-btrfs = { path = "../state-btrfs" }
+
+[dev-dependencies]
+alembic-egress-proxy = { path = "../egress-proxy", features = ["test-hooks"] }
