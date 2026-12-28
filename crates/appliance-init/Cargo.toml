@@ -1,8 +1,9 @@
 [package]
 name = "alembic-appliance-init"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
 description = "Pure-Rust PID 1 init for the Alembic Linux+KVM appliance"
 
 [[bin]]

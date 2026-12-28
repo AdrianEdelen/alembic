@@ -1,8 +1,9 @@
 [package]
 name = "alembic-secret-broker"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
 description = "Alembic Stage 2 RAM-only Secret Broker (ChaCha20-Poly1305 AEAD vault + scoped injection)"
 
 [lib]

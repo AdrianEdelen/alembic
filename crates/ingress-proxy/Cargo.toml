@@ -1,8 +1,9 @@
 [package]
 name = "alembic-ingress-proxy"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
 
 [lib]
 name = "alembic_ingress_proxy"

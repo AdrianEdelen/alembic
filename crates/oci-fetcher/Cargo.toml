@@ -1,8 +1,9 @@
 [package]
 name = "alembic-oci-fetcher"
-version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
 description = "Isolated upstream OCI v2 image fetcher, safe ustar unpacker, and Fetcher Box host orchestrator for Alembic"
 
 [lib]

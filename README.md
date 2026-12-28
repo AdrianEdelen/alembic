@@ -63,3 +63,7 @@ nix run .#alembicctl -- --help
 - [`DESIGN.md`](./DESIGN.md) — Architecture, primitives, trust boundaries, formal scope, and known gaps
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Contributor workflow and verification rules
 - [`SECURITY.md`](./SECURITY.md) — Vulnerability reporting and prototype threat-model boundaries
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0 or later](./LICENSE) (`AGPL-3.0-or-later`).

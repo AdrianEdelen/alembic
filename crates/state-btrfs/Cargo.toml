@@ -1,7 +1,9 @@
 [package]
 name = "state-btrfs"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
 description = "Alembic Stage 1 Btrfs CoW State Manager"
 
 [[bin]]
