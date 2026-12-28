@@ -9,10 +9,13 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
 use std::time::Duration;
 
+use alembic_egress_proxy::build_tls_client_config;
+use flate2::read::GzDecoder;
+use http::StatusCode;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
 
 use crate::tar::{TarLimits, UnpackStats, unpack_oci_tar_with_limits};
@@ -49,6 +52,7 @@ pub struct ImageRef {
     pub registry_port: u16,
     pub repo: String,
     pub reference: String,
+    pub use_https: bool,
 }
 
 impl ImageRef {
@@ -64,13 +68,23 @@ impl ImageRef {
             )));
         }
 
-        let Some((registry_part, repo_and_ref)) = trimmed.split_once('/') else {
+        let (explicit_https, without_scheme, default_port) =
+            if let Some(after) = trimmed.strip_prefix("https://") {
+                (true, after, 443u16)
+            } else if let Some(after) = trimmed.strip_prefix("http://") {
+                (false, after, 80u16)
+            } else {
+                (false, trimmed, 80u16)
+            };
+
+        let Some((registry_part, repo_and_ref)) = without_scheme.split_once('/') else {
             return Err(OciError::InvalidRef(format!(
                 "image ref {raw:?} must include explicit <registry>/<repo>:<tag>"
             )));
         };
 
-        let (registry_host, registry_port) = parse_host_port(registry_part, 80)?;
+        let (registry_host, registry_port) = parse_host_port(registry_part, default_port)?;
+        let use_https = explicit_https || registry_port == 443;
         if registry_host.is_empty() {
             return Err(OciError::InvalidRef(format!(
                 "empty registry host in image ref {raw:?}"
@@ -119,11 +133,13 @@ impl ImageRef {
             registry_port,
             repo: repo.to_string(),
             reference: reference.to_string(),
+            use_https,
         })
     }
 
     pub fn authority(&self) -> String {
-        if self.registry_port == 80 {
+        let default_port = if self.use_https { 443 } else { 80 };
+        if self.registry_port == default_port {
             self.registry_host.clone()
         } else {
             format!("{}:{}", self.registry_host, self.registry_port)
@@ -199,6 +215,8 @@ pub struct FetchOptions {
     pub allow_direct: bool,
     /// Optional argv override if the OCI image omits both `Entrypoint` and `Cmd`.
     pub argv_override: Option<Vec<String>>,
+    /// Optional additional trusted CA bundle (PEM) for deterministic offline HTTPS tests.
+    pub extra_ca_pem: Option<Vec<u8>>,
     pub timeout: Duration,
     pub limits: TarLimits,
 }
@@ -209,6 +227,7 @@ impl Default for FetchOptions {
             proxy_url: None,
             allow_direct: false,
             argv_override: None,
+            extra_ca_pem: None,
             timeout: DEFAULT_HTTP_TIMEOUT,
             limits: TarLimits::default(),
         }
@@ -216,15 +235,21 @@ impl Default for FetchOptions {
 }
 
 impl FetchOptions {
-    /// Reads `HTTP_PROXY` / `http_proxy` from the process environment (set by `alembic-guest-shim`).
+    /// Reads `HTTPS_PROXY` / `HTTP_PROXY` and optional `ALEMBIC_EXTRA_CA_CERT` from env.
     pub fn from_env() -> Self {
-        let proxy_url = std::env::var("HTTP_PROXY")
+        let proxy_url = std::env::var("HTTPS_PROXY")
             .ok()
+            .or_else(|| std::env::var("https_proxy").ok())
+            .or_else(|| std::env::var("HTTP_PROXY").ok())
             .or_else(|| std::env::var("http_proxy").ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let extra_ca_pem = std::env::var_os("ALEMBIC_EXTRA_CA_CERT")
+            .and_then(|p| fs::read(p).ok())
+            .filter(|b| !b.is_empty());
         Self {
             proxy_url,
+            extra_ca_pem,
             ..Self::default()
         }
     }
@@ -520,74 +545,21 @@ fn unpack_gzip_tar_layer(
     rootfs_dir: &Path,
     limits: TarLimits,
 ) -> Result<UnpackStats, OciError> {
-    let mut child = spawn_gunzip_process()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| OciError::Io(io::Error::other("gunzip stdin unavailable")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| OciError::Io(io::Error::other("gunzip stdout unavailable")))?;
-
-    let unpack_res = thread::scope(|scope| {
-        let writer = scope.spawn(move || {
-            let res = stdin.write_all(gzip_bytes);
-            drop(stdin);
-            res
-        });
-        let unpack = unpack_oci_tar_with_limits(stdout, rootfs_dir, limits);
-        let write_res = writer
-            .join()
-            .map_err(|_| OciError::Io(io::Error::other("gunzip writer thread panicked")))?;
-        // Only treat writer BrokenPipe as secondary if unpack already failed.
-        if unpack.is_ok() {
-            write_res?;
-        }
-        unpack
-    });
-
-    let status = child.wait()?;
-    let stats = unpack_res?;
-    if !status.success() {
-        return Err(OciError::Tar(format!(
-            "gzip decompression exited with {status}"
-        )));
-    }
-    Ok(stats)
+    let decoder = GzDecoder::new(io::Cursor::new(gzip_bytes));
+    unpack_oci_tar_with_limits(decoder, rootfs_dir, limits)
 }
 
-fn spawn_gunzip_process() -> Result<std::process::Child, OciError> {
-    match Command::new("gzip")
-        .arg("-dc")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => Ok(child),
-        Err(e) if e.kind() == ErrorKind::NotFound => Command::new("busybox")
-            .args(["gunzip", "-c"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e2| {
-                OciError::Io(io::Error::other(format!(
-                    "neither gzip nor busybox gunzip available for +gzip OCI layer: {e2}"
-                )))
-            }),
-        Err(e) => Err(OciError::Io(e)),
-    }
-}
-
-// --- Minimal HTTP/1.1 Transport (Proxy or Direct) ---
+// --- Audited HTTP/1.1 + HTTPS Transport (`httparse` + `http` + `rustls`) ---
 
 struct HttpTransport {
     connect_host: String,
     connect_port: u16,
+    target_host: String,
+    target_port: u16,
     target_authority: String,
     use_proxy_form: bool,
+    use_https: bool,
+    extra_ca_pem: Option<Vec<u8>>,
     timeout: Duration,
 }
 
@@ -599,16 +571,24 @@ impl HttpTransport {
             Ok(Self {
                 connect_host: proxy_host,
                 connect_port: proxy_port,
+                target_host: image_ref.registry_host.clone(),
+                target_port: image_ref.registry_port,
                 target_authority,
                 use_proxy_form: true,
+                use_https: image_ref.use_https,
+                extra_ca_pem: options.extra_ca_pem.clone(),
                 timeout: options.timeout,
             })
         } else if options.allow_direct {
             Ok(Self {
                 connect_host: image_ref.registry_host.clone(),
                 connect_port: image_ref.registry_port,
+                target_host: image_ref.registry_host.clone(),
+                target_port: image_ref.registry_port,
                 target_authority,
                 use_proxy_form: false,
+                use_https: image_ref.use_https,
+                extra_ca_pem: options.extra_ca_pem.clone(),
                 timeout: options.timeout,
             })
         } else {
@@ -633,7 +613,53 @@ impl HttpTransport {
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
 
-        let request_target = if self.use_proxy_form {
+        if self.use_https {
+            if self.use_proxy_form {
+                let connect_req = format!(
+                    "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
+                    self.target_host, self.target_port, self.target_host, self.target_port
+                );
+                stream.write_all(connect_req.as_bytes())?;
+                stream.flush()?;
+                let (head, _) = read_response_head(&mut stream)?;
+                let (status, status_line, _, _) = parse_response_head(&head)?;
+                if status != StatusCode::OK {
+                    return Err(OciError::Http {
+                        status: status.as_u16(),
+                        message: format!("proxy CONNECT failed: {status_line}"),
+                    });
+                }
+            }
+            let tls_cfg = build_tls_client_config(self.extra_ca_pem.as_deref())?;
+            let server_name = ServerName::try_from(self.target_host.clone()).map_err(|_| {
+                OciError::InvalidRef(format!("invalid TLS SNI {:?}", self.target_host))
+            })?;
+            let conn = ClientConnection::new(tls_cfg, server_name).map_err(|e| OciError::Http {
+                status: 0,
+                message: format!("TLS init failed: {e}"),
+            })?;
+            let mut tls_stream = StreamOwned::new(conn, stream);
+            self.send_get(&mut tls_stream, path, accept, false, max_body_bytes)
+        } else {
+            self.send_get(
+                &mut stream,
+                path,
+                accept,
+                self.use_proxy_form,
+                max_body_bytes,
+            )
+        }
+    }
+
+    fn send_get<S: Read + Write>(
+        &self,
+        stream: &mut S,
+        path: &str,
+        accept: Option<&str>,
+        absolute_form: bool,
+        max_body_bytes: u64,
+    ) -> Result<Vec<u8>, OciError> {
+        let request_target = if absolute_form {
             format!("http://{}{path}", self.target_authority)
         } else {
             path.to_string()
@@ -651,7 +677,7 @@ impl HttpTransport {
         stream.write_all(req.as_bytes())?;
         stream.flush()?;
 
-        read_http_response(&mut stream, max_body_bytes)
+        read_http_response(stream, max_body_bytes)
     }
 }
 
@@ -698,14 +724,13 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
     }
 }
 
-fn read_http_response<R: Read>(reader: &mut R, max_body_bytes: u64) -> Result<Vec<u8>, OciError> {
+fn read_response_head<R: Read>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>), OciError> {
     let mut head = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
-    let leftover = loop {
+    loop {
         if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
             let tail = head.split_off(pos + 4);
-            head.truncate(pos);
-            break tail;
+            return Ok((head, tail));
         }
         if head.len() >= MAX_HTTP_HEADER_BYTES {
             return Err(OciError::Http {
@@ -725,51 +750,78 @@ fn read_http_response<R: Read>(reader: &mut R, max_body_bytes: u64) -> Result<Ve
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(OciError::Io(e)),
         }
-    };
+    }
+}
 
-    let head_str = std::str::from_utf8(&head).map_err(|_| OciError::Http {
+fn parse_response_head(head: &[u8]) -> Result<(StatusCode, String, Option<u64>, bool), OciError> {
+    let mut hdr_buf = [httparse::EMPTY_HEADER; 128];
+    let mut resp = httparse::Response::new(&mut hdr_buf);
+    let parsed_len = match resp.parse(head).map_err(|e| OciError::Http {
         status: 0,
-        message: "non-UTF-8 HTTP response headers".to_string(),
-    })?;
-    let mut lines = head_str.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| OciError::Http {
-        status: 0,
-        message: "empty HTTP response".to_string(),
-    })?;
-    let status = status_line
-        .split(' ')
-        .nth(1)
-        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| OciError::Http {
+        message: format!("malformed HTTP response: {e}"),
+    })? {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => {
+            return Err(OciError::Http {
+                status: 0,
+                message: "incomplete HTTP response headers".to_string(),
+            });
+        }
+    };
+    if parsed_len != head.len() {
+        return Err(OciError::Http {
             status: 0,
-            message: format!("malformed HTTP status line {status_line:?}"),
-        })?;
+            message: "trailing bytes in HTTP response head".to_string(),
+        });
+    }
+    let version = resp.version.unwrap_or(1);
+    let raw_code = resp.code.ok_or_else(|| OciError::Http {
+        status: 0,
+        message: "missing HTTP status code".to_string(),
+    })?;
+    let status = StatusCode::from_u16(raw_code).map_err(|_| OciError::Http {
+        status: 0,
+        message: format!("invalid HTTP status code {raw_code}"),
+    })?;
+    let reason = resp
+        .reason
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or(""));
+    let status_line = format!("HTTP/1.{version} {} {reason}", status.as_u16());
 
     let mut content_length: Option<u64> = None;
     let mut is_chunked = false;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            let val = val.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                if content_length.is_some() {
-                    return Err(OciError::Http {
-                        status,
-                        message: "duplicate Content-Length header".to_string(),
-                    });
-                }
-                let cl = val.parse::<u64>().map_err(|_| OciError::Http {
-                    status,
-                    message: format!("invalid Content-Length {val:?}"),
-                })?;
-                content_length = Some(cl);
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
+    for h in resp.headers {
+        let val = std::str::from_utf8(h.value)
+            .map_err(|_| OciError::Http {
+                status: status.as_u16(),
+                message: "non-UTF-8 HTTP response header value".to_string(),
+            })?
+            .trim();
+        if h.name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(OciError::Http {
+                    status: status.as_u16(),
+                    message: "duplicate Content-Length header".to_string(),
+                });
             }
+            let cl = val.parse::<u64>().map_err(|_| OciError::Http {
+                status: status.as_u16(),
+                message: format!("invalid Content-Length {val:?}"),
+            })?;
+            content_length = Some(cl);
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding")
+            && val.to_ascii_lowercase().contains("chunked")
+        {
+            is_chunked = true;
         }
     }
+    Ok((status, status_line, content_length, is_chunked))
+}
+
+fn read_http_response<R: Read>(reader: &mut R, max_body_bytes: u64) -> Result<Vec<u8>, OciError> {
+    let (head, leftover) = read_response_head(reader)?;
+    let (status_code, status_line, content_length, is_chunked) = parse_response_head(&head)?;
+    let status = status_code.as_u16();
 
     if status != 200 {
         let preview = String::from_utf8_lossy(&leftover[..leftover.len().min(256)]).into_owned();

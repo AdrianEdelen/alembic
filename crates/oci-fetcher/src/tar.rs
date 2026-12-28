@@ -16,6 +16,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
+use tar::{Archive, EntryType};
+
 use crate::OciError;
 
 #[cfg(target_arch = "aarch64")]
@@ -23,8 +25,8 @@ const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(not(target_arch = "aarch64"))]
 const O_NOFOLLOW: i32 = 0o400000;
 
+#[cfg(any(test, feature = "test-hooks"))]
 const BLOCK_SIZE: usize = 512;
-const MAX_EXTENDED_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_SYMLINK_EXPANSIONS: usize = 40;
 const MAX_SYMLINK_QUEUE: usize = 4096;
 const WHITEOUT_PREFIX: &str = ".wh.";
@@ -81,91 +83,37 @@ pub fn unpack_oci_tar<R: Read>(reader: R, dest_rootfs: &Path) -> Result<UnpackSt
     unpack_oci_tar_with_limits(reader, dest_rootfs, TarLimits::default())
 }
 
-/// Unpack a POSIX `ustar` tar stream safely into `dest_rootfs` with explicit security limits.
+/// Unpack an OCI tar stream safely into `dest_rootfs` via `tar::Archive` with explicit limits.
 pub fn unpack_oci_tar_with_limits<R: Read>(
-    mut reader: R,
+    reader: R,
     dest_rootfs: &Path,
     limits: TarLimits,
 ) -> Result<UnpackStats, OciError> {
     ensure_dest_root(dest_rootfs)?;
 
+    let mut archive = Archive::new(reader);
+    let entries = archive
+        .entries()
+        .map_err(|e| OciError::Tar(format!("failed reading tar stream: {e}")))?;
+
     let mut stats = UnpackStats::default();
-    let mut header = [0u8; BLOCK_SIZE];
-    let mut consecutive_zeros = 0u8;
+    for entry_res in entries {
+        let mut entry =
+            entry_res.map_err(|e| OciError::Tar(format!("malformed tar entry: {e}")))?;
 
-    let mut global_pax = PaxOverrides::default();
-    let mut next_pax = PaxOverrides::default();
-    let mut gnu_long_name: Option<String> = None;
-    let mut gnu_long_link: Option<String> = None;
+        let raw_path_bytes = entry.path_bytes();
+        let raw_path = std::str::from_utf8(&raw_path_bytes)
+            .map_err(|_| OciError::Tar("non-UTF-8 tar member path".to_string()))?
+            .to_string();
 
-    loop {
-        match read_block(&mut reader, &mut header)? {
-            ReadBlock::Eof => break,
-            ReadBlock::Zero => {
-                consecutive_zeros += 1;
-                if consecutive_zeros >= 2 {
-                    break;
-                }
-                continue;
-            }
-            ReadBlock::Data => {
-                consecutive_zeros = 0;
-            }
-        }
-
-        verify_checksum(&header)?;
-
-        let typeflag = header[156];
-        let mode = parse_octal(&header[100..108])? as u32;
-        let raw_size = parse_size(&header[124..136])?;
-
-        // Handle GNU LongName ('L'), GNU LongLink ('K'), PAX extended ('x'), and global PAX ('g').
-        match typeflag {
-            b'L' => {
-                let text = read_bounded_meta_string(&mut reader, raw_size, "GNU LongName")?;
-                gnu_long_name = Some(text);
-                continue;
-            }
-            b'K' => {
-                let text = read_bounded_meta_string(&mut reader, raw_size, "GNU LongLink")?;
-                gnu_long_link = Some(text);
-                continue;
-            }
-            b'x' => {
-                let raw = read_bounded_meta_bytes(&mut reader, raw_size, "PAX extended header")?;
-                parse_pax_records(&raw, &mut next_pax)?;
-                continue;
-            }
-            b'g' => {
-                let raw = read_bounded_meta_bytes(&mut reader, raw_size, "PAX global header")?;
-                parse_pax_records(&raw, &mut global_pax)?;
-                continue;
-            }
-            _ => {}
-        }
-
-        let size = next_pax.size.or(global_pax.size).unwrap_or(raw_size);
-
-        let raw_path = if let Some(p) = next_pax.path.take() {
-            p
-        } else if let Some(p) = gnu_long_name.take() {
-            p
-        } else if let Some(p) = global_pax.path.clone() {
-            p
-        } else {
-            extract_ustar_path(&header)?
-        };
-
-        let raw_link = if let Some(l) = next_pax.linkpath.take() {
-            l
-        } else if let Some(l) = gnu_long_link.take() {
-            l
-        } else if let Some(l) = global_pax.linkpath.clone() {
-            l
-        } else {
-            extract_header_str(&header[157..257], "linkname")?
-        };
-        next_pax = PaxOverrides::default();
+        let header = entry.header();
+        let entry_type = header.entry_type();
+        let mode = header
+            .mode()
+            .map_err(|e| OciError::Tar(format!("invalid mode for {raw_path:?}: {e}")))?;
+        let size = header
+            .entry_size()
+            .map_err(|e| OciError::Tar(format!("invalid size for {raw_path:?}: {e}")))?;
 
         // Fail closed on setuid/setgid bits on every tar entry.
         if mode & 0o6000 != 0 {
@@ -174,33 +122,35 @@ pub fn unpack_oci_tar_with_limits<R: Read>(
             )));
         }
 
-        // Reject hostile special member types explicitly before touching the filesystem.
-        match typeflag {
-            b'0' | b'\0' | b'1' | b'2' | b'5' => {}
-            b'3' => {
+        match entry_type {
+            EntryType::Regular
+            | EntryType::Continuous
+            | EntryType::Link
+            | EntryType::Symlink
+            | EntryType::Directory => {}
+            EntryType::Char => {
                 return Err(OciError::Tar(format!(
                     "refusing character device entry {raw_path:?}"
                 )));
             }
-            b'4' => {
+            EntryType::Block => {
                 return Err(OciError::Tar(format!(
                     "refusing block device entry {raw_path:?}"
                 )));
             }
-            b'6' => {
+            EntryType::Fifo => {
                 return Err(OciError::Tar(format!("refusing FIFO entry {raw_path:?}")));
             }
             other => {
                 return Err(OciError::Tar(format!(
-                    "refusing unsupported tar typeflag 0x{other:02x} for {raw_path:?}"
+                    "refusing unsupported tar entry type {other:?} for {raw_path:?}"
                 )));
             }
         }
 
-        let is_dir = typeflag == b'5';
+        let is_dir = entry_type == EntryType::Directory;
         let components = validate_member_path(&raw_path, is_dir, limits.max_depth)?;
         if components.is_empty() {
-            // Root directory entry (`.` or `./`).
             if size > 0 {
                 return Err(OciError::Tar(format!(
                     "root directory entry {raw_path:?} must have zero payload size"
@@ -224,13 +174,10 @@ pub fn unpack_oci_tar_with_limits<R: Read>(
 
         // Handle OCI whiteouts (`.wh..wh..opq` and `.wh.<name>`).
         if leaf == WHITEOUT_OPAQUE || leaf.starts_with(WHITEOUT_PREFIX) {
-            if !matches!(typeflag, b'0' | b'\0') {
+            if !matches!(entry_type, EntryType::Regular | EntryType::Continuous) {
                 return Err(OciError::Tar(format!(
                     "OCI whiteout entry {raw_path:?} must be a regular file"
                 )));
-            }
-            if size > 0 {
-                skip_padded_payload(&mut reader, size)?;
             }
             let parent_dir = ensure_parent_dirs(dest_rootfs, parent_components)?;
             if leaf == WHITEOUT_OPAQUE {
@@ -255,11 +202,18 @@ pub fn unpack_oci_tar_with_limits<R: Read>(
             continue;
         }
 
+        let raw_link = match entry.link_name_bytes() {
+            Some(bytes) => std::str::from_utf8(&bytes)
+                .map_err(|_| OciError::Tar(format!("non-UTF-8 link target for {raw_path:?}")))?
+                .to_string(),
+            None => String::new(),
+        };
+
         let parent_dir = ensure_parent_dirs(dest_rootfs, parent_components)?;
         let full_path = parent_dir.join(leaf);
 
-        match typeflag {
-            b'5' => {
+        match entry_type {
+            EntryType::Directory => {
                 if size > 0 {
                     return Err(OciError::Tar(format!(
                         "directory entry {raw_path:?} has non-zero size {size}"
@@ -268,7 +222,7 @@ pub fn unpack_oci_tar_with_limits<R: Read>(
                 create_safe_dir(&full_path, mode)?;
                 stats.dirs += 1;
             }
-            b'0' | b'\0' => {
+            EntryType::Regular | EntryType::Continuous => {
                 let next_bytes = stats.bytes.checked_add(size).ok_or_else(|| {
                     OciError::Tar("tar unpacked byte counter overflowed".to_string())
                 })?;
@@ -278,11 +232,11 @@ pub fn unpack_oci_tar_with_limits<R: Read>(
                         limits.max_bytes
                     )));
                 }
-                write_safe_regular_file(&mut reader, &full_path, size, mode)?;
+                write_safe_regular_file(&mut entry, &full_path, size, mode)?;
                 stats.files += 1;
                 stats.bytes = next_bytes;
             }
-            b'2' => {
+            EntryType::Symlink => {
                 if size > 0 {
                     return Err(OciError::Tar(format!(
                         "symlink entry {raw_path:?} has non-zero size {size}"
@@ -293,7 +247,7 @@ pub fn unpack_oci_tar_with_limits<R: Read>(
                 symlink(&raw_link, &full_path)?;
                 stats.symlinks += 1;
             }
-            b'1' => {
+            EntryType::Link => {
                 if size > 0 {
                     return Err(OciError::Tar(format!(
                         "hardlink entry {raw_path:?} has non-zero size {size}"
@@ -310,7 +264,7 @@ pub fn unpack_oci_tar_with_limits<R: Read>(
                 fs::hard_link(&target_full, &full_path)?;
                 stats.hardlinks += 1;
             }
-            _ => unreachable!("typeflag validated above"),
+            _ => unreachable!("entry_type validated above"),
         }
     }
 
@@ -319,197 +273,6 @@ pub fn unpack_oci_tar_with_limits<R: Read>(
     }
 
     Ok(stats)
-}
-
-#[derive(Default)]
-struct PaxOverrides {
-    path: Option<String>,
-    linkpath: Option<String>,
-    size: Option<u64>,
-}
-
-enum ReadBlock {
-    Eof,
-    Zero,
-    Data,
-}
-
-fn read_block<R: Read>(reader: &mut R, buf: &mut [u8; BLOCK_SIZE]) -> Result<ReadBlock, OciError> {
-    let mut read = 0;
-    while read < BLOCK_SIZE {
-        match reader.read(&mut buf[read..]) {
-            Ok(0) if read == 0 => return Ok(ReadBlock::Eof),
-            Ok(0) => {
-                return Err(OciError::Tar(
-                    "unexpected EOF inside 512-byte tar header block".to_string(),
-                ));
-            }
-            Ok(n) => read += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(OciError::Io(e)),
-        }
-    }
-    if buf.iter().all(|&b| b == 0) {
-        Ok(ReadBlock::Zero)
-    } else {
-        Ok(ReadBlock::Data)
-    }
-}
-
-fn verify_checksum(header: &[u8; BLOCK_SIZE]) -> Result<(), OciError> {
-    let expected = parse_octal(&header[148..156])?;
-    let mut unsigned_sum: u64 = 0;
-    for (idx, &b) in header.iter().enumerate() {
-        let val = if (148..156).contains(&idx) { b' ' } else { b };
-        unsigned_sum += u64::from(val);
-    }
-    if unsigned_sum != expected {
-        return Err(OciError::Tar(format!(
-            "tar header checksum mismatch: expected {expected}, computed {unsigned_sum}"
-        )));
-    }
-    Ok(())
-}
-
-fn parse_octal(field: &[u8]) -> Result<u64, OciError> {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    let text = std::str::from_utf8(&field[..end])
-        .map_err(|_| OciError::Tar("non-UTF-8 octal header field".to_string()))?
-        .trim_matches([' ', '\t', '\0']);
-    if text.is_empty() {
-        return Ok(0);
-    }
-    u64::from_str_radix(text, 8).map_err(|_| OciError::Tar(format!("invalid octal field {text:?}")))
-}
-
-fn parse_size(field: &[u8]) -> Result<u64, OciError> {
-    // Support GNU base-256 positive integer encoding when high bit is set.
-    if !field.is_empty() && (field[0] & 0x80) != 0 {
-        let mut val: u64 = u64::from(field[0] & 0x7f);
-        for &b in &field[1..] {
-            val = val
-                .checked_shl(8)
-                .ok_or_else(|| OciError::Tar("base-256 tar size overflow".to_string()))?
-                | u64::from(b);
-        }
-        return Ok(val);
-    }
-    parse_octal(field)
-}
-
-fn extract_header_str(field: &[u8], label: &str) -> Result<String, OciError> {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    let slice = &field[..end];
-    if slice.contains(&0) {
-        return Err(OciError::Tar(format!("NUL byte in tar {label}")));
-    }
-    let s =
-        std::str::from_utf8(slice).map_err(|_| OciError::Tar(format!("non-UTF-8 tar {label}")))?;
-    Ok(s.to_string())
-}
-
-fn extract_ustar_path(header: &[u8; BLOCK_SIZE]) -> Result<String, OciError> {
-    let name = extract_header_str(&header[0..100], "name")?;
-    let is_ustar = &header[257..262] == b"ustar";
-    let prefix = if is_ustar {
-        extract_header_str(&header[345..500], "prefix")?
-    } else {
-        String::new()
-    };
-    if prefix.is_empty() {
-        Ok(name)
-    } else {
-        Ok(format!("{prefix}/{name}"))
-    }
-}
-
-fn read_bounded_meta_bytes<R: Read>(
-    reader: &mut R,
-    size: u64,
-    label: &str,
-) -> Result<Vec<u8>, OciError> {
-    if size > MAX_EXTENDED_HEADER_BYTES {
-        return Err(OciError::Tar(format!(
-            "{label} exceeds {MAX_EXTENDED_HEADER_BYTES} bytes ({size})"
-        )));
-    }
-    let mut buf = vec![0u8; size as usize];
-    reader.read_exact(&mut buf)?;
-    skip_padding(reader, size)?;
-    Ok(buf)
-}
-
-fn read_bounded_meta_string<R: Read>(
-    reader: &mut R,
-    size: u64,
-    label: &str,
-) -> Result<String, OciError> {
-    let mut raw = read_bounded_meta_bytes(reader, size, label)?;
-    while raw.last() == Some(&0) {
-        raw.pop();
-    }
-    if raw.contains(&0) {
-        return Err(OciError::Tar(format!("embedded NUL byte in {label}")));
-    }
-    String::from_utf8(raw).map_err(|_| OciError::Tar(format!("non-UTF-8 {label}")))
-}
-
-fn parse_pax_records(raw: &[u8], out: &mut PaxOverrides) -> Result<(), OciError> {
-    let mut pos = 0;
-    while pos < raw.len() {
-        let rest = &raw[pos..];
-        let Some(sp) = rest.iter().position(|&b| b == b' ') else {
-            return Err(OciError::Tar("malformed PAX record length".to_string()));
-        };
-        let len_str = std::str::from_utf8(&rest[..sp])
-            .map_err(|_| OciError::Tar("non-UTF-8 PAX length".to_string()))?;
-        let rec_len: usize = len_str
-            .parse()
-            .map_err(|_| OciError::Tar(format!("invalid PAX record length {len_str:?}")))?;
-        if rec_len <= sp + 1 || pos + rec_len > raw.len() {
-            return Err(OciError::Tar("truncated or invalid PAX record".to_string()));
-        }
-        let body = &rest[sp + 1..rec_len];
-        let body = body.strip_suffix(b"\n").unwrap_or(body);
-        if let Some(eq) = body.iter().position(|&b| b == b'=') {
-            let key = std::str::from_utf8(&body[..eq])
-                .map_err(|_| OciError::Tar("non-UTF-8 PAX key".to_string()))?;
-            let val_bytes = &body[eq + 1..];
-            match key {
-                "path" => {
-                    if val_bytes.contains(&0) {
-                        return Err(OciError::Tar("NUL byte in PAX path".to_string()));
-                    }
-                    out.path = Some(
-                        std::str::from_utf8(val_bytes)
-                            .map_err(|_| OciError::Tar("non-UTF-8 PAX path".to_string()))?
-                            .to_string(),
-                    );
-                }
-                "linkpath" => {
-                    if val_bytes.contains(&0) {
-                        return Err(OciError::Tar("NUL byte in PAX linkpath".to_string()));
-                    }
-                    out.linkpath = Some(
-                        std::str::from_utf8(val_bytes)
-                            .map_err(|_| OciError::Tar("non-UTF-8 PAX linkpath".to_string()))?
-                            .to_string(),
-                    );
-                }
-                "size" => {
-                    let s = std::str::from_utf8(val_bytes)
-                        .map_err(|_| OciError::Tar("non-UTF-8 PAX size".to_string()))?;
-                    out.size = Some(
-                        s.parse::<u64>()
-                            .map_err(|_| OciError::Tar(format!("invalid PAX size {s:?}")))?,
-                    );
-                }
-                _ => {}
-            }
-        }
-        pos += rec_len;
-    }
-    Ok(())
 }
 
 /// Validates and normalizes a tar member path into safe relative path components.
@@ -860,7 +623,6 @@ fn write_safe_regular_file<R: Read>(
     drop(file);
 
     fs::set_permissions(path, fs::Permissions::from_mode(safe_mode))?;
-    skip_padding(reader, size)?;
     Ok(())
 }
 
@@ -937,36 +699,6 @@ fn clear_directory_contents(dir: &Path) -> Result<(), OciError> {
         remove_entry_if_exists(&entry.path())?;
     }
     Ok(())
-}
-
-fn skip_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), OciError> {
-    let rem = (size % BLOCK_SIZE as u64) as usize;
-    if rem == 0 {
-        return Ok(());
-    }
-    let pad = BLOCK_SIZE - rem;
-    let mut discard = [0u8; BLOCK_SIZE];
-    reader.read_exact(&mut discard[..pad])?;
-    Ok(())
-}
-
-fn skip_padded_payload<R: Read>(reader: &mut R, size: u64) -> Result<(), OciError> {
-    let mut remaining = size;
-    let mut buf = [0u8; 4096];
-    while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
-        match reader.read(&mut buf[..want]) {
-            Ok(0) => {
-                return Err(OciError::Tar(
-                    "unexpected EOF skipping tar payload".to_string(),
-                ));
-            }
-            Ok(n) => remaining -= n as u64,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(OciError::Io(e)),
-        }
-    }
-    skip_padding(reader, size)
 }
 
 // --- Pure-Rust ustar Archive Writer (for tests & offline KVM verification) ---

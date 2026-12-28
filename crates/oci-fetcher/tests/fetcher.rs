@@ -998,3 +998,164 @@ fn redteam_chained_relative_symlink_escape_and_loops_are_rejected() {
         );
     }
 }
+
+#[test]
+fn fetch_https_gzipped_oci_image_via_egress_proxy_connect_tunnel() {
+    use alembic_egress_proxy::{
+        AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer,
+    };
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+    use std::sync::Arc;
+    use std::thread;
+
+    let raw_tar = write_ustar_archive(&[
+        TarEntry::dir("bin", 0o755),
+        TarEntry::file(
+            "bin/hello",
+            0o755,
+            b"#!/bin/sh\necho gzip-https-ok\n".to_vec(),
+        ),
+    ])
+    .expect("build tar");
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw_tar).expect("gzip write");
+    let gz_bytes = enc.finish().expect("gzip finish");
+    let layer_digest = format!("sha256:{}", alembic_oci_fetcher::sha256_bytes(&gz_bytes));
+
+    let cfg_json = br#"{"config":{"Entrypoint":["/bin/hello"]}}"#.to_vec();
+    let cfg_digest = format!("sha256:{}", alembic_oci_fetcher::sha256_bytes(&cfg_json));
+
+    let manifest_json = format!(
+        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{cfg_digest}","size":{}}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":"{layer_digest}","size":{}}}]}}"#,
+        cfg_json.len(),
+        gz_bytes.len()
+    )
+    .into_bytes();
+
+    let mut routes: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
+    routes.insert(
+        "/v2/org/app/manifests/latest".into(),
+        (
+            "application/vnd.oci.image.manifest.v1+json".into(),
+            manifest_json,
+        ),
+    );
+    routes.insert(
+        format!("/v2/org/app/blobs/{cfg_digest}"),
+        ("application/octet-stream".into(), cfg_json),
+    );
+    routes.insert(
+        format!("/v2/org/app/blobs/{layer_digest}"),
+        (
+            "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            gz_bytes,
+        ),
+    );
+    let routes = Arc::new(routes);
+
+    let cert = rcgen::generate_simple_self_signed(vec!["registry.example".to_owned()])
+        .expect("self-signed registry cert");
+    let ca_pem = cert.cert.pem().into_bytes();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    #[expect(
+        deprecated,
+        reason = "ring provider intentionally used for compact offline Nix builds"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key_der.into())
+            .expect("rustls server config"),
+    );
+
+    let reg_listener = TcpListener::bind("127.0.0.1:0").expect("bind tls registry");
+    let reg_port = reg_listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for conn in reg_listener.incoming().flatten() {
+            let routes = Arc::clone(&routes);
+            let tls_cfg = Arc::clone(&tls_cfg);
+            thread::spawn(move || {
+                let Ok(sc) = rustls::ServerConnection::new(tls_cfg) else {
+                    return;
+                };
+                let mut stream = rustls::StreamOwned::new(sc, conn);
+                let mut buf = [0u8; 4096];
+                let mut req = Vec::new();
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let first = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                if let Some((ct, body)) = routes.get(path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                let _ = stream.flush();
+            });
+        }
+    });
+
+    let mut proxy_cfg = ProxyConfig::new(EgressPolicy {
+        policy_id: "oci-tls".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "registry.example".into(),
+            port: reg_port,
+            allow_connect: true,
+        }],
+    });
+    proxy_cfg.allow_private_ips_for_test = true;
+    let resolver: Arc<dyn DnsResolver> =
+        Arc::new(|_host: &str, _port: u16| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_srv = Arc::new(ProxyServer::new(proxy_cfg, resolver));
+    thread::spawn(move || {
+        let _ = alembic_egress_proxy::serve_tcp(proxy_listener, proxy_srv);
+    });
+
+    let out = TempDir::new("https-gz-oci");
+    let opts = FetchOptions {
+        proxy_url: Some(format!("http://{proxy_addr}")),
+        allow_direct: false,
+        argv_override: None,
+        extra_ca_pem: Some(ca_pem),
+        timeout: std::time::Duration::from_secs(5),
+        limits: TarLimits::default(),
+    };
+    let fetched = fetch_oci_image(
+        &format!("https://registry.example:{reg_port}/org/app:latest"),
+        out.path(),
+        &opts,
+    )
+    .expect("HTTPS gzipped OCI fetch through CONNECT proxy must succeed");
+    assert_eq!(fetched.stats.files, 1);
+    assert_eq!(
+        fs::read_to_string(fetched.rootfs_dir.join("bin/hello")).unwrap(),
+        "#!/bin/sh\necho gzip-https-ok\n"
+    );
+}
