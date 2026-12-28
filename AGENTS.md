@@ -12,9 +12,16 @@ From [`DESIGN.md`](./DESIGN.md):
 - **No NixOS `services.*` modules or `systemd` inside Linux FFI boxes.** Pull `pkgs.*` packages only, launched via the tiny guest shim.
 - **No typed config generator library for upstream apps.** Keep the OS contract strictly at the box boundary (state volumes, pipes, secrets, raw config payload).
 
+## Engineering & Documentation Hygiene
+
+- **Keep the repo focused on code and minimal operational docs.** Decision records, assumption audits, rejected alternatives, and rough step-by-step walkthroughs belong out of repo (not committed as prose docs or numbered ADR trees).
+- **Write minimal, high-signal comments.** Explain non-obvious invariants or edge cases only; omit narrating comments and duplicate module lists.
+- **Reuse existing code before writing new code.** Check workspace crates and shared helpers first; avoid duplicating utilities, lock helpers, or test harnesses.
+- **Keep prose dry and technical.** Avoid marketing language, filler headings, boilerplate summaries, or internal workflow jargon.
+- **Use disciplined git commits.** Work on focused feature branches (never commit directly to `main`). Group changes into logical, self-contained commits that can be reviewed or cherry-picked independently—neither mega-dumps nor trivial churn.
+
 ## Key Rules
 
-- Work on focused feature branches; never commit directly to `main`. Keep non-generated PR diffs ≤ 300–400 lines.
 - Discuss structural design changes in an issue or PR before implementing.
 - Complete [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) on every PR.
 - Never delete/skip failing tests, weaken formal invariants, add `sorry`, or introduce `unsafe`/`todo!()` to force green CI.
