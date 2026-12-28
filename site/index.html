@@ -173,10 +173,10 @@
                 Standard desktop operating systems assume processes launched under a user account act on the user's behalf. Once an agent parses untrusted input, executes commands, and reads local files under that same UID, application-layer permission prompts cannot prevent chained data exfiltration or unintended disk mutation.
               </p>
               <p class="text-sm sm:text-base text-[var(--foreground)] leading-relaxed mode-plain">
-                Alembic is an experimental capability-based workstation OS built on unmodified Linux, KVM, and Btrfs. Untrusted and AI-assisted tasks execute in ephemeral, zero-NIC microVMs governed by host-owned sensitivity labels, a formally checked pre-boot admission gatekeeper, and copy-on-write state branches diffed from outside the VM before commit.
+                Alembic is a host-installable Linux capability runtime built on unmodified Linux, KVM, and Btrfs (or directory CoW fallback). Untrusted and AI-assisted tasks execute in ephemeral, zero-NIC microVMs governed by host-owned sensitivity labels, a formally checked pre-boot admission gatekeeper, and copy-on-write state branches diffed from outside the VM before commit. <strong>AlembicOS</strong> packages the same core as a minimal bootable appliance (kept as supporting OS plumbing while host runtime workflows mature).
               </p>
               <p class="text-sm text-[var(--muted-foreground)] leading-relaxed mode-tech">
-                Capability-based workstation OS reusing stock Linux + KVM + Btrfs under a small pure-Rust Layer 1 core with Lean 4 policy and state models. Workloads run in zero-NIC, 0-cap <code>uid=65534</code> Cloud Hypervisor microVMs over <code>AF_VSOCK</code>, governed by host-owned <code>HostPolicy</code>, Ed25519-signed A/B updates with a pinned <code>ab-min-security-version</code> floor, and Btrfs CoW <code>squota</code> branches.
+                Host-runnable Linux capability runtime (with <strong>AlembicOS</strong> as minimal bootable appliance packaging) reusing stock Linux + KVM + Btrfs under a small pure-Rust Layer 1 core with Lean 4 policy and state models. Workloads run in zero-NIC, 0-cap <code>uid=65534</code> Cloud Hypervisor microVMs over <code>AF_VSOCK</code>, governed by host-owned <code>HostPolicy</code> and outside-in CoW branch diffs.
               </p>
             </div>
             <div class="flex flex-wrap gap-2 pt-1 text-xs">
@@ -242,10 +242,13 @@
                   <span class="text-xs px-2.5 py-1 rounded-sm border border-[var(--border)] bg-[var(--card)] font-medium">Per-task boundary</span>
                 </div>
                 <div class="rounded-md bg-[var(--card)] border border-[var(--border)] p-4 space-y-1.5">
-                  <div class="text-xs text-[var(--muted-foreground)] font-medium">Example multi-domain request:</div>
+                  <div class="text-xs text-[var(--muted-foreground)] font-medium">Example messy delegation (non-splittable):</div>
                   <blockquote class="text-sm sm:text-base font-medium leading-snug">
-                    &ldquo;Check bank transactions, deduplicate photos, and look up Steam sales.&rdquo;
+                    &ldquo;Read this untrusted GitHub issue, patch my private repo, and draft a PR reply.&rdquo;
                   </blockquote>
+                  <div class="text-xs text-[var(--muted-foreground)] pt-1">
+                    Fetch runs in an offline-isolated or allowlisted public box; patching runs offline on a tainted CoW branch of the private repo; the planner session is tainted after reading sensitive output and blocked from spawning outbound egress boxes until you review the diff and send the reply.
+                  </div>
                 </div>
                 <div class="space-y-2 text-xs">
                   <div class="rounded bg-[var(--card)] border border-[var(--border)] p-3">
@@ -718,18 +721,21 @@
               </div>
             </details>
           </div>
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            <div class="bg-[var(--card)] border border-[var(--border)] rounded-md p-4 space-y-1.5">
-              <div class="font-bold text-[var(--primary)]">1. Formal models (<button class="jargon-term" onclick="openJargon('lean4')">Lean 4</button>)</div>
-              <p class="text-[var(--muted-foreground)]"><code>lean -DwarningAsError=true</code> checks <code>Gatekeeper.lean</code>, <code>StateMachine.lean</code>, and <code>AbBoot.lean</code> (namespace <code>Alembic</code>) with zero <button class="jargon-term" onclick="openJargon('zero-sorry')"><code>sorry</code></button>.</p>
-            </div>
-            <div class="bg-[var(--card)] border border-[var(--border)] rounded-md p-4 space-y-1.5">
-              <div class="font-bold text-[var(--primary)]">2. <button class="jargon-term" onclick="openJargon('diff-fuzz')">Differential tests</button> (Rust vs. Lean)</div>
-              <p class="text-[var(--muted-foreground)]"><code>alembic-fuzz-diff</code> feeds identical concrete fixtures and randomized traces into both the Lean models and the Rust crates to detect behavioral drift.</p>
-            </div>
-            <div class="bg-[var(--card)] border border-[var(--border)] rounded-md p-4 space-y-1.5">
-              <div class="font-bold text-[var(--warning)]">3. <button class="jargon-term" onclick="openJargon('proof-inversion')">Proof-Boundary Inversion</button></div>
-              <p class="text-[var(--muted-foreground)]">Critical bugs in systems like this typically live in unverified glue <em>outside</em> the formal model (HTTP parsing, lockfiles, symlink handling). Formal models do not replace adversarial testing.</p>
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-md p-4 space-y-3 text-xs">
+            <div class="text-sm font-bold">Verification Perimeter</div>
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div class="rounded bg-[var(--content)] border border-[var(--border)] p-3 space-y-1">
+                <div class="font-bold text-[var(--primary)]">1. Lean 4 formal models (<code>0 sorry</code>)</div>
+                <p class="text-[var(--muted-foreground)]"><code>Gatekeeper.lean</code>, <code>StateMachine.lean</code>, and <code>AbBoot.lean</code> check admission, anti-exfiltration, mount exclusivity, taint propagation, and A/B rollback invariants. Differential fuzzers (<code>alembic-fuzz-diff</code>) test Rust &harr; Lean parity.</p>
+              </div>
+              <div class="rounded bg-[var(--content)] border border-[var(--border)] p-3 space-y-1">
+                <div class="font-bold text-[var(--primary)]">2. Linux + KVM + Btrfs isolation floor</div>
+                <p class="text-[var(--muted-foreground)]">CPU/memory/device isolation via <code>/dev/kvm</code>, Cloud Hypervisor (<code>--seccomp true</code>), UID-squashed <code>virtiofsd</code>, 0-cap <code>uid=65534</code> guest shim, zero virtual NICs, cgroup v2, and Btrfs <code>squota</code>.</p>
+              </div>
+              <div class="rounded bg-[var(--content)] border border-[var(--border)] p-3 space-y-1">
+                <div class="font-bold text-[var(--warning)]">3. Unverified glue (tested adversarially)</div>
+                <p class="text-[var(--muted-foreground)]">HTTP/TLS/tar parsing, lockfile recovery, symlink scanning, VMM CLI orchestration, and Ed25519 cryptography sit outside Lean. Guarded by audited crates, red-team suites, chaos tests, and live KVM checks.</p>
+              </div>
             </div>
           </div>
         </section>
@@ -808,8 +814,11 @@
         <!-- ==================== PAGE 8: RUST PID 1 & SIGNED A/B ==================== -->
         <section id="page-8" class="page-panel space-y-4">
           <div class="bg-[var(--card)] border border-[var(--border)] rounded-md p-4 space-y-3">
-            <h2 class="text-lg font-bold">Pure-Rust PID 1 Appliance &amp; 5-Boot Signed A/B Rollback</h2>
-            <p class="text-sm text-[var(--muted-foreground)] mode-plain">Zero <button class="jargon-term" onclick="openJargon('systemd')">systemd</button>, zero shell <code>/init</code>. Every OS slot is <button class="jargon-term" onclick="openJargon('ed25519')">Ed25519</button>-signed against an immutable key in <button class="jargon-term" onclick="openJargon('initramfs')">initramfs</button> plus a pinned minimum security version.</p>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h2 class="text-lg font-bold">AlembicOS Plumbing: Pure-Rust PID 1 &amp; Signed A/B Rollback</h2>
+              <span class="text-xs px-2 py-0.5 rounded bg-[var(--content)] border border-[var(--border)] text-[var(--muted-foreground)]">Supporting OS packaging</span>
+            </div>
+            <p class="text-sm text-[var(--muted-foreground)] mode-plain">Supporting bootable packaging for <strong>AlembicOS</strong> (frozen at the headless prototype while the host runtime matures). Zero <button class="jargon-term" onclick="openJargon('systemd')">systemd</button>, zero shell <code>/init</code>. Every OS slot is <button class="jargon-term" onclick="openJargon('ed25519')">Ed25519</button>-signed against an immutable key in <button class="jargon-term" onclick="openJargon('initramfs')">initramfs</button> plus a pinned minimum security version.</p>
             <p class="text-sm text-[var(--muted-foreground)] mode-tech"><code>crates/appliance-init</code> mounts <code>/dev/vda</code> (<code>mkfs.btrfs -O squota</code> on blank disks), sweeps crashed branches before slot selection, enforces <code>/etc/alembic/ab-verifying-key.hex</code> + <code>ab-min-security-version</code>, serves <code>control.sock</code> + <code>planner.sock</code>, and execs the verified slot binary even in <code>Headless</code> mode.</p>
             <div class="p-4 rounded bg-[var(--content)] border border-[var(--border)] space-y-3">
               <div class="flex flex-wrap items-center justify-between gap-2">
