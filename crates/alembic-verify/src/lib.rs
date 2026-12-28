@@ -5,3 +5,4 @@
 pub mod oci;
 pub mod selftest;
 pub mod verify;
+pub mod workflows;
