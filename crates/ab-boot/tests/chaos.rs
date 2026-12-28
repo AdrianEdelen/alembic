@@ -463,15 +463,10 @@ fn stale_lock_from_dead_pid_recovers_cleanly() {
             generation: gen1.clone(),
         }
     );
-    assert!(
-        !lock_path.exists(),
-        "stale lock file must be cleaned up after recovery"
-    );
+    // Persistent flock lockfile stays on disk and never blocks unlocked recovery.
+    assert!(lock_path.exists());
 
-    // Explicit boot-time clear_stale_lock also removes any leftover lock (e.g., reused PID 1).
-    fs::write(&lock_path, format!("{}\n", std::process::id())).expect("write same-pid lock");
     store.clear_stale_lock().expect("clear_stale_lock");
-    assert!(!lock_path.exists());
     assert_eq!(
         store.select_boot_slot().expect("select after clear"),
         BootDecision::Confirmed {
@@ -868,13 +863,12 @@ fn stale_zero_byte_lock_recovers_after_two_seconds() {
 
     let lock_path = dir.join("boot_state.json.lock");
     fs::write(&lock_path, b"").expect("write 0-byte lock");
-    std::thread::sleep(std::time::Duration::from_millis(2100));
 
     let decision = store
         .select_boot_slot()
-        .expect("0-byte stale lock must recover after 2s");
+        .expect("0-byte unlocked flock file must not block");
     assert_eq!(decision.slot(), Slot::A);
-    assert!(!lock_path.exists());
+    assert!(lock_path.exists());
 
     let _ = fs::remove_dir_all(&dir);
 }

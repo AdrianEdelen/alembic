@@ -2,9 +2,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs;
-use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::io;
 
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
@@ -13,13 +11,7 @@ use crate::model::{
     ActiveLease, EgressClass, Integrity, OverrideGrant, PipeSpec, SecretSpec, Sensitivity,
     ServiceSpec, SystemSpec, VolumeSpec, WorkspaceReq,
 };
-use crate::persist::{
-    AtomicFileLock, atomic_write_json, clear_stale_lock as clear_lock_file, decode_hex_array,
-    lock_path_for,
-};
-
-/// Default filename for persisted host-authoritative policy state.
-pub const DEFAULT_POLICY_FILENAME: &str = "host_policy.json";
+use crate::persist::decode_hex_array;
 
 const MAX_ID_LEN: usize = 64;
 
@@ -345,77 +337,9 @@ impl HostPolicy {
     }
 }
 
-/// Crash-safe, PID-locked persistence store for [`HostPolicy`] backed by `host_policy.json`.
-#[derive(Debug, Clone)]
-pub struct HostPolicyStore {
-    path: PathBuf,
-}
-
-impl HostPolicyStore {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn lock_path(&self) -> PathBuf {
-        lock_path_for(&self.path)
-    }
-
-    pub fn clear_stale_lock(&self) -> Result<(), HostPolicyError> {
-        clear_lock_file(&self.lock_path()).map_err(HostPolicyError::Io)
-    }
-
-    fn acquire_lock(&self) -> Result<AtomicFileLock, HostPolicyError> {
-        AtomicFileLock::acquire(&self.lock_path()).map_err(HostPolicyError::Io)
-    }
-
-    pub fn load_or_default(&self) -> Result<HostPolicy, HostPolicyError> {
-        let raw = match fs::read_to_string(&self.path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HostPolicy::default()),
-            Err(e) => return Err(HostPolicyError::Io(e)),
-        };
-        let policy: HostPolicy = serde_json::from_str(&raw)?;
-        policy.validate()?;
-        Ok(policy)
-    }
-
-    fn save_atomic(&self, policy: &HostPolicy) -> Result<(), HostPolicyError> {
-        atomic_write_json(&self.path, policy).map_err(HostPolicyError::Io)
-    }
-
-    pub fn save(&self, policy: &HostPolicy) -> Result<(), HostPolicyError> {
-        policy.validate()?;
-        let _lock = self.acquire_lock()?;
-        self.save_atomic(policy)
-    }
-
-    pub fn update<F>(&self, f: F) -> Result<HostPolicy, HostPolicyError>
-    where
-        F: FnOnce(&mut HostPolicy) -> Result<(), HostPolicyError>,
-    {
-        let _lock = self.acquire_lock()?;
-        let mut policy = self.load_or_default()?;
-        f(&mut policy)?;
-        policy.validate()?;
-        self.save_atomic(&policy)?;
-        Ok(policy)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::process::Command;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::thread;
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     use ed25519_dalek::SigningKey;
 
@@ -430,17 +354,6 @@ mod tests {
     fn pubkey_hex_for(sk: &[u8; 32]) -> String {
         let vk = SigningKey::from_bytes(sk).verifying_key();
         vk.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    fn fresh_temp_dir(label: &str) -> PathBuf {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "alembic-host-policy-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
     }
 
     #[test]
@@ -987,199 +900,5 @@ mod tests {
                     actor_id: "gateway".into(),
                 })
         );
-    }
-
-    #[test]
-    fn store_atomic_roundtrip_and_default_when_missing() {
-        let dir = fresh_temp_dir("roundtrip");
-        let policy_path = dir.join("nested").join(DEFAULT_POLICY_FILENAME);
-        let store = HostPolicyStore::new(&policy_path);
-
-        // Missing file returns default without creating parent directory
-        let empty = store.load_or_default().unwrap();
-        assert_eq!(empty, HostPolicy::default());
-        assert!(!policy_path.exists());
-
-        let pk_hex = pubkey_hex_for(&TRUSTED_SK);
-        let updated = store
-            .update(|p| {
-                p.upsert_volume(VolumeSpec {
-                    id: "notes".into(),
-                    mode: VolumeMode::Branchable,
-                    sensitivity: Sensitivity::Sensitive,
-                    integrity: Integrity::Trusted,
-                })?;
-                p.allow_restricted_tainted_policy("docs-ro")?;
-                p.add_trusted_override_pubkey(&pk_hex)?;
-                Ok(())
-            })
-            .unwrap();
-
-        let reloaded = store.load_or_default().unwrap();
-        assert_eq!(reloaded, updated);
-        assert_eq!(reloaded.volumes.len(), 1);
-        assert_eq!(
-            reloaded.allowed_restricted_tainted_policies,
-            vec!["docs-ro"]
-        );
-        assert_eq!(reloaded.trusted_override_pubkeys().unwrap().len(), 1);
-
-        // No leftover .tmp or .lock files
-        let entries: Vec<String> = fs::read_dir(policy_path.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec![DEFAULT_POLICY_FILENAME]);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn store_recovers_dead_pid_lock_and_clears_stale_lock() {
-        let dir = fresh_temp_dir("dead-pid-lock");
-        let policy_path = dir.join(DEFAULT_POLICY_FILENAME);
-        let store = HostPolicyStore::new(&policy_path);
-
-        // Spawn a short-lived process and reap it so its PID is guaranteed dead.
-        let mut child = Command::new("true").spawn().expect("spawn `true`");
-        let dead_pid = child.id();
-        let status = child.wait().expect("reap child");
-        assert!(status.success());
-
-        let lock_path = store.lock_path();
-        fs::write(&lock_path, format!("{dead_pid}\n")).unwrap();
-        assert!(lock_path.exists());
-
-        // Store detects dead PID in lockfile, removes it, and completes save.
-        let mut policy = HostPolicy::default();
-        policy
-            .upsert_volume(VolumeSpec {
-                id: "docs".into(),
-                mode: VolumeMode::Branchable,
-                sensitivity: Sensitivity::Sensitive,
-                integrity: Integrity::Trusted,
-            })
-            .unwrap();
-        store.save(&policy).unwrap();
-        assert!(!lock_path.exists());
-        assert_eq!(store.load_or_default().unwrap(), policy);
-
-        // clear_stale_lock removes even an unparseable lockfile and is idempotent.
-        fs::write(&lock_path, "corrupt-pid\n").unwrap();
-        store.clear_stale_lock().unwrap();
-        assert!(!lock_path.exists());
-        store.clear_stale_lock().unwrap();
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn store_rejects_corrupt_json_unknown_fields_and_invalid_persisted_policy() {
-        let dir = fresh_temp_dir("corrupt");
-        let policy_path = dir.join(DEFAULT_POLICY_FILENAME);
-        let store = HostPolicyStore::new(&policy_path);
-
-        // Corrupt JSON
-        fs::write(&policy_path, "{ not valid json").unwrap();
-        assert!(matches!(
-            store.load_or_default(),
-            Err(HostPolicyError::Json(_))
-        ));
-
-        // Unknown field rejected via deny_unknown_fields
-        fs::write(&policy_path, r#"{"volumes":[],"unexpected":true}"#).unwrap();
-        assert!(matches!(
-            store.load_or_default(),
-            Err(HostPolicyError::Json(_))
-        ));
-
-        // Path-traversal ID on disk rejected
-        fs::write(
-            &policy_path,
-            r#"{"volumes":[{"id":"../escape","mode":"branchable","sensitivity":"public","integrity":"trusted"}]}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            store.load_or_default(),
-            Err(HostPolicyError::InvalidId { kind: "volume", .. })
-        ));
-
-        // Empty ID on disk rejected
-        fs::write(
-            &policy_path,
-            r#"{"volumes":[{"id":"","mode":"branchable","sensitivity":"public","integrity":"trusted"}]}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            store.load_or_default(),
-            Err(HostPolicyError::InvalidId { kind: "volume", .. })
-        ));
-
-        // Invalid hex pubkey on disk rejected
-        fs::write(
-            &policy_path,
-            r#"{"trusted_override_pubkeys_hex":["not-a-pubkey"]}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            store.load_or_default(),
-            Err(HostPolicyError::InvalidPubkey(_))
-        ));
-
-        // Failed update leaves previously valid file untouched
-        let valid = HostPolicy {
-            secrets: vec![SecretSpec {
-                id: "gh-token".into(),
-            }],
-            ..HostPolicy::default()
-        };
-        store.save(&valid).unwrap();
-        let failed = store.update(|p| {
-            p.volumes.push(VolumeSpec {
-                id: "../escape".into(),
-                mode: VolumeMode::Branchable,
-                sensitivity: Sensitivity::Public,
-                integrity: Integrity::Trusted,
-            });
-            Ok(())
-        });
-        assert!(matches!(
-            failed,
-            Err(HostPolicyError::InvalidId { kind: "volume", .. })
-        ));
-        assert_eq!(store.load_or_default().unwrap(), valid);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn store_concurrent_updates_preserve_all_writes() {
-        let dir = fresh_temp_dir("concurrent");
-        let store = Arc::new(HostPolicyStore::new(dir.join(DEFAULT_POLICY_FILENAME)));
-        let mut handles = Vec::new();
-        for t in 0..4u32 {
-            let store = Arc::clone(&store);
-            handles.push(thread::spawn(move || {
-                for i in 0..5u32 {
-                    let vol_id = format!("vol-{t}-{i}");
-                    store
-                        .update(|p| {
-                            p.upsert_volume(VolumeSpec {
-                                id: vol_id,
-                                mode: VolumeMode::Branchable,
-                                sensitivity: Sensitivity::Sensitive,
-                                integrity: Integrity::Trusted,
-                            })
-                        })
-                        .unwrap();
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-        let final_policy = store.load_or_default().unwrap();
-        assert_eq!(final_policy.volumes.len(), 20);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

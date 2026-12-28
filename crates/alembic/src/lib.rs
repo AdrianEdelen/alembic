@@ -98,6 +98,33 @@ pub struct RuntimeAssets {
     pub virtiofsd_bin: PathBuf,
 }
 
+impl RuntimeAssets {
+    pub fn from_env() -> Self {
+        let env_path = |key: &str, default: &str| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(default))
+        };
+        Self {
+            kernel: env_path("ALEMBIC_KERNEL", "/opt/alembic/bzImage"),
+            initramfs: std::env::var_os("ALEMBIC_INITRAMFS")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let p = PathBuf::from("/opt/alembic/guest-initramfs.cpio.gz");
+                    p.exists().then_some(p)
+                }),
+            notes_svc_rootfs: env_path("ALEMBIC_FFI_NOTES_SVC", "/opt/alembic/ffi-notes-svc"),
+            workspace_rootfs: env_path(
+                "ALEMBIC_FFI_WORKSPACE",
+                "/opt/alembic/ffi-workspace-busybox",
+            ),
+            sqlite_rootfs: env_path("ALEMBIC_FFI_SQLITE", "/opt/alembic/ffi-sqlite"),
+            cloud_hypervisor_bin: env_path("ALEMBIC_CLOUD_HYPERVISOR", "cloud-hypervisor"),
+            virtiofsd_bin: env_path("ALEMBIC_VIRTIOFSD", "virtiofsd"),
+        }
+    }
+}
+
 pub(crate) struct RunDirGuard(pub(crate) PathBuf);
 
 impl Drop for RunDirGuard {

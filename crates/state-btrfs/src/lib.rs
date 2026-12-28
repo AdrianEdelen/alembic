@@ -760,10 +760,16 @@ impl<D: CoWDriver> StateManager<D> {
         validate_id(new_snap)?;
         let _lock = CatalogLock::acquire(&self.root)?;
         self.reload()?;
-        self.cas_head_locked(vol, expected_base, new_snap)
+        self.cas_head_locked(vol, expected_base, new_snap, false)
     }
 
-    fn cas_head_locked(&mut self, vol: &str, expected_base: &str, new_snap: &str) -> Result<()> {
+    fn cas_head_locked(
+        &mut self,
+        vol: &str,
+        expected_base: &str,
+        new_snap: &str,
+        taint_policy: bool,
+    ) -> Result<()> {
         let volume = self.volume(vol)?.clone();
         let snap = self.snapshot(new_snap)?;
         if snap.volume != vol {
@@ -813,6 +819,10 @@ impl<D: CoWDriver> StateManager<D> {
                 v.lease = Lease::None;
             }
             self.catalog.branches.remove(&b.id);
+        }
+        if taint_policy {
+            reconcile_policy_locked(&mut self.catalog)?;
+            mark_policy_volume_untrusted(&mut self.catalog.policy, vol)?;
         }
         self.persist()
     }
@@ -870,13 +880,7 @@ impl<D: CoWDriver> StateManager<D> {
             )));
         }
 
-        let tainted = if sync_policy && branch.tainted && !declassify {
-            reconcile_policy_locked(&mut self.catalog)?;
-            mark_policy_volume_untrusted(&mut self.catalog.policy, vol)?;
-            true
-        } else {
-            false
-        };
+        let tainted = sync_policy && branch.tainted && !declassify;
         let snap_id = match branch.sealed_snap {
             Some(id) => id,
             None => {
@@ -885,11 +889,7 @@ impl<D: CoWDriver> StateManager<D> {
                 candidate
             }
         };
-        if tainted {
-            reconcile_policy_locked(&mut self.catalog)?;
-            mark_policy_volume_untrusted(&mut self.catalog.policy, vol)?;
-        }
-        self.cas_head_locked(vol, &branch.base, &snap_id)?;
+        self.cas_head_locked(vol, &branch.base, &snap_id, tainted)?;
         Ok((snap_id, tainted))
     }
 
@@ -944,8 +944,6 @@ impl<D: CoWDriver> StateManager<D> {
     /// Boot-time recovery: drops leaked uncommitted branches, orphan dirs, and stale leases
     /// while leaving every volume's `HEAD` and retained conflict snapshots intact.
     pub fn cleanup_uncommitted(&mut self) -> Result<CleanupReport> {
-        // Boot-time recovery runs before any workers start: clear any stale lockfile first.
-        let _ = fs::remove_file(self.root.join("state.lock"));
         let _lock = CatalogLock::acquire(&self.root)?;
         self.reload()?;
 
@@ -1227,8 +1225,7 @@ fn write_catalog_atomic(root: &Path, catalog: &Catalog) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1328,10 +1325,9 @@ mod tests {
 
         let lock_path = root.join("state.lock");
         fs::write(&lock_path, b"").unwrap();
-        thread::sleep(Duration::from_millis(2100));
 
         mgr.snapshot_ro("v", "v-s1").unwrap();
-        assert!(!lock_path.exists());
+        assert!(lock_path.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

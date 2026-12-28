@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(target_arch = "aarch64")]
+pub const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(target_arch = "aarch64"))]
+pub const O_NOFOLLOW: i32 = 0o400000;
+
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
-const EMPTY_LOCK_STALE_AFTER: Duration = Duration::from_secs(2);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -77,37 +80,6 @@ pub fn is_pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
-pub fn is_stale_pid_lock(lock_path: &Path) -> bool {
-    if let Ok(meta) = fs::metadata(lock_path)
-        && meta.len() == 0
-        && meta
-            .modified()
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > EMPTY_LOCK_STALE_AFTER)
-    {
-        return true;
-    }
-    if !Path::new("/proc").is_dir() {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(lock_path) else {
-        return false;
-    };
-    let Ok(pid) = raw.trim().parse::<u32>() else {
-        return false;
-    };
-    pid > 0 && pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists()
-}
-
-pub fn clear_stale_lock(lock_path: &Path) -> io::Result<()> {
-    match fs::remove_file(lock_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 pub fn sweep_stale_tmps(dir: &Path, prefix: &str) -> io::Result<usize> {
     let mut removed = 0usize;
     let entries = match fs::read_dir(dir) {
@@ -129,8 +101,11 @@ pub fn sweep_stale_tmps(dir: &Path, prefix: &str) -> io::Result<usize> {
     Ok(removed)
 }
 
+/// Kernel-enforced advisory exclusive file lock (`flock(2)` via `std::fs::File::try_lock`).
+/// The lockfile is opened `0o600` + `O_NOFOLLOW` and never unlinked, eliminating stale-PID
+/// unlink races and wall-clock eviction bugs.
 pub struct AtomicFileLock {
-    path: PathBuf,
+    _file: File,
 }
 
 impl AtomicFileLock {
@@ -140,28 +115,25 @@ impl AtomicFileLock {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(O_NOFOLLOW)
+            .mode(0o600)
+            .open(lock_path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("lock path {} must be a regular file", lock_path.display()),
+            ));
+        }
+
         let deadline = Instant::now() + LOCK_TIMEOUT;
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(lock_path)
-            {
-                Ok(mut f) => {
-                    if let Err(err) = f.write_all(format!("{}\n", std::process::id()).as_bytes()) {
-                        drop(f);
-                        let _ = fs::remove_file(lock_path);
-                        return Err(err);
-                    }
-                    return Ok(Self {
-                        path: lock_path.to_path_buf(),
-                    });
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    if is_stale_pid_lock(lock_path) {
-                        let _ = fs::remove_file(lock_path);
-                        continue;
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err(io::Error::new(
                             ErrorKind::TimedOut,
@@ -170,15 +142,9 @@ impl AtomicFileLock {
                     }
                     thread::sleep(LOCK_POLL_INTERVAL);
                 }
-                Err(e) => return Err(e),
+                Err(TryLockError::Error(err)) => return Err(err),
             }
         }
-    }
-}
-
-impl Drop for AtomicFileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -191,7 +157,12 @@ pub fn atomic_write_bytes(target: &Path, payload: &[u8]) -> io::Result<()> {
 
     let tmp = unique_tmp_path(target);
     let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp)?;
         file.write_all(payload)?;
         file.sync_all()
     })();
@@ -199,8 +170,7 @@ pub fn atomic_write_bytes(target: &Path, payload: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    fsync_dir(parent).or_else(|_| File::open(parent)?.sync_all())?;
-    Ok(())
+    fsync_dir(parent)
 }
 
 pub fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> io::Result<()> {

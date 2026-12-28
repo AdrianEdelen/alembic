@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
 use alembic_gatekeeper::persist::{
-    AtomicFileLock, atomic_write_json, clear_stale_lock as clear_lock_file, decode_hex_array,
-    encode_hex, lock_path_for,
+    AtomicFileLock, atomic_write_json, decode_hex_array, encode_hex, lock_path_for,
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -408,12 +407,23 @@ pub fn generation_signing_message(gen_meta: &GenerationMeta) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Parse a 64-char hex Ed25519 verifying (public) key and validate it as a curve point.
+/// Parse a 64-char lowercase hex Ed25519 verifying (public) key and reject weak points.
 pub fn parse_verifying_key_hex(hex: &str) -> Result<[u8; 32], BootError> {
-    let bytes = decode_hex_array::<32>(hex)
-        .ok_or_else(|| BootError::InvalidKey("verifying key must be 64 hex chars".into()))?;
-    VerifyingKey::from_bytes(&bytes)
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(BootError::InvalidKey(
+            "verifying key must be 64 lowercase hex chars".into(),
+        ));
+    }
+    let bytes = decode_hex_array::<32>(hex).ok_or_else(|| {
+        BootError::InvalidKey("verifying key must be 64 lowercase hex chars".into())
+    })?;
+    let vk = VerifyingKey::from_bytes(&bytes)
         .map_err(|e| BootError::InvalidKey(format!("invalid verifying key point: {e}")))?;
+    if vk.is_weak() {
+        return Err(BootError::InvalidKey(
+            "verifying key is a weak small-order Ed25519 point".into(),
+        ));
+    }
     Ok(bytes)
 }
 
@@ -502,8 +512,9 @@ impl BootStore {
         lock_path_for(&self.path)
     }
 
+    /// Retained as a no-op because locks are kernel-managed `flock(2)` handles.
     pub fn clear_stale_lock(&self) -> Result<(), BootError> {
-        clear_lock_file(&self.lock_path()).map_err(BootError::Io)
+        Ok(())
     }
 
     fn acquire_lock(&self) -> Result<AtomicFileLock, BootError> {

@@ -20,26 +20,6 @@ fn env_path(key: &str, default: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(default))
 }
 
-fn default_assets() -> RuntimeAssets {
-    RuntimeAssets {
-        kernel: env_path("ALEMBIC_KERNEL", "/opt/alembic/bzImage"),
-        initramfs: env::var_os("ALEMBIC_INITRAMFS")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let p = PathBuf::from("/opt/alembic/guest-initramfs.cpio.gz");
-                p.exists().then_some(p)
-            }),
-        notes_svc_rootfs: env_path("ALEMBIC_FFI_NOTES_SVC", "/opt/alembic/ffi-notes-svc"),
-        workspace_rootfs: env_path(
-            "ALEMBIC_FFI_WORKSPACE",
-            "/opt/alembic/ffi-workspace-busybox",
-        ),
-        sqlite_rootfs: env_path("ALEMBIC_FFI_SQLITE", "/opt/alembic/ffi-sqlite"),
-        cloud_hypervisor_bin: env_path("ALEMBIC_CLOUD_HYPERVISOR", "cloud-hypervisor"),
-        virtiofsd_bin: env_path("ALEMBIC_VIRTIOFSD", "virtiofsd"),
-    }
-}
-
 struct CliOpts {
     root: PathBuf,
     driver: String,
@@ -102,7 +82,7 @@ fn print_usage() {
 }
 
 fn run_demo_cmd(root: &Path, driver: &str, policy: CommitPolicy) -> Result<(), String> {
-    let assets = default_assets();
+    let assets = RuntimeAssets::from_env();
     let report = match driver {
         "btrfs" => run_stage1_demo(root, BtrfsDriver, &assets, policy),
         "dir" => run_stage1_demo(root, DirCopyDriver, &assets, policy),
@@ -286,7 +266,7 @@ fn main() -> ExitCode {
                 }
             };
             let runner = VmmEphemeralRunner {
-                assets: default_assets(),
+                assets: RuntimeAssets::from_env(),
                 runtime_dir: opts.root.join("runtime-workspace"),
                 read_only_state: false,
             };

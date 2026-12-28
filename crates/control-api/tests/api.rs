@@ -2198,5 +2198,66 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
     }
     assert!(denied_rate, "expected planner rate limit denial");
 
+    // 7. Planner cannot acquire exclusive maintenance leases via BranchVolume or RunWorkspace.
+    assert!(matches!(
+        server.handle_request(ControlRequest::InitVolume {
+            name: "excl".into(),
+            mode: VolumeMode::Exclusive,
+            sensitivity: Sensitivity::Sensitive,
+            integrity: Integrity::Trusted,
+        }),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            6001,
+            ControlRequest::BranchVolume {
+                volume: "excl".into(),
+                branch_id: "pl-maint".into(),
+                intent: BranchIntent::Maint,
+                workspace: ws_for(
+                    "ws-pl-maint",
+                    "excl",
+                    "pl-maint",
+                    MountIntent::ExclusiveMaintenance,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+            },
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            6001,
+            ControlRequest::RunWorkspace {
+                volume: "excl".into(),
+                branch_id: "pl-maint-run".into(),
+                intent: BranchIntent::Maint,
+                workspace: ws_for(
+                    "ws-pl-maint-run",
+                    "excl",
+                    "pl-maint-run",
+                    MountIntent::ExclusiveMaintenance,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+                rootfs: None,
+                egress_allow: vec![],
+                command: vec!["ok".into()],
+                timeout_secs: Some(5),
+            },
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
     let _ = fs::remove_dir_all(&root);
 }

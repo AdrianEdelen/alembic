@@ -13,7 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use alembic_control_api::{WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor};
-use alembic_egress_proxy::{AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer};
+use alembic_egress_proxy::{
+    AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer, build_tls_client_config,
+    normalize_domain_host,
+};
 use alembic_gatekeeper::EgressClass;
 use alembic_vmm::{BoxConfig, EgressVsockBridge, ResourceLimits, StateMount, run_ephemeral};
 
@@ -126,8 +129,8 @@ pub fn detect_driver(root: &Path, requested: &str) -> Result<DriverKind, String>
     }
 }
 
-/// Bind a role socket (`0o600` when restricted to owner UID, `0o666` when a distinct `--planner-uid`
-/// connects and `SO_PEERCRED` enforces the exact UID allowlist).
+/// Bind a role socket (`0o600` when restricted to owner UID, `0o660` when a distinct
+/// group-isolated `--planner-uid` connects and `SO_PEERCRED` enforces the exact UID allowlist).
 pub fn bind_role_socket(path: &Path, same_uid_only: bool) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -136,7 +139,7 @@ pub fn bind_role_socket(path: &Path, same_uid_only: bool) -> io::Result<UnixList
     }
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
-    let mode = if same_uid_only { 0o600 } else { 0o666 };
+    let mode = if same_uid_only { 0o600 } else { 0o660 };
     fs::set_permissions(path, Permissions::from_mode(mode))?;
     Ok(listener)
 }
@@ -175,18 +178,32 @@ impl VmmWorkspaceExecutor {
                 "unrestricted egress is not wired in alembicd runtime (fail closed)".to_string(),
             ),
             EgressClass::Restricted { policy_id } => {
+                if self.egress_policies.contains_key(policy_id) && !req.egress_allow.is_empty() {
+                    return Err(format!(
+                        "cannot override configured egress policy '{policy_id}' with inline egress_allow (fail closed)"
+                    ));
+                }
                 let policy = if !req.egress_allow.is_empty() {
+                    let mut allowed_targets = Vec::with_capacity(req.egress_allow.len());
+                    for t in &req.egress_allow {
+                        let host = normalize_domain_host(&t.host).ok_or_else(|| {
+                            format!(
+                                "invalid or raw-IP egress_allow host {:?} (fail closed)",
+                                t.host
+                            )
+                        })?;
+                        if t.port == 0 {
+                            return Err("egress_allow port must be > 0 (fail closed)".to_string());
+                        }
+                        allowed_targets.push(AllowedTarget {
+                            host,
+                            port: t.port,
+                            allow_connect: t.allow_connect,
+                        });
+                    }
                     EgressPolicy {
                         policy_id: policy_id.clone(),
-                        allowed_targets: req
-                            .egress_allow
-                            .iter()
-                            .map(|t| AllowedTarget {
-                                host: t.host.clone(),
-                                port: t.port,
-                                allow_connect: t.allow_connect,
-                            })
-                            .collect(),
+                        allowed_targets,
                     }
                 } else if let Some(pol) = self.egress_policies.get(policy_id) {
                     pol.clone()
@@ -216,6 +233,12 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
         }
 
         let egress_pol = self.resolve_egress_policy(req)?;
+        if egress_pol.is_some()
+            && let Some(ca_pem) = self.extra_ca_pem.as_deref()
+        {
+            build_tls_client_config(Some(ca_pem))
+                .map_err(|e| format!("invalid extra_ca_pem configuration: {e}"))?;
+        }
 
         fs::create_dir_all(&self.runtime_dir)
             .map_err(|e| format!("create runtime root {}: {e}", self.runtime_dir.display()))?;

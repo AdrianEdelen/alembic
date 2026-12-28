@@ -8,6 +8,7 @@ pub use server::{
     ErrorCode, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, WorkspaceExecOutcome, WorkspaceExecRequest,
     WorkspaceExecutor, bind_unix_socket, call_unix, call_unix_with_timeout, handle_unix_stream,
     handle_unix_stream_for_role, serve_unix_listener, serve_unix_listener_for_role,
+    serve_unix_listener_until,
 };
 
 #[forbid(unsafe_code)]
@@ -15,10 +16,10 @@ mod server {
     use std::collections::{BTreeMap, VecDeque};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, BufRead, BufReader, Write};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,7 +28,7 @@ mod server {
         BootError, BootState, BootStore, GenerationMeta, Slot, sha256_file,
         verify_generation_signature,
     };
-    use alembic_gatekeeper::persist::is_pid_alive;
+    use alembic_gatekeeper::persist::O_NOFOLLOW;
     use alembic_gatekeeper::{
         ActiveLease, EgressClass, HostPolicy, HostPolicyError, Integrity, LeaseKind, MountIntent,
         OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec,
@@ -495,12 +496,12 @@ mod server {
             self.handle_request_as_peer(role, std::process::id(), req)
         }
 
-        /// Execute a validated `ControlRequest` enforcing `ClientRole` gating and per-PID planner
+        /// Execute a validated `ControlRequest` enforcing `ClientRole` gating and per-UID planner
         /// limits and session-level taint tracking.
         pub fn handle_request_as_peer(
             &self,
             role: ClientRole,
-            peer_pid: u32,
+            peer_uid: u32,
             req: ControlRequest,
         ) -> ControlResponse {
             if !req.is_allowed_for(role) {
@@ -550,7 +551,7 @@ mod server {
                     self.executor.as_deref(),
                     &self.planner_limits,
                     role,
-                    peer_pid,
+                    peer_uid,
                     RunWorkspaceArgs {
                         volume,
                         branch_id,
@@ -571,7 +572,7 @@ mod server {
 
             if role == ClientRole::Planner
                 && let Some(resp) =
-                    check_planner_rate_limit(&mut guard, peer_pid, &self.planner_limits)
+                    check_planner_rate_limit(&mut guard, peer_uid, &self.planner_limits)
             {
                 return resp;
             }
@@ -592,7 +593,7 @@ mod server {
                     if role == ClientRole::Planner {
                         workspace.integrity = Integrity::Untrusted;
                         if let Some(resp) =
-                            check_planner_taint_egress(&guard, peer_pid, &workspace.egress)
+                            check_planner_taint_egress(&guard, peer_uid, &workspace.egress)
                         {
                             return resp;
                         }
@@ -669,9 +670,15 @@ mod server {
                     override_grant,
                 } => {
                     if role == ClientRole::Planner {
+                        if intent == BranchIntent::Maint {
+                            return ControlResponse::err(
+                                ErrorCode::Unauthorized,
+                                "planner cannot acquire exclusive maintenance leases",
+                            );
+                        }
                         workspace.integrity = Integrity::Untrusted;
                         if let Some(resp) =
-                            check_planner_taint_egress(&guard, peer_pid, &workspace.egress)
+                            check_planner_taint_egress(&guard, peer_uid, &workspace.egress)
                         {
                             return resp;
                         }
@@ -702,7 +709,7 @@ mod server {
                             if role == ClientRole::Planner
                                 && is_volume_sensitive(&mut guard, &volume)
                             {
-                                mark_planner_sensitive(&mut guard, peer_pid);
+                                mark_planner_sensitive(&mut guard, peer_uid);
                             }
                             ControlResponse::ok(ControlResult::DiffBranch {
                                 volume,
@@ -816,15 +823,12 @@ mod server {
 
     fn check_planner_rate_limit<D: CoWDriver>(
         backend: &mut Backend<D>,
-        peer_pid: u32,
+        peer_uid: u32,
         limits: &PlannerLimits,
     ) -> Option<ControlResponse> {
         let now = Instant::now();
         let window = limits.rate_limit_window;
-        backend
-            .planner_sessions
-            .retain(|&pid, _| pid == peer_pid || is_pid_alive(pid));
-        let session = backend.planner_sessions.entry(peer_pid).or_default();
+        let session = backend.planner_sessions.entry(peer_uid).or_default();
         while let Some(&front) = session.requests.front() {
             if now.saturating_duration_since(front) >= window {
                 session.requests.pop_front();
@@ -848,13 +852,13 @@ mod server {
 
     fn check_planner_taint_egress<D: CoWDriver>(
         backend: &Backend<D>,
-        peer_pid: u32,
+        peer_uid: u32,
         egress: &EgressClass,
     ) -> Option<ControlResponse> {
         if *egress != EgressClass::None
             && backend
                 .planner_sessions
-                .get(&peer_pid)
+                .get(&peer_uid)
                 .is_some_and(|s| s.sensitive_read)
         {
             return Some(ControlResponse::err(
@@ -1092,6 +1096,72 @@ mod server {
         }
     }
 
+    fn admit_and_branch<D: CoWDriver>(
+        backend: &mut Backend<D>,
+        role: ClientRole,
+        volume: &str,
+        branch_id: &str,
+        intent: BranchIntent,
+        workspace: &WorkspaceReq,
+        override_grant: Option<OverrideGrant>,
+    ) -> Result<(PathBuf, bool), ApiErr> {
+        let state_err = |e: StateError| match e {
+            StateError::Policy(pe) => policy_err_parts(pe),
+            other => (ErrorCode::StateError, other.to_string()),
+        };
+        let status = backend.state.status().map_err(state_err)?;
+        let Some(vol) = status.volumes.iter().find(|v| v.name == volume) else {
+            return Err(state_err(StateError::NotFound(format!("volume {volume}"))));
+        };
+        let head = vol.head.clone();
+        let expected_intent = branch_intent_to_mount_intent(intent);
+        let has_matching_mount = workspace.mounts.iter().any(|m| {
+            m.volume_id == volume
+                && m.intent == expected_intent
+                && m.branch_id.as_deref() == Some(branch_id)
+        });
+        if !has_matching_mount {
+            return Err((
+                ErrorCode::PolicyDenied,
+                format!(
+                    "workspace mounts do not match requested branch ({volume}, {branch_id}, {intent:?})"
+                ),
+            ));
+        }
+
+        reconcile_missing_policy_volumes(backend, &status)?;
+        let policy = backend.state.policy().map_err(state_err)?;
+        let assembled =
+            assemble_authoritative_spec(&policy, &status, workspace.clone(), override_grant)?;
+        let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
+        if !decision.admitted {
+            let reasons = decision
+                .reasons
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err((
+                ErrorCode::PolicyDenied,
+                format!("gatekeeper denied branch ({volume}/{branch_id}): {reasons}"),
+            ));
+        }
+
+        let sensitive = workspace_reads_sensitive(backend, workspace);
+        let path = backend
+            .state
+            .branch_rw_with_meta(
+                volume,
+                &head,
+                branch_id,
+                intent,
+                decision.workspace_untrusted,
+                role == ClientRole::Planner,
+            )
+            .map_err(state_err)?;
+        Ok((path, sensitive))
+    }
+
     fn handle_branch_volume<D: CoWDriver>(
         backend: &mut Backend<D>,
         role: ClientRole,
@@ -1101,71 +1171,21 @@ mod server {
         workspace: WorkspaceReq,
         override_grant: Option<OverrideGrant>,
     ) -> ControlResponse {
-        let status = match backend.state.status() {
-            Ok(s) => s,
-            Err(e) => return map_state_err(e),
-        };
-        let Some(vol) = status.volumes.iter().find(|v| v.name == volume) else {
-            return map_state_err(StateError::NotFound(format!("volume {volume}")));
-        };
-        let head = vol.head.clone();
-        let expected_intent = branch_intent_to_mount_intent(intent);
-
-        let has_matching_mount = workspace.mounts.iter().any(|m| {
-            m.volume_id == volume
-                && m.intent == expected_intent
-                && m.branch_id.as_deref() == Some(branch_id)
-        });
-        if !has_matching_mount {
-            return ControlResponse::err(
-                ErrorCode::PolicyDenied,
-                format!(
-                    "workspace mounts do not match requested branch ({volume}, {branch_id}, {intent:?})"
-                ),
-            );
-        }
-
-        if let Err((code, msg)) = reconcile_missing_policy_volumes(backend, &status) {
-            return ControlResponse::err(code, msg);
-        }
-        let policy = match backend.state.policy() {
-            Ok(p) => p,
-            Err(e) => return map_state_err(e),
-        };
-        let assembled =
-            match assemble_authoritative_spec(&policy, &status, workspace, override_grant) {
-                Ok(v) => v,
-                Err((code, msg)) => return ControlResponse::err(code, msg),
-            };
-
-        let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
-        if !decision.admitted {
-            let reasons = decision
-                .reasons
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            return ControlResponse::err(
-                ErrorCode::PolicyDenied,
-                format!("gatekeeper denied branch ({volume}/{branch_id}): {reasons}"),
-            );
-        }
-
-        match backend.state.branch_rw_with_meta(
+        match admit_and_branch(
+            backend,
+            role,
             volume,
-            &head,
             branch_id,
             intent,
-            decision.workspace_untrusted,
-            role == ClientRole::Planner,
+            &workspace,
+            override_grant,
         ) {
-            Ok(path) => ControlResponse::ok(ControlResult::BranchVolume {
+            Ok((path, _)) => ControlResponse::ok(ControlResult::BranchVolume {
                 volume: volume.to_string(),
                 branch_id: branch_id.to_string(),
                 path: path.display().to_string(),
             }),
-            Err(e) => map_state_err(e),
+            Err((code, msg)) => ControlResponse::err(code, msg),
         }
     }
 
@@ -1186,10 +1206,16 @@ mod server {
         executor: Option<&dyn WorkspaceExecutor>,
         planner_limits: &PlannerLimits,
         role: ClientRole,
-        peer_pid: u32,
+        peer_uid: u32,
         mut args: RunWorkspaceArgs,
     ) -> ControlResponse {
         if role == ClientRole::Planner {
+            if args.intent == BranchIntent::Maint {
+                return ControlResponse::err(
+                    ErrorCode::Unauthorized,
+                    "planner cannot acquire exclusive maintenance leases",
+                );
+            }
             if !args.egress_allow.is_empty() || args.rootfs.is_some() {
                 return ControlResponse::err(
                     ErrorCode::Unauthorized,
@@ -1217,17 +1243,17 @@ mod server {
                 .clamp(1, MAX_RUN_TIMEOUT_SECS),
         );
 
-        let (branch_path, workspace_sensitive) = {
+        let branch_path = {
             let Ok(mut guard) = backend.lock() else {
                 return ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
             };
 
             if role == ClientRole::Planner {
-                if let Some(resp) = check_planner_rate_limit(&mut guard, peer_pid, planner_limits) {
+                if let Some(resp) = check_planner_rate_limit(&mut guard, peer_uid, planner_limits) {
                     return resp;
                 }
                 if let Some(resp) =
-                    check_planner_taint_egress(&guard, peer_pid, &args.workspace.egress)
+                    check_planner_taint_egress(&guard, peer_uid, &args.workspace.egress)
                 {
                     return resp;
                 }
@@ -1236,74 +1262,17 @@ mod server {
                 }
             }
 
-            let status = match guard.state.status() {
-                Ok(s) => s,
-                Err(e) => return map_state_err(e),
-            };
-            let Some(vol) = status.volumes.iter().find(|v| v.name == args.volume) else {
-                return map_state_err(StateError::NotFound(format!("volume {}", args.volume)));
-            };
-            let head = vol.head.clone();
-            let expected_intent = branch_intent_to_mount_intent(args.intent);
-            let has_matching_mount = args.workspace.mounts.iter().any(|m| {
-                m.volume_id == args.volume
-                    && m.intent == expected_intent
-                    && m.branch_id.as_deref() == Some(args.branch_id.as_str())
-            });
-            if !has_matching_mount {
-                return ControlResponse::err(
-                    ErrorCode::PolicyDenied,
-                    format!(
-                        "workspace mounts do not match requested branch ({}, {}, {:?})",
-                        args.volume, args.branch_id, args.intent
-                    ),
-                );
-            }
-
-            if let Err((code, msg)) = reconcile_missing_policy_volumes(&mut guard, &status) {
-                return ControlResponse::err(code, msg);
-            }
-            let policy = match guard.state.policy() {
-                Ok(p) => p,
-                Err(e) => return map_state_err(e),
-            };
-            let assembled = match assemble_authoritative_spec(
-                &policy,
-                &status,
-                args.workspace.clone(),
+            let (path, sensitive) = match admit_and_branch(
+                &mut guard,
+                role,
+                &args.volume,
+                &args.branch_id,
+                args.intent,
+                &args.workspace,
                 args.override_grant,
             ) {
                 Ok(v) => v,
                 Err((code, msg)) => return ControlResponse::err(code, msg),
-            };
-            let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
-            if !decision.admitted {
-                let reasons = decision
-                    .reasons
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return ControlResponse::err(
-                    ErrorCode::PolicyDenied,
-                    format!(
-                        "gatekeeper denied branch ({}/{}): {reasons}",
-                        args.volume, args.branch_id
-                    ),
-                );
-            }
-
-            let sensitive = workspace_reads_sensitive(&mut guard, &args.workspace);
-            let path = match guard.state.branch_rw_with_meta(
-                &args.volume,
-                &head,
-                &args.branch_id,
-                args.intent,
-                decision.workspace_untrusted,
-                role == ClientRole::Planner,
-            ) {
-                Ok(p) => p,
-                Err(e) => return map_state_err(e),
             };
             if let Err(e) = guard
                 .state
@@ -1312,7 +1281,12 @@ mod server {
                 let _ = guard.state.discard_branch(&args.branch_id);
                 return map_state_err(e);
             }
-            (path, sensitive)
+            // Mark planner UID sensitive BEFORE releasing the lock to prevent concurrent
+            // egress requests from racing ahead while this sensitive workload runs.
+            if role == ClientRole::Planner && sensitive {
+                mark_planner_sensitive(&mut guard, peer_uid);
+            }
+            path
         };
 
         let exec_req = WorkspaceExecRequest {
@@ -1361,9 +1335,6 @@ mod server {
         if args.intent == BranchIntent::Discard {
             let _ = guard.state.discard_branch(&args.branch_id);
         }
-        if role == ClientRole::Planner && workspace_sensitive {
-            mark_planner_sensitive(&mut guard, peer_pid);
-        }
 
         ControlResponse::ok(ControlResult::RunWorkspace {
             volume: args.volume,
@@ -1409,11 +1380,21 @@ mod server {
         s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
-    fn validate_regular_file(path: &Path) -> Result<(), (ErrorCode, String)> {
-        let meta = fs::symlink_metadata(path).map_err(|e| {
+    fn open_regular_nofollow(path: &Path) -> Result<File, (ErrorCode, String)> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| {
+                (
+                    ErrorCode::BootError,
+                    format!("open artifact {}: {e}", path.display()),
+                )
+            })?;
+        let meta = file.metadata().map_err(|e| {
             (
                 ErrorCode::BootError,
-                format!("failed to inspect artifact_path {}: {e}", path.display()),
+                format!("stat artifact {}: {e}", path.display()),
             )
         })?;
         if !meta.file_type().is_file() {
@@ -1422,17 +1403,17 @@ mod server {
                 format!("artifact_path {} must be a regular file", path.display()),
             ));
         }
-        Ok(())
+        Ok(file)
     }
 
-    /// Atomically install `src` into `dst` (mode `0o755`), re-verifying SHA-256 on the written
-    /// temp file prior to `rename` so a concurrent TOCTOU swap of `src` can never poison `dst`.
+    /// Atomically install `src` into `dst` (mode `0o755`), opening `src` with `O_NOFOLLOW`
+    /// and re-verifying SHA-256 on the written temp file prior to `rename`.
     fn atomic_install_verified_slot(
         src: &Path,
         dst: &Path,
         expected_sha256: &str,
     ) -> Result<(), (ErrorCode, String)> {
-        validate_regular_file(src)?;
+        let mut reader = open_regular_nofollow(src)?;
         let parent = dst
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1448,15 +1429,10 @@ mod server {
         let tmp = parent.join(format!(".gen.tmp.{}.{seq}", std::process::id()));
 
         let install_res = (|| -> Result<(), (ErrorCode, String)> {
-            let mut reader = File::open(src).map_err(|e| {
-                (
-                    ErrorCode::BootError,
-                    format!("open artifact {}: {e}", src.display()),
-                )
-            })?;
             let mut writer = OpenOptions::new()
                 .write(true)
                 .create_new(true)
+                .custom_flags(O_NOFOLLOW)
                 .open(&tmp)
                 .map_err(|e| {
                     (
@@ -1553,7 +1529,7 @@ mod server {
         // Validate artifact_path is a regular file (no symlinks) and matches artifact_sha256
         // before acquiring the global backend lock.
         let src_path = Path::new(&args.artifact_path);
-        if let Err((code, msg)) = validate_regular_file(src_path) {
+        if let Err((code, msg)) = open_regular_nofollow(src_path) {
             return ControlResponse::err(code, msg);
         }
         let actual = match sha256_file(src_path) {
@@ -1717,8 +1693,8 @@ mod server {
         let mut writer = stream.try_clone()?;
 
         let allowed = server.allowed_uids_for_role(role);
-        let peer_pid = match peer_cred::peer_cred(&stream) {
-            Ok(cred) if allowed.contains(&cred.uid) => cred.pid,
+        let peer_uid = match peer_cred::peer_cred(&stream) {
+            Ok(cred) if allowed.contains(&cred.uid) => cred.uid,
             Ok(cred) => {
                 let resp = ControlResponse::err(
                     ErrorCode::Unauthorized,
@@ -1755,7 +1731,7 @@ mod server {
                     break;
                 }
                 ReadFrame::Line(line) => {
-                    let resp = server.handle_raw_line_as_peer(role, peer_pid, &line);
+                    let resp = server.handle_raw_line_as_peer(role, peer_uid, &line);
                     write_response(&mut writer, &resp)?;
                 }
             }
@@ -1813,10 +1789,28 @@ mod server {
         server: Arc<ControlServer<D>>,
         role: ClientRole,
     ) -> io::Result<()> {
+        serve_unix_listener_until(listener, server, role, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Serve newline-delimited JSON-RPC requests until `shutdown` becomes `true`.
+    pub fn serve_unix_listener_until<D: CoWDriver + Send + 'static>(
+        listener: UnixListener,
+        server: Arc<ControlServer<D>>,
+        role: ClientRole,
+        shutdown: Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        listener.set_nonblocking(true)?;
         let active = Arc::new(AtomicUsize::new(0));
-        for incoming in listener.incoming() {
-            let stream = match incoming {
-                Ok(s) => s,
+        while !shutdown.load(Ordering::Acquire) {
+            let stream = match listener.accept() {
+                Ok((s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    s
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
                 Err(e) => {
                     eprintln!("control-api: transient accept error: {e}");
                     thread::sleep(Duration::from_millis(10));

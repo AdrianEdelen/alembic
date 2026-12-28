@@ -366,6 +366,12 @@ fn parse_response(raw: &[u8]) -> Result<(StatusCode, String, OwnedHeaders), Http
     let reason = resp
         .reason
         .unwrap_or_else(|| status.canonical_reason().unwrap_or(""));
+    if reason
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && b != b'\t'))
+    {
+        return Err((502, "control character in upstream status reason"));
+    }
     let status_line = format!("HTTP/1.{version} {} {reason}", status.as_u16());
     let headers = validate_headers(resp.headers).map_err(|_| (502, "invalid upstream headers"))?;
     Ok((status, status_line, headers))

@@ -18,26 +18,6 @@ fn env_path(key: &str, default: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(default))
 }
 
-fn default_assets() -> RuntimeAssets {
-    RuntimeAssets {
-        kernel: env_path("ALEMBIC_KERNEL", "/opt/alembic/bzImage"),
-        initramfs: env::var_os("ALEMBIC_INITRAMFS")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let p = PathBuf::from("/opt/alembic/guest-initramfs.cpio.gz");
-                p.exists().then_some(p)
-            }),
-        notes_svc_rootfs: env_path("ALEMBIC_FFI_NOTES_SVC", "/opt/alembic/ffi-notes-svc"),
-        workspace_rootfs: env_path(
-            "ALEMBIC_FFI_WORKSPACE",
-            "/opt/alembic/ffi-workspace-busybox",
-        ),
-        sqlite_rootfs: env_path("ALEMBIC_FFI_SQLITE", "/opt/alembic/ffi-sqlite"),
-        cloud_hypervisor_bin: env_path("ALEMBIC_CLOUD_HYPERVISOR", "cloud-hypervisor"),
-        virtiofsd_bin: env_path("ALEMBIC_VIRTIOFSD", "virtiofsd"),
-    }
-}
-
 struct CliOpts {
     root: PathBuf,
     driver: String,
@@ -84,7 +64,7 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     };
 
-    let assets = default_assets();
+    let assets = RuntimeAssets::from_env();
     match cmd.as_str() {
         "redteam" => match parse_opts(rest).and_then(|o| match o.driver.as_str() {
             "btrfs" => run_redteam_with(&o.root, BtrfsDriver, &assets),

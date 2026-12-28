@@ -4,7 +4,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
@@ -13,6 +13,7 @@ use alembic::RuntimeAssets;
 use alembic::daemon::{DriverKind, VmmWorkspaceExecutor, bind_role_socket, detect_driver};
 use alembic_ab_boot::BootStore;
 use alembic_control_api::{ClientRole, ControlServer, current_euid, serve_unix_listener_for_role};
+use alembic_egress_proxy::build_tls_client_config;
 use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager};
 
 const DEFAULT_ROOT: &str = "/var/lib/alembic";
@@ -23,26 +24,6 @@ fn env_path(key: &str, default: &str) -> PathBuf {
     env::var_os(key)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(default))
-}
-
-fn default_assets() -> RuntimeAssets {
-    RuntimeAssets {
-        kernel: env_path("ALEMBIC_KERNEL", "/opt/alembic/bzImage"),
-        initramfs: env::var_os("ALEMBIC_INITRAMFS")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let p = PathBuf::from("/opt/alembic/guest-initramfs.cpio.gz");
-                p.exists().then_some(p)
-            }),
-        notes_svc_rootfs: env_path("ALEMBIC_FFI_NOTES_SVC", "/opt/alembic/ffi-notes-svc"),
-        workspace_rootfs: env_path(
-            "ALEMBIC_FFI_WORKSPACE",
-            "/opt/alembic/ffi-workspace-busybox",
-        ),
-        sqlite_rootfs: env_path("ALEMBIC_FFI_SQLITE", "/opt/alembic/ffi-sqlite"),
-        cloud_hypervisor_bin: env_path("ALEMBIC_CLOUD_HYPERVISOR", "cloud-hypervisor"),
-        virtiofsd_bin: env_path("ALEMBIC_VIRTIOFSD", "virtiofsd"),
-    }
 }
 
 struct DaemonOpts {
@@ -136,10 +117,17 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     // keep a zero verifying key so unsigned/dev-key StageUpgrade attempts fail closed.
     let boot_vk = [0u8; 32];
 
-    let mut executor = VmmWorkspaceExecutor::new(default_assets(), opts.root.join("runtime"));
+    if !Path::new("/dev/kvm").exists() {
+        return Err("missing /dev/kvm: KVM hardware virtualization is required".into());
+    }
+
+    let mut executor =
+        VmmWorkspaceExecutor::new(RuntimeAssets::from_env(), opts.root.join("runtime"));
     if let Some(ca_path) = &opts.extra_ca_cert {
         let pem = fs::read(ca_path)
             .map_err(|e| format!("read --extra-ca-cert {}: {e}", ca_path.display()))?;
+        build_tls_client_config(Some(&pem))
+            .map_err(|e| format!("invalid --extra-ca-cert {}: {e}", ca_path.display()))?;
         executor.extra_ca_pem = Some(pem);
     }
 

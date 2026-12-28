@@ -315,18 +315,15 @@ fn stale_catalog_lock_from_dead_pid_recovers_cleanly() {
         t0.elapsed().as_secs() < 2,
         "stale state.lock recovery should not wait for 5s lock timeout"
     );
-    assert!(
-        !lock_path.exists(),
-        "stale state.lock must be removed after recovery"
-    );
+    // Persistent flock lockfile stays on disk (never unlinked).
+    assert!(lock_path.exists());
 
-    // Also verify branch + commit recovers from a dead-PID state.lock.
+    // Also verify branch + commit succeeds with persistent flock file.
     let dir = mgr.branch_rw("notes", "notes-s0", "ws-1").unwrap();
     fs::write(dir.join("ok.txt"), b"ok\n").unwrap();
-    fs::write(&lock_path, b"99999999\n").unwrap();
     let snap = mgr.commit_branch("notes", "ws-1").unwrap();
     assert!(!snap.is_empty());
-    assert!(!lock_path.exists());
+    assert!(lock_path.exists());
 }
 
 #[test]
@@ -394,4 +391,62 @@ fn single_store_prevents_catalog_policy_split_brain_across_crashes() {
     for vol in &reopened.status().unwrap().volumes {
         assert!(policy_after.volumes.iter().any(|p| p.id == vol.name));
     }
+}
+
+#[test]
+fn cas_conflict_on_tainted_branch_preserves_host_policy_integrity() {
+    use alembic_gatekeeper::{Integrity, Sensitivity};
+
+    let tmp = TempRoot::new("cas-conflict-taint");
+    let mut mgr = StateManager::open(&tmp.0, DirCopyDriver).unwrap();
+    mgr.init_volume_with_policy(
+        "repo",
+        VolumeMode::Branchable,
+        Sensitivity::Sensitive,
+        Integrity::Trusted,
+    )
+    .unwrap();
+
+    let b_tainted = mgr
+        .branch_rw_with_meta(
+            "repo",
+            "repo-s0",
+            "ws-tainted",
+            BranchIntent::Commit,
+            true,
+            true,
+        )
+        .unwrap();
+    fs::write(b_tainted.join("a.txt"), b"tainted").unwrap();
+
+    // Competing clean commit advances HEAD first.
+    let b_clean = mgr
+        .branch_rw_with_meta(
+            "repo",
+            "repo-s0",
+            "ws-clean",
+            BranchIntent::Commit,
+            false,
+            false,
+        )
+        .unwrap();
+    fs::write(b_clean.join("b.txt"), b"clean").unwrap();
+    mgr.commit_branch_with_policy("repo", "ws-clean", false)
+        .unwrap();
+
+    // Tainted commit hits CasConflict: HEAD did not move, so HostPolicy integrity must stay Trusted.
+    let err = mgr
+        .commit_branch_with_policy("repo", "ws-tainted", false)
+        .unwrap_err();
+    assert!(matches!(err, StateError::CasConflict(_)));
+    let policy = mgr.policy().unwrap();
+    assert_eq!(
+        policy
+            .volumes
+            .iter()
+            .find(|v| v.id == "repo")
+            .unwrap()
+            .integrity,
+        Integrity::Trusted
+    );
 }
