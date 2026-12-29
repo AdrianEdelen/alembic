@@ -12,12 +12,17 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use alembic_control_api::{WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor};
+use alembic_control_api::{
+    ImageManager, PulledImageInfo, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
+};
 use alembic_egress_proxy::{
     AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer, build_tls_client_config,
     normalize_domain_host,
 };
-use alembic_gatekeeper::{EgressClass, validate_id};
+use alembic_gatekeeper::{
+    EgressClass, Integrity, Sensitivity, VolumeMode as GateVolumeMode, validate_id,
+};
+use alembic_oci_fetcher::{FetcherBoxHost, OciCacheStore, VmmFetcherRunner};
 use alembic_secret_broker::{
     InjectedSecretDir, SecretVault, is_ram_backed_mount, sweep_stale_ram_dirs,
 };
@@ -25,6 +30,7 @@ use alembic_vmm::{
     BoxConfig, EgressVsockBridge, ResourceLimits, StateMount, run_ephemeral_with_hook,
 };
 use serde::{Deserialize, Serialize};
+use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager, VolumeMode};
 
 use crate::{
     EGRESS_GUEST_LOCAL_PORT, EGRESS_VSOCK_PORT, EgressProxyHandle, RunDirGuard, RuntimeAssets,
@@ -237,6 +243,7 @@ pub struct VmmWorkspaceExecutor {
     pub runtime_dir: PathBuf,
     pub egress_policies: BTreeMap<String, EgressPolicy>,
     pub allowed_rootfs: BTreeMap<String, PathBuf>,
+    pub oci_cache: Option<OciCacheStore>,
     pub secret_vault: Option<(Arc<SecretVault>, PathBuf)>,
     pub extra_ca_pem: Option<Vec<u8>>,
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
@@ -252,6 +259,7 @@ impl VmmWorkspaceExecutor {
             runtime_dir,
             egress_policies: BTreeMap::new(),
             allowed_rootfs: BTreeMap::new(),
+            oci_cache: None,
             secret_vault: None,
             extra_ca_pem: None,
             dns_resolver: None,
@@ -265,19 +273,30 @@ impl VmmWorkspaceExecutor {
         let Some(req_path) = requested else {
             return Ok(self.assets.workspace_rootfs.clone());
         };
+        if let Some(key) = req_path.to_str() {
+            if let Some(registered) = self.allowed_rootfs.get(key) {
+                return Ok(registered.clone());
+            }
+            if let Some(cache) = &self.oci_cache
+                && let Ok(Some(img)) = cache.get_image(key)
+            {
+                return Ok(img.rootfs_dir);
+            }
+        }
         if self.allowed_rootfs.is_empty() {
             return Ok(req_path.to_path_buf());
-        }
-        if let Some(key) = req_path.to_str()
-            && let Some(registered) = self.allowed_rootfs.get(key)
-        {
-            return Ok(registered.clone());
         }
         if self.allowed_rootfs.values().any(|v| v == req_path) {
             return Ok(req_path.to_path_buf());
         }
+        if let Some(cache) = &self.oci_cache
+            && let Ok(images) = cache.list_images()
+            && images.iter().any(|img| img.rootfs_dir == req_path)
+        {
+            return Ok(req_path.to_path_buf());
+        }
         Err(format!(
-            "requested rootfs {} is not in daemon allowed_rootfs registry (fail closed)",
+            "requested rootfs {} is not in daemon allowed_rootfs registry or pulled OCI cache (fail closed)",
             req_path.display()
         ))
     }
@@ -471,6 +490,149 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
     }
 }
 
+pub const DEFAULT_OCI_CACHE_VOLUME: &str = "oci-cache";
+
+/// Server-side OCI Fetcher Box image manager backed by `OciCacheStore`.
+pub struct DaemonImageManager {
+    pub state_root: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub driver_kind: DriverKind,
+    pub assets: RuntimeAssets,
+    pub cache: OciCacheStore,
+    pub dns_resolver: Option<Arc<dyn DnsResolver>>,
+    pub extra_egress_targets: Vec<AllowedTarget>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub allow_private_ips_for_test: bool,
+}
+
+impl DaemonImageManager {
+    pub fn new(
+        state_root: PathBuf,
+        runtime_dir: PathBuf,
+        driver_kind: DriverKind,
+        assets: RuntimeAssets,
+        cache: OciCacheStore,
+    ) -> Self {
+        Self {
+            state_root,
+            runtime_dir,
+            driver_kind,
+            assets,
+            cache,
+            dns_resolver: None,
+            extra_egress_targets: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            allow_private_ips_for_test: false,
+        }
+    }
+
+    fn pull_with_driver<D: CoWDriver>(
+        &self,
+        driver: D,
+        alias: &str,
+        image_ref: &str,
+    ) -> Result<PulledImageInfo, String> {
+        let mut state = StateManager::open(&self.state_root, driver).map_err(|e| e.to_string())?;
+        let status = state.status().map_err(|e| e.to_string())?;
+        if !status
+            .volumes
+            .iter()
+            .any(|v| v.name == DEFAULT_OCI_CACHE_VOLUME)
+        {
+            state
+                .init_volume_with_policy(
+                    DEFAULT_OCI_CACHE_VOLUME,
+                    VolumeMode::Branchable,
+                    Sensitivity::Public,
+                    Integrity::Untrusted,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let policy = state.policy().map_err(|e| e.to_string())?;
+        let Some(pvol) = policy
+            .volumes
+            .iter()
+            .find(|v| v.id == DEFAULT_OCI_CACHE_VOLUME)
+        else {
+            return Err(format!(
+                "OCI cache volume '{DEFAULT_OCI_CACHE_VOLUME}' missing from HostPolicy"
+            ));
+        };
+        if pvol.mode != GateVolumeMode::Branchable
+            || pvol.sensitivity != Sensitivity::Public
+            || pvol.integrity != Integrity::Untrusted
+        {
+            return Err(format!(
+                "OCI cache volume '{DEFAULT_OCI_CACHE_VOLUME}' must be branchable/public/untrusted (fail closed)"
+            ));
+        }
+
+        let host = FetcherBoxHost {
+            dns_resolver: self.dns_resolver.clone(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            allow_private_ips_for_test: self.allow_private_ips_for_test,
+            extra_egress_targets: self.extra_egress_targets.clone(),
+            ..FetcherBoxHost::default()
+        };
+        let runner = VmmFetcherRunner {
+            kernel: self.assets.kernel.clone(),
+            initramfs: self.assets.initramfs.clone(),
+            fetcher_rootfs: self.assets.oci_fetcher_rootfs.clone(),
+            runtime_dir: self.runtime_dir.clone(),
+            cloud_hypervisor_bin: self.assets.cloud_hypervisor_bin.clone(),
+            virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
+            memory_mib: 512,
+            cpus: 1,
+        };
+        let outcome = host
+            .pull_cached_oci_via_microvm(
+                &policy,
+                &mut state,
+                &self.cache,
+                &runner,
+                alias,
+                image_ref,
+                DEFAULT_OCI_CACHE_VOLUME,
+                "oci-registry",
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(PulledImageInfo {
+            alias: outcome.image.alias,
+            image_ref: outcome.image.image_ref,
+            manifest_sha256: outcome.image.manifest_sha256,
+            rootfs_path: outcome.image.rootfs_dir.display().to_string(),
+            snapshot_id: outcome.image.snapshot_id,
+            layer_digests: outcome.image.layer_digests,
+            cached_layers_reused: outcome.cached_layers_reused,
+        })
+    }
+}
+
+impl ImageManager for DaemonImageManager {
+    fn pull(&self, alias: &str, image_ref: &str) -> Result<PulledImageInfo, String> {
+        match self.driver_kind {
+            DriverKind::Btrfs => self.pull_with_driver(BtrfsDriver, alias, image_ref),
+            DriverKind::Dir => self.pull_with_driver(DirCopyDriver, alias, image_ref),
+        }
+    }
+
+    fn list(&self) -> Result<Vec<PulledImageInfo>, String> {
+        let images = self.cache.list_images().map_err(|e| e.to_string())?;
+        Ok(images
+            .into_iter()
+            .map(|img| PulledImageInfo {
+                alias: img.alias,
+                image_ref: img.image_ref,
+                manifest_sha256: img.manifest_sha256,
+                rootfs_path: img.rootfs_dir.display().to_string(),
+                snapshot_id: img.snapshot_id,
+                layer_digests: img.layer_digests,
+                cached_layers_reused: 0,
+            })
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +666,7 @@ mod tests {
                 notes_svc_rootfs: PathBuf::from("/unused"),
                 workspace_rootfs: PathBuf::from("/unused"),
                 sqlite_rootfs: PathBuf::from("/unused"),
+                oci_fetcher_rootfs: PathBuf::from("/unused"),
                 cloud_hypervisor_bin: PathBuf::from("/unused"),
                 virtiofsd_bin: PathBuf::from("/unused"),
             },
@@ -614,6 +777,7 @@ mod tests {
                 notes_svc_rootfs: PathBuf::from("/unused"),
                 workspace_rootfs: PathBuf::from("/opt/default-ws"),
                 sqlite_rootfs: PathBuf::from("/unused"),
+                oci_fetcher_rootfs: PathBuf::from("/unused"),
                 cloud_hypervisor_bin: PathBuf::from("/unused"),
                 virtiofsd_bin: PathBuf::from("/unused"),
             },

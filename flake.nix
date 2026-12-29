@@ -86,6 +86,23 @@
         kernel = pkgs.linux;
       };
 
+      ociPythonLayer = pkgs.runCommand "alembic-python-oci-layer.tar.gz"
+        {
+          nativeBuildInputs = [
+            pkgs.gnutar
+            pkgs.gzip
+          ];
+        }
+        ''
+          work=$(mktemp -d)
+          mkdir -p "$work/nix/store" "$work/usr/local/bin" "$work/bin" "$work/opt/work" "$work/tmp"
+          while read -r storePath; do
+            cp -a "$storePath" "$work/nix/store/"
+          done < ${pkgs.closureInfo { rootPaths = [ pkgs.python3Minimal ]; }}/store-paths
+          ln -s "${pkgs.python3Minimal}/bin/python3" "$work/usr/local/bin/python3"
+          tar -C "$work" -czf "$out" .
+        '';
+
       alembicPkg = mkCratePkg "alembic" {
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postInstall = ''
@@ -95,6 +112,7 @@
             --set-default ALEMBIC_FFI_NOTES_SVC "${ffiNotesSvc}" \
             --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
             --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
+            --set-default ALEMBIC_FFI_OCI_FETCHER "${ffiOciFetcher}" \
             --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
             --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
           wrapProgram $out/bin/alembicd \
@@ -103,6 +121,7 @@
             --set-default ALEMBIC_FFI_NOTES_SVC "${ffiNotesSvc}" \
             --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
             --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
+            --set-default ALEMBIC_FFI_OCI_FETCHER "${ffiOciFetcher}" \
             --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
             --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
         '';
@@ -120,6 +139,7 @@
             --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
             --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
             --set-default ALEMBIC_FFI_OCI_FETCHER "${ffiOciFetcher}" \
+            --set-default ALEMBIC_OCI_PYTHON_LAYER "${ociPythonLayer}" \
             --set-default ALEMBIC_STATIC_BUSYBOX "${pkgs.pkgsStatic.busybox}/bin/busybox" \
             --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
             --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"

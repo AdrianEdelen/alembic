@@ -103,6 +103,11 @@ pub enum Command {
     Discard {
         branch_id: String,
     },
+    ImagePull {
+        image_ref: String,
+        alias: Option<String>,
+    },
+    ImageList,
     OverrideSign {
         spec_hash: String,
         egress: EgressClass,
@@ -141,6 +146,8 @@ pub fn usage_text() -> &'static str {
            [--override <grant.json>] [--rootfs <dir>] [--yes|--no] [--declassify] -- <cmd...>\n\
        rewind <volume> <snapshot>\n\
        discard <branch-id>\n\
+       image pull <ref> [--name <alias>]\n\
+       image ls\n\
        override sign --spec-hash <sha256> --egress none|restricted:<policy>|unrestricted\n\
            --expires-in <secs> --reason <text> --principal <name> --signing-key-file <path> [--out <grant.json>]\n\
        override trust-key (--pubkey-hex <hex> | --signing-key-file <path>)\n"
@@ -297,6 +304,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, CliError> {
         "run" => parse_run_cmd(&rest[1..])?,
         "rewind" => parse_rewind_cmd(&rest[1..])?,
         "discard" => parse_discard_cmd(&rest[1..])?,
+        "image" => parse_image_cmd(&rest[1..])?,
         "override" => parse_override_cmd(&rest[1..])?,
         other => {
             return Err(CliError::Usage(format!(
@@ -509,6 +517,67 @@ fn parse_discard_cmd(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Discard {
         branch_id: args[0].clone(),
     })
+}
+
+fn parse_image_cmd(args: &[String]) -> Result<Command, CliError> {
+    if args.is_empty() {
+        return Err(CliError::Usage(
+            "image requires subcommand: 'pull' or 'ls'".into(),
+        ));
+    }
+    match args[0].as_str() {
+        "ls" | "list" => {
+            if args.len() > 1 {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument for image ls: {}",
+                    args[1]
+                )));
+            }
+            Ok(Command::ImageList)
+        }
+        "pull" => {
+            let mut image_ref: Option<String> = None;
+            let mut alias: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--name" || a.starts_with("--name=") {
+                    alias = Some(take_opt_value(args, &mut i, "--name")?);
+                } else if a.starts_with('-') {
+                    return Err(CliError::Usage(format!("unknown flag for image pull: {a}")));
+                } else if image_ref.is_none() {
+                    image_ref = Some(args[i].clone());
+                    i += 1;
+                } else {
+                    return Err(CliError::Usage(format!(
+                        "unexpected positional argument for image pull: {a}"
+                    )));
+                }
+            }
+            let image_ref = image_ref
+                .ok_or_else(|| CliError::Usage("image pull requires <image-ref>".into()))?;
+            Ok(Command::ImagePull { image_ref, alias })
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown image subcommand '{other}' (expected 'pull' or 'ls')"
+        ))),
+    }
+}
+
+fn default_image_alias(image_ref: &str) -> String {
+    let tail = image_ref.rsplit('/').next().unwrap_or(image_ref);
+    let base = tail.split('@').next().unwrap_or(tail);
+    let mut out = String::new();
+    for ch in base.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    let chosen = if trimmed.is_empty() { "image" } else { trimmed };
+    chosen.chars().take(64).collect()
 }
 
 fn parse_override_cmd(args: &[String]) -> Result<Command, CliError> {
@@ -1383,6 +1452,68 @@ fn handle_discard<W: Write>(
     writeln!(out, "Discarded branch '{branch_id}'").map_err(|e| CliError::Io(e.to_string()))
 }
 
+fn handle_image_pull<W: Write>(
+    global: &GlobalOpts,
+    out: &mut W,
+    image_ref: String,
+    alias: Option<String>,
+) -> Result<(), CliError> {
+    let alias = alias.unwrap_or_else(|| default_image_alias(&image_ref));
+    let image = match send_rpc(
+        &global.socket,
+        &ControlRequest::ImagePull { alias, image_ref },
+    )? {
+        ControlResult::ImagePull { image } => image,
+        other => {
+            return Err(CliError::Io(format!(
+                "unexpected ImagePull response: {other:?}"
+            )));
+        }
+    };
+    if global.json {
+        return write_json(out, &image);
+    }
+    writeln!(
+        out,
+        "Pulled '{}' -> {} (snapshot={}, layers={}, reused={})",
+        image.alias,
+        image.image_ref,
+        image.snapshot_id,
+        image.layer_digests.len(),
+        image.cached_layers_reused
+    )
+    .map_err(|e| CliError::Io(e.to_string()))
+}
+
+fn handle_image_ls<W: Write>(global: &GlobalOpts, out: &mut W) -> Result<(), CliError> {
+    let images = match send_rpc(&global.socket, &ControlRequest::ImageList {})? {
+        ControlResult::ImageList { images } => images,
+        other => {
+            return Err(CliError::Io(format!(
+                "unexpected ImageList response: {other:?}"
+            )));
+        }
+    };
+    if global.json {
+        return write_json(out, &images);
+    }
+    if images.is_empty() {
+        return writeln!(out, "No cached OCI images.").map_err(|e| CliError::Io(e.to_string()));
+    }
+    for img in &images {
+        writeln!(
+            out,
+            "{} ref={} snapshot={} layers={}",
+            img.alias,
+            img.image_ref,
+            img.snapshot_id,
+            img.layer_digests.len()
+        )
+        .map_err(|e| CliError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn handle_rewind<W: Write>(
     global: &GlobalOpts,
     out: &mut W,
@@ -1606,6 +1737,10 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             handle_rewind(&parsed.global, stdout, volume, snapshot)
         }
         Command::Discard { branch_id } => handle_discard(&parsed.global, stdout, branch_id),
+        Command::ImagePull { image_ref, alias } => {
+            handle_image_pull(&parsed.global, stdout, image_ref, alias)
+        }
+        Command::ImageList => handle_image_ls(&parsed.global, stdout),
         Command::OverrideSign {
             spec_hash,
             egress,

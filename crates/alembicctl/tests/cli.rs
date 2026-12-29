@@ -799,3 +799,66 @@ fn run_forwards_repeated_secret_flags_and_rejects_empty() {
     assert!(out.contains("secrets=api-token,db-pass"), "got: {out}");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn image_pull_and_ls_round_trip() {
+    use alembic_control_api::{ImageManager, PulledImageInfo};
+
+    struct MockImageMgr;
+    impl ImageManager for MockImageMgr {
+        fn pull(&self, alias: &str, image_ref: &str) -> Result<PulledImageInfo, String> {
+            Ok(PulledImageInfo {
+                alias: alias.to_string(),
+                image_ref: image_ref.to_string(),
+                manifest_sha256: "a".repeat(64),
+                rootfs_path: "/state/snapshots/oci-1/rootfs".to_string(),
+                snapshot_id: "oci-1".to_string(),
+                layer_digests: vec!["sha256:l0".into(), "sha256:l1".into()],
+                cached_layers_reused: 1,
+            })
+        }
+        fn list(&self) -> Result<Vec<PulledImageInfo>, String> {
+            Ok(vec![PulledImageInfo {
+                alias: "py".to_string(),
+                image_ref: "registry.example/python:3.12".to_string(),
+                manifest_sha256: "a".repeat(64),
+                rootfs_path: "/state/snapshots/oci-1/rootfs".to_string(),
+                snapshot_id: "oci-1".to_string(),
+                layer_digests: vec!["sha256:l0".into(), "sha256:l1".into()],
+                cached_layers_reused: 0,
+            }])
+        }
+    }
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("alembicctl-img-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    let op_sock = root.join("control.sock");
+    let server = Arc::new(ControlServer::new(state).with_image_manager(Arc::new(MockImageMgr)));
+    let listener = UnixListener::bind(&op_sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+    });
+
+    let (pull_json, _) = run_cli(
+        &op_sock,
+        &[
+            "--json",
+            "image",
+            "pull",
+            "registry.example/python:3.12",
+            "--name",
+            "py",
+        ],
+        "",
+    )
+    .unwrap();
+    let pulled: Value = serde_json::from_str(&pull_json).unwrap();
+    assert_eq!(pulled["alias"], "py");
+    assert_eq!(pulled["cached_layers_reused"], 1);
+
+    let (ls_out, _) = run_cli(&op_sock, &["image", "ls"], "").unwrap();
+    assert!(ls_out.contains("py ref=registry.example/python:3.12 snapshot=oci-1 layers=2"));
+    let _ = fs::remove_dir_all(&root);
+}

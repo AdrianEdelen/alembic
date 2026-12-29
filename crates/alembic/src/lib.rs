@@ -94,6 +94,7 @@ pub struct RuntimeAssets {
     pub notes_svc_rootfs: PathBuf,
     pub workspace_rootfs: PathBuf,
     pub sqlite_rootfs: PathBuf,
+    pub oci_fetcher_rootfs: PathBuf,
     pub cloud_hypervisor_bin: PathBuf,
     pub virtiofsd_bin: PathBuf,
 }
@@ -119,6 +120,7 @@ impl RuntimeAssets {
                 "/opt/alembic/ffi-workspace-busybox",
             ),
             sqlite_rootfs: env_path("ALEMBIC_FFI_SQLITE", "/opt/alembic/ffi-sqlite"),
+            oci_fetcher_rootfs: env_path("ALEMBIC_FFI_OCI_FETCHER", "/opt/alembic/ffi-oci-fetcher"),
             cloud_hypervisor_bin: env_path("ALEMBIC_CLOUD_HYPERVISOR", "cloud-hypervisor"),
             virtiofsd_bin: env_path("ALEMBIC_VIRTIOFSD", "virtiofsd"),
         }

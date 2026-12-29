@@ -5,10 +5,10 @@ pub mod peer_cred;
 pub use peer_cred::{PeerCred, current_euid, install_shutdown_handler, peer_cred};
 pub use server::{
     ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, EgressTarget,
-    ErrorCode, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, WorkspaceExecOutcome, WorkspaceExecRequest,
-    WorkspaceExecutor, bind_unix_socket, call_unix, call_unix_with_timeout, handle_unix_stream,
-    handle_unix_stream_for_role, serve_unix_listener, serve_unix_listener_for_role,
-    serve_unix_listener_until, serve_unix_listener_while,
+    ErrorCode, ImageManager, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PulledImageInfo,
+    WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor, bind_unix_socket, call_unix,
+    call_unix_with_timeout, handle_unix_stream, handle_unix_stream_for_role, serve_unix_listener,
+    serve_unix_listener_for_role, serve_unix_listener_until, serve_unix_listener_while,
 };
 
 #[forbid(unsafe_code)]
@@ -92,6 +92,25 @@ mod server {
         ) -> Result<WorkspaceExecOutcome, String> {
             self.execute(req)
         }
+    }
+
+    /// Summary of a pulled, cached OCI rootfs image.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct PulledImageInfo {
+        pub alias: String,
+        pub image_ref: String,
+        pub manifest_sha256: String,
+        pub rootfs_path: String,
+        pub snapshot_id: String,
+        pub layer_digests: Vec<String>,
+        pub cached_layers_reused: usize,
+    }
+
+    /// Pluggable server-side OCI Fetcher Box orchestrator invoked without holding `ControlServer`'s state lock.
+    pub trait ImageManager: Send + Sync {
+        fn pull(&self, alias: &str, image_ref: &str) -> Result<PulledImageInfo, String>;
+        fn list(&self) -> Result<Vec<PulledImageInfo>, String>;
     }
 
     /// Caller privilege tier enforced at the Unix socket boundary (`SO_PEERCRED` + op gating).
@@ -192,6 +211,11 @@ mod server {
             volume: String,
             snapshot: String,
         },
+        ImagePull {
+            alias: String,
+            image_ref: String,
+        },
+        ImageList {},
     }
 
     impl ControlRequest {
@@ -206,6 +230,7 @@ mod server {
                         | Self::RunWorkspace { .. }
                         | Self::DiffBranch { .. }
                         | Self::DiscardBranch { .. }
+                        | Self::ImageList {}
                 ),
             }
         }
@@ -276,6 +301,12 @@ mod server {
         },
         RewindVolume {
             volume: Volume,
+        },
+        ImagePull {
+            image: PulledImageInfo,
+        },
+        ImageList {
+            images: Vec<PulledImageInfo>,
         },
     }
 
@@ -356,6 +387,7 @@ mod server {
         operator_uids: Vec<u32>,
         planner_uids: Vec<u32>,
         executor: Option<Arc<dyn WorkspaceExecutor>>,
+        image_manager: Option<Arc<dyn ImageManager>>,
         planner_limits: PlannerLimits,
     }
 
@@ -380,6 +412,7 @@ mod server {
                 operator_uids,
                 planner_uids,
                 executor: None,
+                image_manager: None,
                 planner_limits: PlannerLimits::default(),
             }
         }
@@ -387,6 +420,12 @@ mod server {
         /// Attach a server-side `WorkspaceExecutor` for `ControlRequest::RunWorkspace`.
         pub fn with_executor(mut self, executor: Arc<dyn WorkspaceExecutor>) -> Self {
             self.executor = Some(executor);
+            self
+        }
+
+        /// Attach a server-side `ImageManager` for `ImagePull` and `ImageList`.
+        pub fn with_image_manager(mut self, manager: Arc<dyn ImageManager>) -> Self {
+            self.image_manager = Some(manager);
             self
         }
 
@@ -494,6 +533,36 @@ mod server {
                 );
             }
 
+            if let ControlRequest::ImagePull { alias, image_ref } = req {
+                let Some(mgr) = self.image_manager.as_deref() else {
+                    return ControlResponse::err(
+                        ErrorCode::Internal,
+                        "server has no OCI ImageManager configured",
+                    );
+                };
+                return match mgr.pull(&alias, &image_ref) {
+                    Ok(image) => ControlResponse::ok(ControlResult::ImagePull { image }),
+                    Err(msg) => {
+                        let code = if msg.contains("Gatekeeper") || msg.contains("denied") {
+                            ErrorCode::PolicyDenied
+                        } else {
+                            ErrorCode::Internal
+                        };
+                        ControlResponse::err(code, msg)
+                    }
+                };
+            }
+
+            if let ControlRequest::ImageList {} = req {
+                let Some(mgr) = self.image_manager.as_deref() else {
+                    return ControlResponse::ok(ControlResult::ImageList { images: Vec::new() });
+                };
+                return match mgr.list() {
+                    Ok(images) => ControlResponse::ok(ControlResult::ImageList { images }),
+                    Err(msg) => ControlResponse::err(ErrorCode::Internal, msg),
+                };
+            }
+
             if let ControlRequest::RunWorkspace {
                 volume,
                 branch_id,
@@ -538,7 +607,9 @@ mod server {
             }
 
             match req {
-                ControlRequest::RunWorkspace { .. } => unreachable!(),
+                ControlRequest::RunWorkspace { .. }
+                | ControlRequest::ImagePull { .. }
+                | ControlRequest::ImageList {} => unreachable!(),
                 ControlRequest::Status {} => handle_status(&mut guard),
                 ControlRequest::GetHostPolicy {} => match guard.state.policy() {
                     Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
@@ -1610,6 +1681,7 @@ mod server {
                     .saturating_add(30)
                     .min(MAX_RUN_TIMEOUT_SECS.saturating_add(30)),
             ),
+            ControlRequest::ImagePull { .. } => Duration::from_secs(300),
             _ => SOCKET_IO_TIMEOUT,
         };
         call_unix_with_timeout(socket_path, req, timeout)

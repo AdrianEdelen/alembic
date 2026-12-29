@@ -13,6 +13,7 @@ test-hooks = ["alembic-egress-proxy/test-hooks"]
 alembic-control-api = { path = "../control-api" }
 alembic-egress-proxy = { path = "../egress-proxy" }
 alembic-gatekeeper = { path = "../gatekeeper" }
+alembic-oci-fetcher = { path = "../oci-fetcher" }
 alembic-secret-broker = { path = "../secret-broker" }
 alembic-vmm = { path = "../vmm" }
 serde = { version = "1.0", features = ["derive"] }

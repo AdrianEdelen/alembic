@@ -12,13 +12,15 @@ use std::thread;
 
 use alembic::RuntimeAssets;
 use alembic::daemon::{
-    DaemonConfig, DriverKind, VmmWorkspaceExecutor, bind_role_socket, detect_driver,
+    DaemonConfig, DaemonImageManager, DriverKind, VmmWorkspaceExecutor, bind_role_socket,
+    detect_driver,
 };
 use alembic_control_api::{
     ClientRole, ControlServer, current_euid, install_shutdown_handler, serve_unix_listener_while,
 };
 use alembic_egress_proxy::build_tls_client_config;
 use alembic_gatekeeper::SecretSpec;
+use alembic_oci_fetcher::OciCacheStore;
 use alembic_secret_broker::{SecretVault, decode_key_bytes, is_ram_backed_mount};
 use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager};
 
@@ -107,6 +109,7 @@ fn print_usage() {
 
 fn run_with_driver<D: CoWDriver + Send + 'static>(
     driver: D,
+    driver_kind: DriverKind,
     driver_name: &str,
     opts: DaemonOpts,
 ) -> Result<(), String> {
@@ -140,8 +143,10 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         return Err("missing /dev/kvm: KVM hardware virtualization is required".into());
     }
 
-    let mut executor =
-        VmmWorkspaceExecutor::new(RuntimeAssets::from_env(), opts.root.join("runtime"));
+    let assets = RuntimeAssets::from_env();
+    let oci_cache = OciCacheStore::new(opts.root.join("oci/cache.json"));
+    let mut executor = VmmWorkspaceExecutor::new(assets.clone(), opts.root.join("runtime"));
+    executor.oci_cache = Some(oci_cache.clone());
     for pol in cfg.egress_policies {
         executor.egress_policies.insert(pol.policy_id.clone(), pol);
     }
@@ -191,11 +196,19 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         executor.extra_ca_pem = Some(pem);
     }
 
+    let image_manager = Arc::new(DaemonImageManager::new(
+        opts.root.clone(),
+        opts.root.join("runtime"),
+        driver_kind,
+        assets,
+        oci_cache,
+    ));
     let op_uid = current_euid();
     let planner_uid = opts.planner_uid.or(cfg.planner_uid).unwrap_or(op_uid);
     let server = Arc::new(
         ControlServer::with_uids(state, vec![op_uid], vec![planner_uid])
-            .with_executor(Arc::new(executor)),
+            .with_executor(Arc::new(executor))
+            .with_image_manager(image_manager),
     );
     server.reconcile_policy()?;
 
@@ -257,8 +270,8 @@ fn main() -> ExitCode {
     };
 
     let res = match kind {
-        DriverKind::Btrfs => run_with_driver(BtrfsDriver, "btrfs", opts),
-        DriverKind::Dir => run_with_driver(DirCopyDriver, "dir", opts),
+        DriverKind::Btrfs => run_with_driver(BtrfsDriver, kind, "btrfs", opts),
+        DriverKind::Dir => run_with_driver(DirCopyDriver, kind, "dir", opts),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
