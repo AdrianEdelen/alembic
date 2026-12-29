@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod update_api;
+
 use alembic_gatekeeper::persist::{
     AtomicFileLock, atomic_write_json, decode_hex_array, encode_hex, lock_path_for,
 };
