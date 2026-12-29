@@ -269,6 +269,47 @@ impl<D: CoWDriver> StateManager<D> {
         self.persist()
     }
 
+    /// Atomically transfers a branch attachment from `expected_pid` to `new_pid`
+    /// (e.g. from the supervisor daemon PID to the spawned child VMM PID).
+    pub fn transfer_branch_attachment(
+        &mut self,
+        branch_id: &str,
+        expected_pid: u32,
+        new_pid: u32,
+    ) -> Result<()> {
+        validate_id(branch_id)?;
+        if expected_pid == 0 || new_pid == 0 {
+            return Err(StateError::PolicyViolation(
+                "attached pid must be non-zero".into(),
+            ));
+        }
+        let _lock = CatalogLock::acquire(&self.root)?;
+        self.reload()?;
+        let branch = self
+            .catalog
+            .branches
+            .get_mut(branch_id)
+            .ok_or_else(|| StateError::NotFound(format!("branch {branch_id}")))?;
+        if branch.frozen {
+            return Err(StateError::PolicyViolation(format!(
+                "branch {branch_id:?} is already sealed"
+            )));
+        }
+        match branch.attached_pid {
+            Some(pid) if pid == expected_pid => {
+                branch.attached_pid = Some(new_pid);
+                self.persist()
+            }
+            Some(pid) => Err(StateError::BranchInUse {
+                branch_id: branch_id.to_string(),
+                pid,
+            }),
+            None => Err(StateError::PolicyViolation(format!(
+                "branch {branch_id:?} is not attached to pid {expected_pid}"
+            ))),
+        }
+    }
+
     /// Clears the live VM/process attachment on `branch_id` so it may be sealed, committed, or discarded.
     pub fn detach_branch(&mut self, branch_id: &str) -> Result<()> {
         validate_id(branch_id)?;

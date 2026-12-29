@@ -10,9 +10,19 @@ use std::io;
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const SOL_SOCKET: c_int = 1;
 const SO_PEERCRED: c_int = 17;
+const SIGINT: c_int = 2;
+const SIGTERM: c_int = 15;
+
+static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: c_int) {
+    // Async-signal-safe: single relaxed atomic store with no allocations or locks.
+    SHUTDOWN_FLAG.store(true, Ordering::Relaxed);
+}
 
 /// Kernel-verified credentials of a connected Unix domain socket peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +50,8 @@ unsafe extern "C" {
     ) -> c_int;
 
     fn geteuid() -> u32;
+
+    fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
 }
 
 /// Query kernel-enforced peer credentials (`SO_PEERCRED`) on a connected `UnixStream`.
@@ -99,6 +111,18 @@ pub fn current_euid() -> u32 {
     unsafe {
         geteuid()
     }
+}
+
+/// Install an async-signal-safe handler for `SIGTERM` and `SIGINT` that sets the returned flag.
+pub fn install_shutdown_handler() -> &'static AtomicBool {
+    #[allow(unsafe_code)]
+    // SAFETY: `handle_shutdown_signal` only performs a relaxed atomic store on a static
+    // `AtomicBool`, which is async-signal-safe on Linux.
+    unsafe {
+        let _ = signal(SIGINT, handle_shutdown_signal);
+        let _ = signal(SIGTERM, handle_shutdown_signal);
+    }
+    &SHUTDOWN_FLAG
 }
 
 #[cfg(test)]

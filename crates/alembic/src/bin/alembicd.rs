@@ -7,13 +7,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 
 use alembic::RuntimeAssets;
 use alembic::daemon::{
     DaemonConfig, DriverKind, VmmWorkspaceExecutor, bind_role_socket, detect_driver,
 };
-use alembic_control_api::{ClientRole, ControlServer, current_euid, serve_unix_listener_for_role};
+use alembic_control_api::{
+    ClientRole, ControlServer, current_euid, install_shutdown_handler, serve_unix_listener_while,
+};
 use alembic_egress_proxy::build_tls_client_config;
 use alembic_gatekeeper::SecretSpec;
 use alembic_secret_broker::{SecretVault, decode_key_bytes, is_ram_backed_mount};
@@ -195,6 +198,7 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     let pl_listener = bind_role_socket(&opts.planner_sock, planner_uid == op_uid)
         .map_err(|e| format!("bind planner socket {}: {e}", opts.planner_sock.display()))?;
 
+    let shutdown = install_shutdown_handler();
     eprintln!(
         "alembicd: ready (root={}, driver={driver_name}, operator={}, planner={}, planner_uid={planner_uid})",
         opts.root.display(),
@@ -204,14 +208,22 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
 
     let planner_srv = Arc::clone(&server);
     let planner_thread = thread::spawn(move || {
-        if let Err(e) = serve_unix_listener_for_role(pl_listener, planner_srv, ClientRole::Planner)
+        if let Err(e) =
+            serve_unix_listener_while(pl_listener, planner_srv, ClientRole::Planner, || {
+                shutdown.load(Ordering::Acquire)
+            })
         {
             eprintln!("alembicd: planner listener exited: {e}");
         }
     });
 
-    let op_res = serve_unix_listener_for_role(op_listener, server, ClientRole::Operator);
+    let op_res = serve_unix_listener_while(op_listener, server, ClientRole::Operator, || {
+        shutdown.load(Ordering::Acquire)
+    });
     let _ = planner_thread.join();
+    let _ = fs::remove_file(&opts.operator_sock);
+    let _ = fs::remove_file(&opts.planner_sock);
+    eprintln!("alembicd: shut down cleanly");
     op_res.map_err(|e| format!("operator listener failed: {e}"))
 }
 

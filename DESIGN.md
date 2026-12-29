@@ -125,5 +125,5 @@ Unverified boundaries outside Lean (guarded by fuzzing, red-team, and QEMU chaos
 
 ## Known Gaps & Next Phase
 
-1. Wire `secret-broker` RAM injection directly into `alembicd`'s `RunWorkspace` path and ship packaging (systemd/NixOS unit) for a dedicated non-root `Planner` UID.
+1. Ship packaging (systemd/NixOS unit) for a dedicated non-root `Planner` UID alongside declarative `alembicd --config`.
 2. Add hardware/TPM-backed monotonic anti-rollback for `boot_state.json` and replace the repository dev signing seed for non-test builds.

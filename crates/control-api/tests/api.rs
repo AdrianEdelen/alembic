@@ -2345,3 +2345,139 @@ fn host_only_disables_ab_boot_and_policy_denied_carries_spec_hash_and_reasons() 
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn run_workspace_hands_off_child_vmm_pid_and_cleans_up_on_panic() {
+    use alembic_control_api::{WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor};
+    struct PidHookExecutor;
+    impl WorkspaceExecutor for PidHookExecutor {
+        fn execute(&self, _req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+            Err("expected execute_with_pid_hook".into())
+        }
+
+        fn execute_with_pid_hook(
+            &self,
+            req: &WorkspaceExecRequest,
+            on_vmm_pid: &dyn Fn(u32),
+        ) -> Result<WorkspaceExecOutcome, String> {
+            let mut child = std::process::Command::new("sleep")
+                .arg("2")
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            let child_pid = child.id();
+            on_vmm_pid(child_pid);
+
+            let status = fs::read_to_string(
+                req.branch_path
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("state.json"),
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = child.kill();
+            let _ = child.wait();
+            if !status.contains(&format!("\"attached_pid\": {child_pid}"))
+                && !status.contains(&format!("\"attached_pid\":{child_pid}"))
+            {
+                return Err(format!("expected attached_pid {child_pid} in state.json"));
+            }
+            Ok(WorkspaceExecOutcome {
+                exit_code: 0,
+                output: format!("pid={child_pid}\n"),
+            })
+        }
+    }
+
+    struct PanicExecutor;
+    impl WorkspaceExecutor for PanicExecutor {
+        fn execute(&self, _req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+            panic!("simulated executor panic");
+        }
+    }
+
+    let root = temp_dir("pid-hook-panic");
+    let uid = current_euid();
+
+    let state = StateManager::open(root.join("s1"), DirCopyDriver).unwrap();
+    let srv = ControlServer::host_only(state, vec![uid], vec![uid])
+        .with_executor(Arc::new(PidHookExecutor));
+    assert!(matches!(
+        srv.handle_request(ControlRequest::InitVolume {
+            name: "work".into(),
+            mode: VolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Trusted,
+        }),
+        ControlResponse::Ok { .. }
+    ));
+    match srv.handle_request(ControlRequest::RunWorkspace {
+        volume: "work".into(),
+        branch_id: "b-pid".into(),
+        intent: BranchIntent::Commit,
+        workspace: workspace_for_branch(
+            "work",
+            "b-pid",
+            MountIntent::BranchCommit,
+            EgressClass::None,
+        ),
+        override_grant: None,
+        rootfs: None,
+        egress_allow: vec![],
+        command: vec!["ok".into()],
+        timeout_secs: Some(5),
+    }) {
+        ControlResponse::Ok {
+            result: ControlResult::RunWorkspace { exit_code: 0, .. },
+        } => {}
+        other => panic!("expected child PID handoff RunWorkspace Ok, got {other:?}"),
+    }
+
+    let state2 = StateManager::open(root.join("s2"), DirCopyDriver).unwrap();
+    let srv2 = ControlServer::host_only(state2, vec![uid], vec![uid])
+        .with_executor(Arc::new(PanicExecutor));
+    assert!(matches!(
+        srv2.handle_request(ControlRequest::InitVolume {
+            name: "work".into(),
+            mode: VolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Trusted,
+        }),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        srv2.handle_request(ControlRequest::RunWorkspace {
+            volume: "work".into(),
+            branch_id: "b-panic".into(),
+            intent: BranchIntent::Commit,
+            workspace: workspace_for_branch(
+                "work",
+                "b-panic",
+                MountIntent::BranchCommit,
+                EgressClass::None,
+            ),
+            override_grant: None,
+            rootfs: None,
+            egress_allow: vec![],
+            command: vec!["boom".into()],
+            timeout_secs: Some(5),
+        }),
+        ControlResponse::Error {
+            code: ErrorCode::Internal,
+            message,
+            ..
+        } if message.contains("panicked")
+    ));
+    match srv2.handle_request(ControlRequest::Status {}) {
+        ControlResponse::Ok {
+            result: ControlResult::Status { branches, .. },
+        } => assert!(
+            branches.is_empty(),
+            "panicked worker must detach and discard branch, got {branches:?}"
+        ),
+        other => panic!("unexpected Status after panic: {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

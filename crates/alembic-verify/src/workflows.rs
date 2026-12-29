@@ -12,12 +12,15 @@ use std::time::Duration;
 
 use alembic::RuntimeAssets;
 use alembic::daemon::{VmmWorkspaceExecutor, bind_role_socket};
-use alembic_ab_boot::BootStore;
 use alembic_control_api::{
     ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, ErrorCode,
     call_unix, current_euid, serve_unix_listener_for_role,
 };
-use alembic_gatekeeper::{EgressClass, Integrity, MountIntent, MountSpec, WorkspaceReq};
+use alembic_egress_proxy::{AllowedTarget, EgressPolicy};
+use alembic_gatekeeper::{
+    EgressClass, Integrity, MountIntent, MountSpec, SecretSpec, WorkspaceReq,
+};
+use alembic_secret_broker::{SecretVault, is_ram_backed_mount};
 use alembicctl::execute;
 use serde_json::Value;
 use state_btrfs::{BranchIntent, CoWDriver, StateManager};
@@ -105,26 +108,46 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
     let state_root = root.join("state");
     let mut state = StateManager::open(&state_root, driver).map_err(|e| e.to_string())?;
     let _ = state.cleanup_uncommitted().map_err(|e| e.to_string())?;
-    let boot = BootStore::new(state_root.join("boot_state.json"));
 
     let mut executor = VmmWorkspaceExecutor::new(assets.clone(), root.join("runtime"));
+    executor.egress_policies.insert(
+        "api-fetch".into(),
+        EgressPolicy {
+            policy_id: "api-fetch".into(),
+            allowed_targets: vec![AllowedTarget {
+                host: "api.allowed.test".into(),
+                port: tls_port,
+                allow_connect: true,
+            }],
+        },
+    );
     executor.extra_ca_pem = Some(ca_pem);
     executor.dns_resolver = Some(Arc::new(|_h: &str, _p: u16| {
         Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
     }));
     executor.allow_private_ips_for_test = true;
 
+    let shm_root = Path::new("/dev/shm");
+    if !is_ram_backed_mount(shm_root) {
+        return Err("/dev/shm is not a verified tmpfs/ramfs mount".into());
+    }
+    let mut vault = SecretVault::open(root.join("vault.json"), SecretVault::generate_key())
+        .map_err(|e| format!("open workflow secret vault: {e}"))?;
+    vault
+        .seal("synth-token", "ws-wf3-synth", b"wf3-secret-ok")
+        .map_err(|e| format!("seal workflow secret: {e}"))?;
+    state
+        .update_policy(|policy| {
+            policy.upsert_secret(SecretSpec {
+                id: "synth-token".into(),
+            })
+        })
+        .map_err(|e| format!("register synth-token in host policy: {e}"))?;
+    executor.secret_vault = Some((Arc::new(vault), shm_root.to_path_buf()));
+
     let uid = current_euid();
     let server = Arc::new(
-        ControlServer::with_config(
-            state,
-            boot,
-            state_root.clone(),
-            [0u8; 32],
-            vec![uid],
-            vec![uid],
-        )
-        .with_executor(Arc::new(executor)),
+        ControlServer::host_only(state, vec![uid], vec![uid]).with_executor(Arc::new(executor)),
     );
     server.reconcile_policy()?;
 
@@ -313,8 +336,7 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
         "[PASS] Workflow 2: Untrusted script saw zero net/secrets; escaping symlink failed closed on commit and discarded with zero drift."
     );
 
-    // --- Scenario 3: Allowlisted HTTPS API fetch via rustls egress-proxy over AF_VSOCK + offline synthesis ---
-    let target_arg = format!("api.allowed.test:{tls_port}");
+    // --- Scenario 3: Allowlisted HTTPS API fetch via named egress_policies + offline secret synthesis ---
     let fetch_cmd = format!(
         "set -e; \
          RESP_OK=$(/bin/busybox printf 'GET https://api.allowed.test:{tls_port}/issue HTTP/1.1\\r\\nHost: api.allowed.test:{tls_port}\\r\\nConnection: close\\r\\n\\r\\n' | /bin/busybox nc 127.0.0.1 3128); \
@@ -336,8 +358,6 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
             "wf3-fetch",
             "--egress",
             "restricted:api-fetch",
-            "--egress-allow",
-            &target_arg,
             "--integrity",
             "untrusted",
             "--yes",
@@ -352,6 +372,7 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
         return Err(format!("workflow 3 HTTPS fetch failed: {s3_fetch}"));
     }
 
+    let sec_prefix = format!("alembic-sec-{}-", std::process::id());
     let s3_synth = run_ctl(
         &op_sock,
         &[
@@ -365,19 +386,31 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
             "none",
             "--integrity",
             "untrusted",
+            "--secret",
+            "synth-token",
             "--yes",
             "--",
             "/bin/busybox",
             "sh",
             "-c",
-            "echo 'offline-synthesis-done' > /var/lib/app/summary.txt",
+            "set -e; test $(/bin/busybox cat /run/alembic/secrets/synth-token) = 'wf3-secret-ok'; echo 'offline-synthesis-done' > /var/lib/app/summary.txt",
         ],
     )?;
     if s3_synth["outcome"] != "committed" || s3_synth["exit_code"].as_i64() != Some(0) {
         return Err(format!("workflow 3 offline synthesis failed: {s3_synth}"));
     }
+    if let Ok(entries) = fs::read_dir(shm_root) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&sec_prefix) {
+                return Err(format!(
+                    "workflow 3 leaked ephemeral secret RAM dir {}",
+                    entry.path().display()
+                ));
+            }
+        }
+    }
     println!(
-        "[PASS] Workflow 3: Allowlisted HTTPS fetch via rustls AF_VSOCK proxy succeeded (403 on evil.test & raw IP), followed by offline synthesis."
+        "[PASS] Workflow 3: Named egress policy HTTPS fetch via rustls AF_VSOCK proxy succeeded (403 on evil.test & raw IP), followed by offline RAM-secret synthesis with clean wipe."
     );
 
     // --- Scenario 4: Covert planner-bridge rejection on live planner.sock ---

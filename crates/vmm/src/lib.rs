@@ -396,9 +396,9 @@ impl RunningBox {
             let _ = self.ch_child.kill();
             let _ = self.ch_child.wait();
         }
-        // Give virtiofsd a brief moment to exit cleanly after vhost-user disconnect.
-        let deadline = Instant::now() + Duration::from_millis(500);
+        // Give each virtiofsd child its own brief deadline to exit cleanly after disconnect.
         for child in &mut self.virtiofsd_children {
+            let deadline = Instant::now() + Duration::from_millis(250);
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
@@ -609,7 +609,17 @@ pub fn stop_box(mut running: RunningBox) -> Result<(), VmmError> {
 
 /// Boot an ephemeral workspace microVM, wait for clean guest poweroff, and return output.
 pub fn run_ephemeral(cfg: &BoxConfig, timeout: Duration) -> Result<EphemeralResult, VmmError> {
+    run_ephemeral_with_hook(cfg, timeout, |_| {})
+}
+
+/// Like [`run_ephemeral`], invoking `on_vmm_pid` with the child VMM PID immediately after boot.
+pub fn run_ephemeral_with_hook<F: FnOnce(u32)>(
+    cfg: &BoxConfig,
+    timeout: Duration,
+    on_vmm_pid: F,
+) -> Result<EphemeralResult, VmmError> {
     let mut running = boot_box(cfg)?;
+    on_vmm_pid(running.vmm_pid());
     let deadline = Instant::now() + timeout;
 
     let vmm_status = loop {

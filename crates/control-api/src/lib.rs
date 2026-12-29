@@ -2,13 +2,13 @@
 
 pub mod peer_cred;
 
-pub use peer_cred::{PeerCred, current_euid, peer_cred};
+pub use peer_cred::{PeerCred, current_euid, install_shutdown_handler, peer_cred};
 pub use server::{
     ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, EgressTarget,
     ErrorCode, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, WorkspaceExecOutcome, WorkspaceExecRequest,
     WorkspaceExecutor, bind_unix_socket, call_unix, call_unix_with_timeout, handle_unix_stream,
     handle_unix_stream_for_role, serve_unix_listener, serve_unix_listener_for_role,
-    serve_unix_listener_until,
+    serve_unix_listener_until, serve_unix_listener_while,
 };
 
 #[forbid(unsafe_code)]
@@ -90,6 +90,15 @@ mod server {
     /// Pluggable server-side VM/sandbox runner invoked without holding `ControlServer`'s state lock.
     pub trait WorkspaceExecutor: Send + Sync {
         fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String>;
+
+        /// Variant that notifies `on_vmm_pid` once the child microVM PID is known.
+        fn execute_with_pid_hook(
+            &self,
+            req: &WorkspaceExecRequest,
+            _on_vmm_pid: &dyn Fn(u32),
+        ) -> Result<WorkspaceExecOutcome, String> {
+            self.execute(req)
+        }
     }
 
     /// Caller privilege tier enforced at the Unix socket boundary (`SO_PEERCRED` + op gating).
@@ -1393,21 +1402,33 @@ mod server {
             command: args.command,
             timeout,
         };
-        let exec_res = executor.execute(&exec_req);
+        let branch_id_for_hook = args.branch_id.clone();
+        let on_vmm_pid = |vmm_pid: u32| {
+            if let Ok(mut guard) = backend.lock() {
+                let _ = guard.state.transfer_branch_attachment(
+                    &branch_id_for_hook,
+                    std::process::id(),
+                    vmm_pid,
+                );
+            }
+        };
+        let exec_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor.execute_with_pid_hook(&exec_req, &on_vmm_pid)
+        }));
 
         let Ok(mut guard) = backend.lock() else {
             return ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
         };
         let detach_res = guard.state.detach_branch(&args.branch_id);
         let outcome = match exec_res {
-            Ok(out) => {
+            Ok(Ok(out)) => {
                 if let Err(e) = detach_res {
                     let _ = guard.state.discard_branch(&args.branch_id);
                     return map_state_err(e);
                 }
                 out
             }
-            Err(msg) => {
+            Ok(Err(msg)) => {
                 let _ = guard.state.discard_branch(&args.branch_id);
                 let code = if msg.contains("egress") || msg.contains("fail closed") {
                     ErrorCode::PolicyDenied
@@ -1415,6 +1436,13 @@ mod server {
                     ErrorCode::Internal
                 };
                 return ControlResponse::err(code, msg);
+            }
+            Err(_) => {
+                let _ = guard.state.discard_branch(&args.branch_id);
+                return ControlResponse::err(
+                    ErrorCode::Internal,
+                    "workspace executor panicked; branch detached and discarded",
+                );
             }
         };
 
@@ -1899,9 +1927,20 @@ mod server {
         role: ClientRole,
         shutdown: Arc<AtomicBool>,
     ) -> io::Result<()> {
+        serve_unix_listener_while(listener, server, role, || shutdown.load(Ordering::Acquire))
+    }
+
+    /// Serve newline-delimited JSON-RPC requests while `!is_shutdown()`, then drain in-flight
+    /// workers for up to 10 seconds before returning.
+    pub fn serve_unix_listener_while<D: CoWDriver + Send + 'static>(
+        listener: UnixListener,
+        server: Arc<ControlServer<D>>,
+        role: ClientRole,
+        is_shutdown: impl Fn() -> bool,
+    ) -> io::Result<()> {
         listener.set_nonblocking(true)?;
         let active = Arc::new(AtomicUsize::new(0));
-        while !shutdown.load(Ordering::Acquire) {
+        while !is_shutdown() {
             let stream = match listener.accept() {
                 Ok((s, _)) => {
                     let _ = s.set_nonblocking(false);
@@ -1926,6 +1965,10 @@ mod server {
                 let _guard = guard;
                 let _ = handle_unix_stream_for_role(stream, &srv, role);
             });
+        }
+        let drain_deadline = Instant::now() + Duration::from_secs(10);
+        while active.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(25));
         }
         Ok(())
     }

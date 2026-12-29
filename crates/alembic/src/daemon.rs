@@ -21,7 +21,9 @@ use alembic_gatekeeper::{EgressClass, validate_id};
 use alembic_secret_broker::{
     InjectedSecretDir, SecretVault, is_ram_backed_mount, sweep_stale_ram_dirs,
 };
-use alembic_vmm::{BoxConfig, EgressVsockBridge, ResourceLimits, StateMount, run_ephemeral};
+use alembic_vmm::{
+    BoxConfig, EgressVsockBridge, ResourceLimits, StateMount, run_ephemeral_with_hook,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -335,8 +337,12 @@ impl VmmWorkspaceExecutor {
     }
 }
 
-impl WorkspaceExecutor for VmmWorkspaceExecutor {
-    fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+impl VmmWorkspaceExecutor {
+    fn execute_inner(
+        &self,
+        req: &WorkspaceExecRequest,
+        on_vmm_pid: &dyn Fn(u32),
+    ) -> Result<WorkspaceExecOutcome, String> {
         let rootfs_dir = self.resolve_rootfs(req.rootfs.as_deref())?;
         let egress_pol = self.resolve_egress_policy(req)?;
         if egress_pol.is_some()
@@ -440,7 +446,7 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
             virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
         };
 
-        let res = run_ephemeral(&cfg, req.timeout);
+        let res = run_ephemeral_with_hook(&cfg, req.timeout, on_vmm_pid);
         drop(injected_secrets);
         drop(egress_proxy_handle);
         let outcome = res.map_err(|e| e.to_string())?;
@@ -448,6 +454,20 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
             exit_code: outcome.exit_code,
             output: outcome.serial_log,
         })
+    }
+}
+
+impl WorkspaceExecutor for VmmWorkspaceExecutor {
+    fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+        self.execute_inner(req, &|_| {})
+    }
+
+    fn execute_with_pid_hook(
+        &self,
+        req: &WorkspaceExecRequest,
+        on_vmm_pid: &dyn Fn(u32),
+    ) -> Result<WorkspaceExecOutcome, String> {
+        self.execute_inner(req, on_vmm_pid)
     }
 }
 
