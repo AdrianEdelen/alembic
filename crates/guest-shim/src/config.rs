@@ -1,6 +1,203 @@
-//! Pure configuration and kernel command-line parsing for `alembic-guest-shim`.
+//! Pure configuration, kernel command-line, and OCI metadata parsing for `alembic-guest-shim`.
 //!
-//! Kept strictly free of syscalls and I/O so all parsing logic is unit-testable.
+//! Kept strictly free of syscalls and I/O so all parsing and validation logic is unit-testable.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_OCI_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const MAX_OCI_META_BYTES: u64 = 64 * 1024;
+const MAX_ENV_VARS: usize = 128;
+const MAX_ENV_ENTRY_BYTES: usize = 4096;
+
+const BLOCKED_ENV_KEYS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_DEBUG",
+    "GCONV_PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+];
+
+const PROXY_ENV_KEYS: &[&str] = &["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"];
+
+/// Runtime OCI launch metadata read from `/etc/alembic/oci-meta.json` inside the guest rootfs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestOciMeta {
+    #[serde(default)]
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+}
+
+/// Strictly parsed and validated OCI launch configuration ready for `Command`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedOciLaunch {
+    pub env: BTreeMap<String, String>,
+    pub path_env: String,
+    pub working_dir: Option<String>,
+}
+
+pub fn parse_and_validate_oci_meta(raw: &[u8]) -> Result<GuestOciMeta, String> {
+    if raw.len() as u64 > MAX_OCI_META_BYTES {
+        return Err(format!(
+            "oci-meta.json exceeds {MAX_OCI_META_BYTES} byte limit"
+        ));
+    }
+    let meta: GuestOciMeta =
+        serde_json::from_slice(raw).map_err(|e| format!("invalid oci-meta.json: {e}"))?;
+    validate_oci_meta(&meta)?;
+    Ok(meta)
+}
+
+pub fn validate_oci_meta(meta: &GuestOciMeta) -> Result<(), String> {
+    for arg in &meta.argv {
+        if arg.is_empty() || arg.contains(['\0', '\r', '\n']) {
+            return Err(format!("invalid oci-meta argv element {arg:?}"));
+        }
+    }
+    let _ = prepare_launch_env(&meta.env, None)?;
+    if let Some(wd) = meta.working_dir.as_deref() {
+        validate_working_dir(wd)?;
+    }
+    Ok(())
+}
+
+pub fn validate_working_dir(wd: &str) -> Result<(), String> {
+    if wd.is_empty() || !wd.starts_with('/') || wd.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+        return Err(format!("invalid OCI working_dir {wd:?}"));
+    }
+    if Path::new(wd)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!("OCI working_dir {wd:?} must not contain '..'"));
+    }
+    Ok(())
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn validate_path_env(path_val: &str) -> Result<(), String> {
+    if path_val.is_empty() {
+        return Err("OCI PATH must not be empty".to_string());
+    }
+    for seg in path_val.split(':') {
+        if seg.is_empty() || !seg.starts_with('/') {
+            return Err(format!("OCI PATH entry {seg:?} must be absolute"));
+        }
+        if Path::new(seg)
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        {
+            return Err(format!(
+                "OCI PATH entry {seg:?} must not contain '.' or '..'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build the sanitized child environment map from untrusted `oci_env` entries and an optional
+/// guest-shim-owned egress proxy URL.
+pub fn prepare_launch_env(
+    oci_env: &[String],
+    egress_proxy_url: Option<&str>,
+) -> Result<(BTreeMap<String, String>, String), String> {
+    if oci_env.len() > MAX_ENV_VARS {
+        return Err(format!("OCI env exceeds {MAX_ENV_VARS} entries"));
+    }
+    let mut env = BTreeMap::new();
+    for entry in oci_env {
+        if entry.len() > MAX_ENV_ENTRY_BYTES {
+            return Err("OCI env entry exceeds size limit".to_string());
+        }
+        if entry.contains(['\0', '\r', '\n']) {
+            return Err(format!("OCI env entry contains control chars: {entry:?}"));
+        }
+        let Some((key, val)) = entry.split_once('=') else {
+            return Err(format!("OCI env entry missing '=': {entry:?}"));
+        };
+        if !is_valid_env_key(key) {
+            return Err(format!("invalid OCI env key {key:?}"));
+        }
+        if BLOCKED_ENV_KEYS.contains(&key) {
+            return Err(format!("blocked dangerous OCI env key {key:?}"));
+        }
+        // Ignore proxy vars from untrusted image metadata; only guest-shim injects them.
+        if PROXY_ENV_KEYS.contains(&key) {
+            continue;
+        }
+        if key == "PATH" {
+            validate_path_env(val)?;
+        }
+        env.insert(key.to_string(), val.to_string());
+    }
+
+    let path_env = env
+        .entry("PATH".to_string())
+        .or_insert_with(|| DEFAULT_OCI_PATH.to_string())
+        .clone();
+    env.entry("HOME".to_string())
+        .or_insert_with(|| "/tmp".to_string());
+
+    if let Some(proxy_url) = egress_proxy_url {
+        for key in PROXY_ENV_KEYS {
+            env.insert((*key).to_string(), proxy_url.to_string());
+        }
+    }
+    Ok((env, path_env))
+}
+
+pub fn prepare_oci_launch(
+    meta: Option<&GuestOciMeta>,
+    egress_proxy_url: Option<&str>,
+) -> Result<PreparedOciLaunch, String> {
+    let (oci_env, working_dir) = match meta {
+        Some(m) => {
+            if let Some(wd) = m.working_dir.as_deref() {
+                validate_working_dir(wd)?;
+            }
+            (m.env.as_slice(), m.working_dir.clone())
+        }
+        None => (&[][..], None),
+    };
+    let (env, path_env) = prepare_launch_env(oci_env, egress_proxy_url)?;
+    Ok(PreparedOciLaunch {
+        env,
+        path_env,
+        working_dir,
+    })
+}
+
+/// Resolve `program` using `path_env` when it contains no `'/'`.
+pub fn resolve_executable(program: &str, path_env: &str) -> PathBuf {
+    if program.contains('/') {
+        return PathBuf::from(program);
+    }
+    for dir in path_env.split(':').filter(|d| !d.is_empty()) {
+        let candidate = Path::new(dir).join(program);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(program)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShimConfig {
@@ -87,18 +284,32 @@ pub fn parse_argv_file(contents: &str) -> Result<Vec<String>, String> {
 }
 
 /// Resolve the command to execute: CLI args passed to `/init` after `--` override
-/// the baked `/etc/alembic/argv` (used for ephemeral workspace commands).
-pub fn resolve_command(
+/// `/etc/alembic/oci-meta.json` `argv`, which overrides the baked `/etc/alembic/argv`.
+pub fn resolve_command_with_meta(
     cli_args: &[String],
+    oci_meta: Option<&GuestOciMeta>,
     argv_file: Option<&str>,
 ) -> Result<Vec<String>, String> {
     if !cli_args.is_empty() {
         return Ok(cli_args.to_vec());
     }
+    if let Some(meta) = oci_meta
+        && !meta.argv.is_empty()
+    {
+        return Ok(meta.argv.clone());
+    }
     match argv_file {
         Some(contents) => parse_argv_file(contents),
         None => Err("no command passed and /etc/alembic/argv missing".to_string()),
     }
+}
+
+#[cfg(test)]
+pub fn resolve_command(
+    cli_args: &[String],
+    argv_file: Option<&str>,
+) -> Result<Vec<String>, String> {
+    resolve_command_with_meta(cli_args, None, argv_file)
 }
 
 #[cfg(test)]
@@ -158,5 +369,67 @@ mod tests {
 
         assert!(parse_argv_file("\n\n").is_err());
         assert!(resolve_command(&[], None).is_err());
+    }
+
+    #[test]
+    fn oci_meta_validation_blocks_malicious_env_path_and_workdir() {
+        let valid = br#"{
+            "argv": ["python3", "-c", "print(1)"],
+            "env": ["PATH=/usr/local/bin:/usr/bin:/bin", "FOO=bar=baz", "HTTP_PROXY=http://evil.test"],
+            "working_dir": "/opt/work"
+        }"#;
+        let meta = parse_and_validate_oci_meta(valid).unwrap();
+        let launch = prepare_oci_launch(Some(&meta), Some("http://127.0.0.1:3128")).unwrap();
+        assert_eq!(launch.env.get("FOO").map(String::as_str), Some("bar=baz"));
+        assert_eq!(
+            launch.env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:3128")
+        );
+        assert_eq!(
+            launch.env.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:3128")
+        );
+        assert_eq!(launch.working_dir.as_deref(), Some("/opt/work"));
+        assert_eq!(launch.path_env, "/usr/local/bin:/usr/bin:/bin");
+
+        // CLI override wins over oci-meta.json argv.
+        let cli = vec!["/bin/sh".into(), "-c".into(), "true".into()];
+        assert_eq!(
+            resolve_command_with_meta(&cli, Some(&meta), None).unwrap(),
+            cli
+        );
+        assert_eq!(
+            resolve_command_with_meta(&[], Some(&meta), None).unwrap(),
+            vec!["python3", "-c", "print(1)"]
+        );
+
+        // Proxy vars are stripped when no egress bridge is active.
+        let no_proxy = prepare_oci_launch(Some(&meta), None).unwrap();
+        assert!(!no_proxy.env.contains_key("HTTP_PROXY"));
+        assert!(!no_proxy.env.contains_key("HTTPS_PROXY"));
+
+        let bad_cases: &[&[u8]] = &[
+            br#"{"env": ["LD_PRELOAD=/tmp/evil.so"]}"#,
+            br#"{"env": ["LD_AUDIT=/tmp/evil.so"]}"#,
+            br#"{"env": ["BASH_ENV=/tmp/evil.sh"]}"#,
+            br#"{"env": ["GCONV_PATH=/tmp/g"]}"#,
+            br#"{"env": ["NO_EQUALS"]}"#,
+            br#"{"env": ["1BAD=x"]}"#,
+            br#"{"env": ["OK=bad\nline"]}"#,
+            br#"{"env": ["PATH=relative:/bin"]}"#,
+            br#"{"env": ["PATH=.:/bin"]}"#,
+            br#"{"env": ["PATH=/bin/../usr/bin"]}"#,
+            br#"{"working_dir": "relative/dir"}"#,
+            br#"{"working_dir": "/opt/../etc"}"#,
+            br#"{"unknown_field": true}"#,
+            br#"{"argv": [""]}"#,
+        ];
+        for raw in bad_cases {
+            assert!(
+                parse_and_validate_oci_meta(raw).is_err(),
+                "expected rejection for {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
     }
 }

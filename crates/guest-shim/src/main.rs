@@ -3,22 +3,32 @@
 mod config;
 mod sys;
 
-use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use config::{ShimConfig, resolve_command};
+use config::{
+    GuestOciMeta, MAX_OCI_META_BYTES, ShimConfig, parse_and_validate_oci_meta, prepare_oci_launch,
+    resolve_command_with_meta, resolve_executable,
+};
 
 const MODULES_DIR: &str = "/modules";
 const NEWROOT_DIR: &str = "/newroot";
 const STATE_MOUNT: &str = "/var/lib/app";
 const SECRETS_MOUNT: &str = "/run/alembic/secrets";
 const ARGV_PATH: &str = "/etc/alembic/argv";
+const OCI_META_PATH: &str = "/etc/alembic/oci-meta.json";
+
+#[cfg(target_arch = "aarch64")]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o400000;
 
 fn main() {
     let exit_code = match run() {
@@ -82,8 +92,14 @@ fn run() -> Result<i32, String> {
     }
 
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let oci_meta = load_oci_meta(Path::new(OCI_META_PATH))?;
     let argv_contents = fs::read_to_string(ARGV_PATH).ok();
-    let argv = resolve_command(&cli_args, argv_contents.as_deref())?;
+    let argv = resolve_command_with_meta(&cli_args, oci_meta.as_ref(), argv_contents.as_deref())?;
+
+    let proxy_url = cfg
+        .egress_bridge()
+        .map(|(_, local_port)| format!("http://127.0.0.1:{local_port}"));
+    let launch = prepare_oci_launch(oci_meta.as_ref(), proxy_url.as_deref())?;
 
     if sys::is_pid_one() {
         // Unlink serial/console device nodes before launching the untrusted app.
@@ -93,12 +109,23 @@ fn run() -> Result<i32, String> {
         }
     }
 
-    let mut cmd = Command::new(&argv[0]);
+    let program = resolve_executable(&argv[0], &launch.path_env);
+    let mut cmd = Command::new(&program);
     cmd.args(&argv[1..])
-        .env("PATH", "/bin:/usr/bin")
-        .env("HOME", "/tmp")
+        .env_clear()
+        .envs(&launch.env)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(wd) = &launch.working_dir {
+        let meta =
+            fs::symlink_metadata(wd).map_err(|e| format!("stat OCI working_dir {wd}: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(format!(
+                "OCI working_dir {wd:?} must be a real directory (symlink rejected)"
+            ));
+        }
+        cmd.current_dir(wd);
+    }
     if sys::is_pid_one() {
         // SAFETY: `drop_untrusted_app_privileges` invokes only async-signal-safe Linux syscalls
         // (`prctl`, `setgroups`, `setgid`, `setuid`) with scalar/null arguments.
@@ -106,12 +133,9 @@ fn run() -> Result<i32, String> {
             cmd.pre_exec(sys::drop_untrusted_app_privileges);
         }
     }
-    if let Some((_, local_port)) = cfg.egress_bridge() {
-        let proxy_url = format!("http://127.0.0.1:{local_port}");
-        cmd.env("HTTP_PROXY", &proxy_url)
-            .env("http_proxy", &proxy_url);
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("spawn {}: {e}", argv[0]))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", program.display()))?;
 
     // Prefix every untrusted app output line so it cannot spoof `alembic-guest-shim: exit=...`.
     let out_handle = child
@@ -132,6 +156,35 @@ fn run() -> Result<i32, String> {
     }
 
     Ok(status.code().unwrap_or(1))
+}
+
+fn load_oci_meta(path: &Path) -> Result<Option<GuestOciMeta>, String> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open {}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    if meta.len() > MAX_OCI_META_BYTES {
+        return Err(format!(
+            "{} exceeds {MAX_OCI_META_BYTES} byte limit",
+            path.display()
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_OCI_META_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    parse_and_validate_oci_meta(&raw).map(Some)
 }
 
 fn forward_prefixed<R: Read>(reader: R, prefix: &str) {

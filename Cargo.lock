@@ -93,6 +93,10 @@ dependencies = [
 [[package]]
 name = "alembic-guest-shim"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "alembic-http1"
