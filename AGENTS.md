@@ -19,6 +19,8 @@ From [`DESIGN.md`](./DESIGN.md):
 - **Reuse existing code before writing new code.** Check workspace crates and shared helpers first; avoid duplicating utilities, lock helpers, or test harnesses.
 - **Keep prose dry and technical.** Avoid marketing language, filler headings, boilerplate summaries, or internal workflow jargon.
 - **Use disciplined git commits.** Work on focused feature branches (never commit directly to `main`). Group changes into logical, self-contained commits that can be reviewed or cherry-picked independently—neither mega-dumps nor trivial churn.
+- **Verify integration contracts with realistic artifacts, not only toy stand-ins.** Do not treat a format, protocol, or runtime path as proven when tested only against minimal static test fixtures; exercise real upstream workloads through the actual user-facing entrypoint to expose linking, environment, and packaging seams.
+- **Review the user and distribution boundary alongside the TCB.** Architecture and security reviews must also examine host setup assumptions, packaging coupling, and daily workflow ergonomics—not only core isolation invariants.
 
 ## Key Rules
 
