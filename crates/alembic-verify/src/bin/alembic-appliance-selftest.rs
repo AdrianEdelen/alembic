@@ -23,7 +23,8 @@ fn run(stage: &str) -> Result<(), String> {
     let state_driver = env::var("ALEMBIC_STATE_DRIVER").unwrap_or_else(|_| "btrfs".to_string());
     let control_sock = env_path("ALEMBIC_CONTROL_SOCK", "/run/alembic/control.sock");
     let planner_sock = env_path("ALEMBIC_PLANNER_SOCK", "/run/alembic/planner.sock");
-    let seed_binary = env_path("ALEMBIC_SEED_BINARY", "/bin/alembic");
+    let os_update_sock = env_path("ALEMBIC_OS_UPDATE_SOCK", "/run/alembic/os-update.sock");
+    let seed_binary = env_path("ALEMBIC_SEED_BINARY", "/bin/alembicd");
     let seed_gen_meta = env_path("ALEMBIC_SEED_GEN_META", "/opt/alembic/seed-gen.json");
     let gen2_meta = env_path("ALEMBIC_GEN2_META", "/opt/alembic/gen-2.json");
     let gen3_meta = env_path("ALEMBIC_GEN3_META", "/opt/alembic/gen-3.json");
@@ -32,6 +33,7 @@ fn run(stage: &str) -> Result<(), String> {
         "selftest" => run_selftest(
             &control_sock,
             &planner_sock,
+            &os_update_sock,
             &state_root,
             &seed_binary,
             &gen2_meta,
@@ -41,14 +43,16 @@ fn run(stage: &str) -> Result<(), String> {
         "verify-rollback" => run_verify_rollback(
             &boot_env,
             &control_sock,
+            &os_update_sock,
             &state_root,
             &seed_binary,
             &gen3_meta,
         ),
-        "confirm-trial" => run_confirm_trial(&boot_env, &control_sock),
+        "confirm-trial" => run_confirm_trial(&boot_env, &os_update_sock),
         "verify-confirmed" => run_verify_confirmed(
             &boot_env,
             &control_sock,
+            &os_update_sock,
             &state_root,
             &seed_binary,
             &seed_gen_meta,

@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use alembic_ab_boot::update_api::{
+    UpdateRequest, UpdateResponse, UpdateResult, call_unix as call_update_unix,
+};
 use alembic_ab_boot::{GenerationMeta, Slot, sha256_file};
 use alembic_control_api::{ControlRequest, ControlResponse, ControlResult, ErrorCode, call_unix};
 use alembic_gatekeeper::{
@@ -369,8 +372,30 @@ fn verify_btrfs_squota_enospc(state_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn update_rpc_ok(socket_path: &Path, req: &UpdateRequest) -> Result<UpdateResult, String> {
+    match call_update_unix(socket_path, req)
+        .map_err(|e| format!("os-update api call failed: {e}"))?
+    {
+        UpdateResponse::Ok { result } => Ok(result),
+        UpdateResponse::Error { message } => Err(format!("os-update api error: {message}")),
+    }
+}
+
+fn update_rpc_expect_error(
+    socket_path: &Path,
+    req: &UpdateRequest,
+    label: &str,
+) -> Result<(), String> {
+    match call_update_unix(socket_path, req)
+        .map_err(|e| format!("{label}: os-update api call failed: {e}"))?
+    {
+        UpdateResponse::Error { .. } => Ok(()),
+        other => Err(format!("{label}: expected error, got {other:?}")),
+    }
+}
+
 fn stage_signed_generation(
-    operator_socket: &Path,
+    os_update_socket: &Path,
     state_root: &Path,
     seed_binary: &Path,
     gen_meta_path: &Path,
@@ -386,9 +411,9 @@ fn stage_signed_generation(
     })?;
     let artifact_str = artifact_path.display().to_string();
 
-    match rpc_ok(
-        operator_socket,
-        &ControlRequest::StageUpgrade {
+    match update_rpc_ok(
+        os_update_socket,
+        &UpdateRequest::StageUpgrade {
             generation: gen_meta.id.clone(),
             version: gen_meta.version,
             artifact_sha256: gen_meta.image_sha256.clone(),
@@ -397,7 +422,7 @@ fn stage_signed_generation(
             artifact_path: artifact_str,
         },
     )? {
-        ControlResult::StageUpgrade { boot }
+        UpdateResult::StageUpgrade { boot }
             if boot.active_slot == Slot::A
                 && boot.pending_slot == Some(Slot::B)
                 && boot.gen_b.as_ref().map(|g| g.id.as_str()) == Some(expected_gen_id) => {}
@@ -422,15 +447,24 @@ fn stage_signed_generation(
 pub fn run_selftest(
     operator_socket: &Path,
     planner_socket: &Path,
+    os_update_socket: &Path,
     state_root: &Path,
     seed_binary: &Path,
     gen2_meta_path: &Path,
     live_appliance: bool,
 ) -> Result<(), String> {
-    // 1. Status
+    // 1. Status (runtime + OS-owned update endpoint)
     match rpc_ok(operator_socket, &ControlRequest::Status {})? {
-        ControlResult::Status { boot: Some(b), .. } if b.active_slot == Slot::A => {}
+        ControlResult::Status { .. } => {}
         other => return Err(format!("selftest: unexpected initial Status: {other:?}")),
+    }
+    match update_rpc_ok(os_update_socket, &UpdateRequest::Status {})? {
+        UpdateResult::Status { boot } if boot.active_slot == Slot::A => {}
+        other => {
+            return Err(format!(
+                "selftest: unexpected initial update Status: {other:?}"
+            ));
+        }
     }
 
     // 2. InitVolume("app", Branchable) as Operator (defaults to Sensitive + Trusted in HostPolicy).
@@ -556,11 +590,11 @@ pub fn run_selftest(
     if live_appliance {
         verify_live_cgroup_nonroot_vm(operator_socket, state_root, &branch_path)?;
         verify_btrfs_squota_enospc(state_root)?;
-        match rpc_ok(operator_socket, &ControlRequest::Status {})? {
-            ControlResult::Status { boot: Some(b), .. } if b.active_slot == Slot::A => {}
+        match update_rpc_ok(os_update_socket, &UpdateRequest::Status {})? {
+            UpdateResult::Status { boot } if boot.active_slot == Slot::A => {}
             other => {
                 return Err(format!(
-                    "selftest: unexpected post-squota Status: {other:?}"
+                    "selftest: unexpected post-squota update Status: {other:?}"
                 ));
             }
         }
@@ -637,9 +671,9 @@ pub fn run_selftest(
     let artifact_str = artifact_path.display().to_string();
 
     // 6a. Tampered Ed25519 signature MUST be rejected without installing Slot B.
-    rpc_expect_error(
-        operator_socket,
-        &ControlRequest::StageUpgrade {
+    update_rpc_expect_error(
+        os_update_socket,
+        &UpdateRequest::StageUpgrade {
             generation: gen2.id.clone(),
             version: gen2.version,
             artifact_sha256: gen2.image_sha256.clone(),
@@ -647,14 +681,13 @@ pub fn run_selftest(
             signature_hex: flip_first_hex_char(&gen2.signature_hex),
             artifact_path: artifact_str.clone(),
         },
-        ErrorCode::BootError,
         "selftest StageUpgrade tampered signature",
     )?;
 
     // 6b. Security-version downgrade (security_version=0 < min_security_version=1) MUST be rejected.
-    rpc_expect_error(
-        operator_socket,
-        &ControlRequest::StageUpgrade {
+    update_rpc_expect_error(
+        os_update_socket,
+        &UpdateRequest::StageUpgrade {
             generation: gen2.id.clone(),
             version: gen2.version,
             artifact_sha256: gen2.image_sha256.clone(),
@@ -662,7 +695,6 @@ pub fn run_selftest(
             signature_hex: gen2.signature_hex.clone(),
             artifact_path: artifact_str,
         },
-        ErrorCode::BootError,
         "selftest StageUpgrade security_version downgrade",
     )?;
 
@@ -676,7 +708,7 @@ pub fn run_selftest(
 
     // 6c. Genuine pre-signed gen-2 stages atomically and installs slots/b/gen itself.
     stage_signed_generation(
-        operator_socket,
+        os_update_socket,
         state_root,
         seed_binary,
         gen2_meta_path,
@@ -707,6 +739,7 @@ pub fn verify_trial_decision(env: &BootEnv) -> Result<(), String> {
 pub fn run_verify_rollback(
     env: &BootEnv,
     operator_socket: &Path,
+    os_update_socket: &Path,
     state_root: &Path,
     seed_binary: &Path,
     gen3_meta_path: &Path,
@@ -721,13 +754,10 @@ pub fn run_verify_rollback(
         ));
     }
 
-    let (volumes, branches, boot) = match rpc_ok(operator_socket, &ControlRequest::Status {})? {
+    let (volumes, branches) = match rpc_ok(operator_socket, &ControlRequest::Status {})? {
         ControlResult::Status {
-            volumes,
-            branches,
-            boot,
-            ..
-        } => (volumes, branches, boot),
+            volumes, branches, ..
+        } => (volumes, branches),
         other => return Err(format!("verify-rollback: unexpected Status: {other:?}")),
     };
 
@@ -737,7 +767,14 @@ pub fn run_verify_rollback(
         ));
     }
 
-    let boot = boot.ok_or_else(|| "verify-rollback: boot state missing".to_string())?;
+    let boot = match update_rpc_ok(os_update_socket, &UpdateRequest::Status {})? {
+        UpdateResult::Status { boot } => boot,
+        other => {
+            return Err(format!(
+                "verify-rollback: unexpected update Status: {other:?}"
+            ));
+        }
+    };
     if boot.active_slot != Slot::A
         || boot.pending_slot.is_some()
         || boot.last_rollback_from != Some(Slot::B)
@@ -762,7 +799,7 @@ pub fn run_verify_rollback(
 
     // Stage signed gen-3 (version=3, sv=3) into Slot B for Boot 4 (`confirm-trial`).
     stage_signed_generation(
-        operator_socket,
+        os_update_socket,
         state_root,
         seed_binary,
         gen3_meta_path,
@@ -776,19 +813,19 @@ pub fn run_verify_rollback(
 }
 
 /// Boot 4 (`confirm-trial`): assert trial boot of `gen-3` on Slot B and call
-/// `ControlRequest::ConfirmBoot { slot: Slot::B }` over `/run/alembic/control.sock`.
-pub fn run_confirm_trial(env: &BootEnv, operator_socket: &Path) -> Result<(), String> {
+/// `UpdateRequest::ConfirmBoot { slot: Slot::B }` over `/run/alembic/os-update.sock`.
+pub fn run_confirm_trial(env: &BootEnv, os_update_socket: &Path) -> Result<(), String> {
     if env.kind != "trial" || env.slot != "b" || env.gen_id != "gen-3" {
         return Err(format!(
             "confirm-trial expected kind=trial slot=b gen=gen-3, got {env:?}"
         ));
     }
 
-    match rpc_ok(
-        operator_socket,
-        &ControlRequest::ConfirmBoot { slot: Slot::B },
+    match update_rpc_ok(
+        os_update_socket,
+        &UpdateRequest::ConfirmBoot { slot: Slot::B },
     )? {
-        ControlResult::ConfirmBoot { boot }
+        UpdateResult::ConfirmBoot { boot }
             if boot.active_slot == Slot::B
                 && boot.pending_slot.is_none()
                 && boot.min_security_version == 3 => {}
@@ -810,6 +847,7 @@ pub fn run_confirm_trial(env: &BootEnv, operator_socket: &Path) -> Result<(), St
 pub fn run_verify_confirmed(
     env: &BootEnv,
     operator_socket: &Path,
+    os_update_socket: &Path,
     state_root: &Path,
     seed_binary: &Path,
     seed_gen_meta_path: &Path,
@@ -825,13 +863,10 @@ pub fn run_verify_confirmed(
         ));
     }
 
-    let (volumes, branches, boot) = match rpc_ok(operator_socket, &ControlRequest::Status {})? {
+    let (volumes, branches) = match rpc_ok(operator_socket, &ControlRequest::Status {})? {
         ControlResult::Status {
-            volumes,
-            branches,
-            boot,
-            ..
-        } => (volumes, branches, boot),
+            volumes, branches, ..
+        } => (volumes, branches),
         other => return Err(format!("verify-confirmed: unexpected Status: {other:?}")),
     };
 
@@ -841,7 +876,14 @@ pub fn run_verify_confirmed(
         ));
     }
 
-    let boot = boot.ok_or_else(|| "verify-confirmed: boot state missing".to_string())?;
+    let boot = match update_rpc_ok(os_update_socket, &UpdateRequest::Status {})? {
+        UpdateResult::Status { boot } => boot,
+        other => {
+            return Err(format!(
+                "verify-confirmed: unexpected update Status: {other:?}"
+            ));
+        }
+    };
     if boot.active_slot != Slot::B || boot.pending_slot.is_some() || boot.min_security_version != 3
     {
         return Err(format!(
@@ -861,7 +903,7 @@ pub fn run_verify_confirmed(
         ));
     }
 
-    // Verify monotonic security_version=2 floor rejects validly signed sv=1 downgrade (`seed-gen.json`).
+    // Verify monotonic security_version=3 floor rejects validly signed sv=1 downgrade (`seed-gen.json`).
     let seed_gen = load_generation_meta(seed_gen_meta_path)?;
     if seed_gen.security_version != 1 {
         return Err(format!(
@@ -875,9 +917,9 @@ pub fn run_verify_confirmed(
             seed_binary.display()
         )
     })?;
-    rpc_expect_error(
-        operator_socket,
-        &ControlRequest::StageUpgrade {
+    update_rpc_expect_error(
+        os_update_socket,
+        &UpdateRequest::StageUpgrade {
             generation: seed_gen.id,
             version: seed_gen.version,
             artifact_sha256: seed_gen.image_sha256,
@@ -885,7 +927,6 @@ pub fn run_verify_confirmed(
             signature_hex: seed_gen.signature_hex,
             artifact_path: artifact_path.display().to_string(),
         },
-        ErrorCode::BootError,
         "verify-confirmed security_version=1 downgrade",
     )?;
 
@@ -966,15 +1007,17 @@ mod tests {
         state_root: &Path,
         boot_store: BootStore,
         vk: [u8; 32],
-    ) -> (PathBuf, PathBuf) {
+    ) -> (PathBuf, PathBuf, PathBuf) {
         let mut state = StateManager::open(state_root, DirCopyDriver).unwrap();
         state.cleanup_uncommitted().unwrap();
 
         let op_sock = root.join(format!("control-{boot_num}.sock"));
         let pl_sock = root.join(format!("planner-{boot_num}.sock"));
+        let upd_sock = root.join(format!("os-update-{boot_num}.sock"));
         let op_listener = bind_unix_socket(&op_sock).unwrap();
         let pl_listener = bind_unix_socket(&pl_sock).unwrap();
-        let server = Arc::new(ControlServer::new(state, boot_store, vk));
+        let upd_listener = alembic_ab_boot::update_api::bind_unix_socket(&upd_sock).unwrap();
+        let server = Arc::new(ControlServer::new(state));
         let op_srv = Arc::clone(&server);
         thread::spawn(move || {
             let _ = serve_unix_listener_for_role(op_listener, op_srv, ClientRole::Operator);
@@ -982,7 +1025,19 @@ mod tests {
         thread::spawn(move || {
             let _ = serve_unix_listener_for_role(pl_listener, server, ClientRole::Planner);
         });
-        (op_sock, pl_sock)
+        let upd_server = Arc::new(alembic_ab_boot::update_api::UpdateServer::new(
+            boot_store,
+            state_root.to_path_buf(),
+            vk,
+        ));
+        thread::spawn(move || {
+            let _ = alembic_ab_boot::update_api::serve_unix_listener_with_auth(
+                upd_listener,
+                upd_server,
+                |_| Ok(()),
+            );
+        });
+        (op_sock, pl_sock, upd_sock)
     }
 
     #[test]
@@ -1010,10 +1065,12 @@ mod tests {
             let dec = boot_store.select_verified_boot_slot(&vk).unwrap();
             assert_eq!(dec.kind_str(), "confirmed");
             assert_eq!(dec.slot(), Slot::A);
-            let (op_sock, pl_sock) = start_test_sockets(&root, 1, &state_root, boot_store, vk);
+            let (op_sock, pl_sock, upd_sock) =
+                start_test_sockets(&root, 1, &state_root, boot_store, vk);
             run_selftest(
                 &op_sock,
                 &pl_sock,
+                &upd_sock,
                 &state_root,
                 &seed,
                 &gen2_meta_path,
@@ -1033,10 +1090,11 @@ mod tests {
         {
             let boot_store = BootStore::new(&boot_path);
             let dec = boot_store.select_verified_boot_slot(&vk).unwrap();
-            let (op_sock, _) = start_test_sockets(&root, 3, &state_root, boot_store, vk);
+            let (op_sock, _, upd_sock) = start_test_sockets(&root, 3, &state_root, boot_store, vk);
             run_verify_rollback(
                 &env_from_decision(&dec),
                 &op_sock,
+                &upd_sock,
                 &state_root,
                 &seed,
                 &gen3_meta_path,
@@ -1048,18 +1106,19 @@ mod tests {
         {
             let boot_store = BootStore::new(&boot_path);
             let dec = boot_store.select_verified_boot_slot(&vk).unwrap();
-            let (op_sock, _) = start_test_sockets(&root, 4, &state_root, boot_store, vk);
-            run_confirm_trial(&env_from_decision(&dec), &op_sock).unwrap();
+            let (_, _, upd_sock) = start_test_sockets(&root, 4, &state_root, boot_store, vk);
+            run_confirm_trial(&env_from_decision(&dec), &upd_sock).unwrap();
         }
 
         // Boot 5: verify-confirmed (confirmed Slot B gen-3 sv=3, hello.txt intact, sv=1 downgrade rejected).
         {
             let boot_store = BootStore::new(&boot_path);
             let dec = boot_store.select_verified_boot_slot(&vk).unwrap();
-            let (op_sock, _) = start_test_sockets(&root, 5, &state_root, boot_store, vk);
+            let (op_sock, _, upd_sock) = start_test_sockets(&root, 5, &state_root, boot_store, vk);
             run_verify_confirmed(
                 &env_from_decision(&dec),
                 &op_sock,
+                &upd_sock,
                 &state_root,
                 &seed,
                 &seed_meta_path,

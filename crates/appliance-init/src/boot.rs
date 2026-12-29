@@ -458,19 +458,6 @@ pub fn reclaim_same_dev(dir: &Path, root_dev: u64, skip_names: &[&str]) {
     }
 }
 
-/// Parse an optional `ALEMBIC_BRANCH_QUOTA_BYTES` string into a positive byte ceiling.
-pub fn parse_branch_quota_bytes(raw: Option<&str>, default_bytes: u64) -> u64 {
-    raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&b| b > 0)
-        .unwrap_or(default_bytes)
-}
-
-/// Read `ALEMBIC_BRANCH_QUOTA_BYTES` from the environment, falling back to `default_bytes`.
-pub fn branch_quota_bytes_from_env(default_bytes: u64) -> u64 {
-    let raw = std::env::var("ALEMBIC_BRANCH_QUOTA_BYTES").ok();
-    parse_branch_quota_bytes(raw.as_deref(), default_bytes)
-}
-
 /// Build the standard `ALEMBIC_*` environment variables for launching `alembic`.
 #[cfg(test)]
 pub fn appliance_env(state_root: &str, state_driver: &str) -> Vec<(&'static str, String)> {
@@ -893,16 +880,6 @@ mod tests {
         assert!(env.contains(&("ALEMBIC_CGROUP_STRICT", "1".to_string())));
         assert!(env.contains(&("ALEMBIC_BRANCH_QUOTA_BYTES", "67108864".to_string())));
 
-        assert_eq!(parse_branch_quota_bytes(None, 67_108_864), 67_108_864);
-        assert_eq!(parse_branch_quota_bytes(Some("0"), 67_108_864), 67_108_864);
-        assert_eq!(
-            parse_branch_quota_bytes(Some("invalid"), 67_108_864),
-            67_108_864
-        );
-        assert_eq!(
-            parse_branch_quota_bytes(Some("4194304"), 67_108_864),
-            4_194_304
-        );
         let relaxed_env = appliance_env_with_cgroup_strict("/var/lib/alembic", "btrfs", false);
         assert!(relaxed_env.contains(&("ALEMBIC_CGROUP_STRICT", "0".to_string())));
     }

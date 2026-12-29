@@ -135,7 +135,7 @@ let
           --id gen-1 \
           --version 1 \
           --security-version 1 \
-          --file "${alembic}/bin/alembic" \
+          --file "${alembic}/bin/alembicd" \
           --signing-key-file "$keypath" \
           > "$work/opt/alembic/seed-gen.json"
 
@@ -145,14 +145,14 @@ let
             --id gen-2 \
             --version 2 \
             --security-version 2 \
-            --file "${alembic}/bin/alembic" \
+            --file "${alembic}/bin/alembicd" \
             --signing-key-file "$keypath" \
             > "$work/opt/alembic/gen-2.json"
           alembic-ab sign-gen \
             --id gen-3 \
             --version 3 \
             --security-version 3 \
-            --file "${alembic}/bin/alembic" \
+            --file "${alembic}/bin/alembicd" \
             --signing-key-file "$keypath" \
             > "$work/opt/alembic/gen-3.json"
         ''}

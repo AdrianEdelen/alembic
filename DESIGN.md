@@ -2,8 +2,8 @@
 
 Alembic is a capability-based isolation runtime for untrusted AI agents and tasks on Linux. It combines a small Rust + Lean 4 policy core, zero-NIC Cloud Hypervisor microVMs, and copy-on-write (CoW) state volumes.
 
-- **Alembic** — Host-installable Linux runtime (policy gatekeeper, ephemeral microVMs, CoW branch/diff/commit workflow).
-- **AlembicOS** — Minimal bootable appliance packaging built on the same Layer 1 core (currently a headless QEMU prototype while host runtime workflows mature).
+- **Alembic** — Host-installable Linux runtime (`alembicd`, `alembicctl`, zero A/B boot knowledge).
+- **AlembicOS** — Minimal bootable appliance packaging built on the same Layer 1 core (PID 1 supervises stock `alembicd` unmodified; OS updates live on a separate OS-owned endpoint).
 
 Reuse existing plumbing underneath (`KVM`, Btrfs snapshots, upstream Nix `pkgs.*` and OCI images) and keep the novel core small and auditable.
 
@@ -32,7 +32,7 @@ flowchart TB
         Gate["Gatekeeper (HostPolicy + Admission Checks)"]
         State["State Manager (CoW snapshots, CAS, leases)"]
         Sec["Secret Broker (RAM-only AEAD vault)"]
-        Boot["A/B Boot Store (Ed25519 signed slots)"]
+        Boot["A/B Boot Store (AlembicOS QEMU only)"]
         Vmm["VMM Launcher (Cloud Hypervisor + virtiofsd)"]
     end
 
@@ -95,7 +95,8 @@ flowchart TB
   - `unrestricted`: taints the actor `Untrusted`; denied alongside `Untrusted ∧ Sensitive` without a valid human override.
 - **Authenticated human overrides:** `OverrideGrant` carries an Ed25519 signature over `b"alembic-override-v1:" || canonical_json(...)` checked strictly against out-of-band host `trusted_override_pubkeys`. Default `admit_workspace` passes empty keys and fails closed.
 - **Non-root guest & cgroups:** `virtiofsd` squashes UID/GID to `65534:65534`; `guest-shim` drops all 41 capabilities (`0..=40`) and uses `SOCK_CLOEXEC`/`accept4`/`F_DUPFD_CLOEXEC`. Appliance PID 1 places itself in `/sys/fs/cgroup/init.scope` before enabling CPU/RAM/PID controllers under `/sys/fs/cgroup/boxes/`.
-- **Signed A/B slots (AlembicOS):** `GenerationMeta` is Ed25519-signed against an immutable initramfs key with a monotonic `/etc/alembic/ab-min-security-version` floor, atomic `StageUpgrade` install, and verified `Headless` slot exec.
+- **Strict runtime/OS separation:** `alembic` (`control-api`, `alembicd`, `alembicctl`) carries zero A/B boot knowledge. In AlembicOS, PID 1 (`appliance-init`) verifies slots, supervises stock `alembicd` unmodified, and exposes OS updates on a separate `/run/alembic/os-update.sock` endpoint so `alembicd` never holds write access to boot slots or update keys.
+- **Signed A/B slots (AlembicOS QEMU scaffolding):** `crates/ab-boot` verifies Ed25519-signed `GenerationMeta` against an immutable initramfs key and monotonic `/etc/alembic/ab-min-security-version` floor. This swaps only a userspace binary in the QEMU initramfs and is explicitly scaffolding to be retired for native Linux atomic OS updates (signed UKIs + `systemd-boot`/`systemd-sysupdate`, `bootc`, or NixOS generations) on bare metal.
 
 ---
 
@@ -105,7 +106,7 @@ Lean 4 proofs (`proofs/`, `0 sorry`, `-DwarningAsError=true`) verify policy and 
 
 - `proofs/Gatekeeper.lean` — anti-exfiltration, conservative restricted egress, system-wide mount exclusivity, `unrestricted` egress tainting, invalid ID rejection, and fail-closed override soundness (signature check supplied as an explicit boolean oracle by `ed25519-dalek`).
 - `proofs/StateMachine.lean` — state exclusivity and catalog consistency across CoW operations and CAS conflict rejection.
-- `proofs/AbBoot.lean` — A/B slot transition and monotonic `security_version` floor invariants.
+- `proofs/AbBoot.lean` — A/B slot transition and monotonic `security_version` floor invariants (scoped strictly to AlembicOS QEMU prototype scaffolding).
 
 Unverified boundaries outside Lean (guarded by fuzzing, red-team, and QEMU chaos tests): Linux kernel/KVM, Cloud Hypervisor, `virtiofsd`, Btrfs, lockfile recovery, Ed25519 cryptography, and third-party HTTP/TLS/tar crates (`httparse`, `http`, `rustls`, `tar`, `flate2`).
 
@@ -125,5 +126,5 @@ Unverified boundaries outside Lean (guarded by fuzzing, red-team, and QEMU chaos
 
 ## Known Gaps & Next Phase
 
-1. Ship packaging (systemd/NixOS unit) for a dedicated non-root `Planner` UID alongside declarative `alembicd --config`.
-2. Add hardware/TPM-backed monotonic anti-rollback for `boot_state.json` and replace the repository dev signing seed for non-test builds.
+1. Ship packaging (systemd/NixOS unit) for a dedicated non-root `Planner` UID alongside declarative `alembicd --config`, real upstream OCI runtime metadata/caching, and workstation CLI ergonomics.
+2. Retire `ab-boot` QEMU scaffolding in favor of native Linux atomic OS updates (signed UKIs + `systemd-boot`/`systemd-sysupdate`, `bootc`, or NixOS generations) if AlembicOS moves to bare metal.

@@ -9,20 +9,18 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use alembic_ab_boot::update_api::{UpdateServer, bind_unix_socket, serve_unix_listener_with_auth};
 use alembic_ab_boot::{BootDecision, BootStore};
-use alembic_control_api::{
-    ClientRole, ControlServer, bind_unix_socket, current_euid, serve_unix_listener_for_role,
-};
+use alembic_control_api::{current_euid, peer_cred};
 use boot::{
-    BootMode, SlotVerifyError, appliance_env_with_cgroup_strict, branch_quota_bytes_from_env,
-    collect_sorted_modules, copy_tree, ephemeral_ram_enabled, load_min_security_version,
-    load_verifying_key, parse_boot_mode, parse_selftest_stage, reclaim_same_dev,
-    select_and_verify_slot, sweep_leftover_tmp_files,
+    BootMode, SlotVerifyError, appliance_env_with_cgroup_strict, collect_sorted_modules, copy_tree,
+    ephemeral_ram_enabled, load_min_security_version, load_verifying_key, parse_boot_mode,
+    parse_selftest_stage, reclaim_same_dev, select_and_verify_slot, sweep_leftover_tmp_files,
 };
 use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager};
 
@@ -35,12 +33,14 @@ const BOOT_STATE_FILE: &str = "/var/lib/alembic/boot_state.json";
 const CONTROL_DIR: &str = "/run/alembic";
 const CONTROL_SOCK: &str = "/run/alembic/control.sock";
 const PLANNER_SOCK: &str = "/run/alembic/planner.sock";
-const SEED_ALEMBIC_BIN: &str = "/bin/alembic";
+const OS_UPDATE_SOCK: &str = "/run/alembic/os-update.sock";
+const SEED_ALEMBICD_BIN: &str = "/bin/alembicd";
+const ALEMBIC_CLI_BIN: &str = "/bin/alembic";
 const AB_VERIFYING_KEY_FILE: &str = "/etc/alembic/ab-verifying-key.hex";
 const AB_MIN_SECURITY_VERSION_FILE: &str = "/etc/alembic/ab-min-security-version";
 const SEED_GEN_META_FILE: &str = "/opt/alembic/seed-gen.json";
 const TEST_RUNNER_BIN: &str = "/opt/alembic/test-runner";
-const DEFAULT_BRANCH_QUOTA_BYTES: u64 = 64 * 1024 * 1024;
+const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StateDriver {
@@ -117,7 +117,7 @@ fn run() -> Result<(), String> {
     let verified = match select_and_verify_slot(
         Path::new(STATE_ROOT),
         &boot_store,
-        Path::new(SEED_ALEMBIC_BIN),
+        Path::new(SEED_ALEMBICD_BIN),
         Path::new(SEED_GEN_META_FILE),
         &verifying_key,
         pinned_min_sv,
@@ -161,12 +161,13 @@ fn run() -> Result<(), String> {
     );
     let _ = io::stdout().flush();
 
-    // Run boot-time crash recovery in-process and start both Operator & Planner Control API sockets.
-    let (op_thread, planner_thread) = start_control_api(state_driver, boot_store, verifying_key)?;
+    // Start the OS-owned A/B update endpoint on its own socket so stock `alembicd`
+    // never holds write access to boot slots or update keys.
+    let os_update_thread = start_os_update_api(state_driver, boot_store, verifying_key)?;
 
     println!();
     println!("===================================================");
-    println!("  Alembic Appliance Booted (Pure-Rust PID 1 — zero systemd)");
+    println!("  AlembicOS Appliance Booted (Pure-Rust PID 1 — zero systemd)");
     println!(
         "  State disk: {STATE_ROOT} (driver={})",
         state_driver.as_str()
@@ -179,6 +180,7 @@ fn run() -> Result<(), String> {
         generation.version,
         generation.security_version
     );
+    println!("  OS Update:  {OS_UPDATE_SOCK}");
     println!("  Control:    {CONTROL_SOCK}");
     println!("  Planner:    {PLANNER_SOCK}");
     println!("  Fixtures:   /opt/alembic/fixtures/");
@@ -193,6 +195,7 @@ fn run() -> Result<(), String> {
     if let Some(stage) = parse_selftest_stage(&cmdline)
         && Path::new(TEST_RUNNER_BIN).is_file()
     {
+        let mut daemon = spawn_alembicd(&verified.slot_binary, state_driver, &env_vars)?;
         let failed_slot = match decision {
             BootDecision::RolledBack { failed_slot, .. } => failed_slot.as_str(),
             _ => "",
@@ -208,8 +211,14 @@ fn run() -> Result<(), String> {
             .env("ALEMBIC_BOOT_FAILED_SLOT", failed_slot)
             .env("ALEMBIC_CONTROL_SOCK", CONTROL_SOCK)
             .env("ALEMBIC_PLANNER_SOCK", PLANNER_SOCK)
+            .env("ALEMBIC_OS_UPDATE_SOCK", OS_UPDATE_SOCK)
+            .env("ALEMBIC_SEED_BINARY", SEED_ALEMBICD_BIN)
             .status()
-            .map_err(|e| format!("spawn {TEST_RUNNER_BIN} {stage}: {e}"))?;
+            .map_err(|e| format!("spawn {TEST_RUNNER_BIN} {stage}: {e}"));
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        let _ = sys::reap_zombies();
+        let status = status?;
         if !status.success() {
             return Err(format!(
                 "{TEST_RUNNER_BIN} {stage} exited with status {status}"
@@ -220,22 +229,12 @@ fn run() -> Result<(), String> {
 
     match parse_boot_mode(&cmdline) {
         BootMode::Headless => {
-            let mut slot_child = Command::new(&verified.slot_binary)
-                .args([
-                    "headless",
-                    "--root",
-                    STATE_ROOT,
-                    "--driver",
-                    state_driver.as_str(),
-                ])
-                .envs(env_vars)
-                .spawn()
-                .map_err(|e| format!("spawn {} headless: {e}", verified.slot_binary.display()))?;
+            let mut daemon = spawn_alembicd(&verified.slot_binary, state_driver, &env_vars)?;
             println!("ALEMBIC_APPLIANCE_SLOT_EXEC=1");
             println!("ALEMBIC_APPLIANCE_HEADLESS_READY=1");
             let _ = io::stdout().flush();
-            while !op_thread.is_finished() && !planner_thread.is_finished() {
-                match slot_child.try_wait() {
+            while !os_update_thread.is_finished() {
+                match daemon.try_wait() {
                     Ok(Some(status)) => {
                         return Err(format!(
                             "verified slot runtime {} exited unexpectedly: {status}",
@@ -250,14 +249,13 @@ fn run() -> Result<(), String> {
                 let _ = sys::reap_zombies();
                 thread::sleep(Duration::from_millis(250));
             }
-            let _ = slot_child.kill();
-            let _ = slot_child.wait();
+            let _ = daemon.kill();
+            let _ = daemon.wait();
             let _ = sys::reap_zombies();
-            let _ = op_thread.join();
-            let _ = planner_thread.join();
+            let _ = os_update_thread.join();
         }
         BootMode::Demo => {
-            let status = Command::new(&verified.slot_binary)
+            let status = Command::new(ALEMBIC_CLI_BIN)
                 .args([
                     "demo",
                     "--root",
@@ -267,13 +265,13 @@ fn run() -> Result<(), String> {
                 ])
                 .envs(env_vars)
                 .status()
-                .map_err(|e| format!("spawn {} demo: {e}", verified.slot_binary.display()))?;
+                .map_err(|e| format!("spawn {ALEMBIC_CLI_BIN} demo: {e}"))?;
             let code = status.code().unwrap_or(1);
             println!("ALEMBIC_APPLIANCE_DEMO_EXIT={code}");
             let _ = io::stdout().flush();
         }
         BootMode::Shell => {
-            let _ = Command::new(&verified.slot_binary)
+            let _ = Command::new(ALEMBIC_CLI_BIN)
                 .args([
                     "shell",
                     "--root",
@@ -283,7 +281,7 @@ fn run() -> Result<(), String> {
                 ])
                 .envs(env_vars)
                 .status()
-                .map_err(|e| format!("spawn {} shell: {e}", verified.slot_binary.display()))?;
+                .map_err(|e| format!("spawn {ALEMBIC_CLI_BIN} shell: {e}"))?;
         }
     }
 
@@ -312,83 +310,92 @@ fn reclaim_uncommitted_state(state_driver: StateDriver) -> Result<(), String> {
 }
 
 #[forbid(unsafe_code)]
-fn start_control_api(
+fn start_os_update_api(
     state_driver: StateDriver,
     boot_store: BootStore,
     verifying_key: [u8; 32],
-) -> Result<(JoinHandle<()>, JoinHandle<()>), String> {
+) -> Result<JoinHandle<()>, String> {
     fs::create_dir_all(CONTROL_DIR).map_err(|e| format!("mkdir {CONTROL_DIR}: {e}"))?;
     fs::set_permissions(CONTROL_DIR, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod {CONTROL_DIR}: {e}"))?;
 
-    match state_driver {
-        StateDriver::Btrfs => {
-            if let Err(err) = BtrfsDriver.enable_quota(Path::new(STATE_ROOT)) {
-                eprintln!(
-                    "alembic-appliance-init: note: btrfs quota enable on {STATE_ROOT} skipped: {err}"
-                );
-            }
-            let quota_bytes = branch_quota_bytes_from_env(DEFAULT_BRANCH_QUOTA_BYTES);
-            let mut state = StateManager::open(STATE_ROOT, BtrfsDriver)
-                .map_err(|e| format!("open btrfs state manager: {e}"))?;
-            state.set_branch_quota(Some(quota_bytes));
-            spawn_control_servers(state, boot_store, verifying_key)
-        }
-        StateDriver::Dir => {
-            let state = StateManager::open(STATE_ROOT, DirCopyDriver)
-                .map_err(|e| format!("open dir state manager: {e}"))?;
-            spawn_control_servers(state, boot_store, verifying_key)
-        }
+    if state_driver == StateDriver::Btrfs
+        && let Err(err) = BtrfsDriver.enable_quota(Path::new(STATE_ROOT))
+    {
+        eprintln!(
+            "alembic-appliance-init: note: btrfs quota enable on {STATE_ROOT} skipped: {err}"
+        );
     }
-}
 
-#[forbid(unsafe_code)]
-fn spawn_control_servers<D: CoWDriver + Send + 'static>(
-    state: StateManager<D>,
-    boot_store: BootStore,
-    verifying_key: [u8; 32],
-) -> Result<(JoinHandle<()>, JoinHandle<()>), String> {
-    let op_listener = bind_unix_socket(Path::new(CONTROL_SOCK))
-        .map_err(|e| format!("bind {CONTROL_SOCK}: {e}"))?;
-    let planner_listener = bind_unix_socket(Path::new(PLANNER_SOCK))
-        .map_err(|e| format!("bind {PLANNER_SOCK}: {e}"))?;
-    let uid = current_euid();
-    let server = Arc::new(ControlServer::with_config(
-        state,
+    let listener = bind_unix_socket(Path::new(OS_UPDATE_SOCK))
+        .map_err(|e| format!("bind {OS_UPDATE_SOCK}: {e}"))?;
+    let allowed_uid = current_euid();
+    let server = Arc::new(UpdateServer::new(
         boot_store,
         PathBuf::from(STATE_ROOT),
         verifying_key,
-        vec![uid],
-        vec![uid],
     ));
-    server
-        .reconcile_policy()
-        .map_err(|e| format!("reconcile host policy: {e}"))?;
-
-    let op_srv = Arc::clone(&server);
-    let op_thread = thread::Builder::new()
-        .name("control-api-operator".to_string())
+    thread::Builder::new()
+        .name("os-update-api".to_string())
         .spawn(move || {
-            if let Err(err) =
-                serve_unix_listener_for_role(op_listener, op_srv, ClientRole::Operator)
-            {
-                eprintln!("alembic-appliance-init: control-api (operator) stopped: {err}");
+            if let Err(err) = serve_unix_listener_with_auth(listener, server, move |stream| {
+                match peer_cred(stream) {
+                    Ok(cred) if cred.uid == allowed_uid => Ok(()),
+                    Ok(cred) => Err(format!(
+                        "peer uid {} is not authorized for os-update socket",
+                        cred.uid
+                    )),
+                    Err(e) => Err(format!("peer credential check failed: {e}")),
+                }
+            }) {
+                eprintln!("alembic-appliance-init: os-update-api stopped: {err}");
             }
         })
-        .map_err(|e| format!("spawn control-api-operator thread: {e}"))?;
+        .map_err(|e| format!("spawn os-update-api thread: {e}"))
+}
 
-    let planner_thread = thread::Builder::new()
-        .name("control-api-planner".to_string())
-        .spawn(move || {
-            if let Err(err) =
-                serve_unix_listener_for_role(planner_listener, server, ClientRole::Planner)
-            {
-                eprintln!("alembic-appliance-init: control-api (planner) stopped: {err}");
-            }
-        })
-        .map_err(|e| format!("spawn control-api-planner thread: {e}"))?;
+#[forbid(unsafe_code)]
+fn spawn_alembicd(
+    slot_binary: &Path,
+    state_driver: StateDriver,
+    env_vars: &[(&'static str, String)],
+) -> Result<Child, String> {
+    let mut child = Command::new(slot_binary)
+        .args([
+            "--root",
+            STATE_ROOT,
+            "--driver",
+            state_driver.as_str(),
+            "--operator-sock",
+            CONTROL_SOCK,
+            "--planner-sock",
+            PLANNER_SOCK,
+        ])
+        .envs(env_vars.iter().map(|(k, v)| (*k, v.as_str())))
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", slot_binary.display()))?;
 
-    Ok((op_thread, planner_thread))
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    while !Path::new(CONTROL_SOCK).exists() || !Path::new(PLANNER_SOCK).exists() {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("poll {}: {e}", slot_binary.display()))?
+        {
+            return Err(format!(
+                "{} exited early with status {status}",
+                slot_binary.display()
+            ));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "timed out waiting for {CONTROL_SOCK} and {PLANNER_SOCK}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(child)
 }
 
 #[forbid(unsafe_code)]
