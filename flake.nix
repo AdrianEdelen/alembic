@@ -140,6 +140,7 @@
       };
 
       alembicctlPkg = mkCratePkg "alembicctl" { };
+      alembicMcpPkg = mkCratePkg "alembic-mcp" { };
 
       alembicVerifyPkg = mkCratePkg "alembic-verify" {
         nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -210,6 +211,7 @@
         default = alembicPkg;
         alembic = alembicPkg;
         alembicctl = alembicctlPkg;
+        alembic-mcp = alembicMcpPkg;
         oci-fetcher = ociFetcherPkg;
         ffi-oci-fetcher = ffiOciFetcher;
         alembic-verify = alembicVerifyPkg;
@@ -353,6 +355,7 @@
         appliance-initramfs = appliance.applianceInitramfs;
         ingress-proxy = ingressProxyPkg;
         alembicctl = alembicctlPkg;
+        alembic-mcp = alembicMcpPkg;
         oci-fetcher = ociFetcherPkg;
         ffi-oci-fetcher = ffiOciFetcher;
 

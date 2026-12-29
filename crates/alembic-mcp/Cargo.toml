@@ -1,0 +1,22 @@
+[package]
+name = "alembic-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Zero-privilege stdio MCP bridge speaking strictly to alembicd planner.sock"
+
+[lib]
+name = "alembic_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alembic-mcp"
+path = "src/main.rs"
+
+[dependencies]
+alembic-control-api = { path = "../control-api" }
+alembic-gatekeeper = { path = "../gatekeeper" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+state-btrfs = { path = "../state-btrfs" }

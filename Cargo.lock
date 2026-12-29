@@ -121,6 +121,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "alembic-mcp"
+version = "0.1.0"
+dependencies = [
+ "alembic-control-api",
+ "alembic-gatekeeper",
+ "serde",
+ "serde_json",
+ "state-btrfs",
+]
+
+[[package]]
 name = "alembic-oci-fetcher"
 version = "0.1.0"
 dependencies = [

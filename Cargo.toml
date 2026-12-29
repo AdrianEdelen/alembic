@@ -16,6 +16,7 @@ members = [
     "crates/oci-fetcher",
     "crates/alembic-verify",
     "crates/alembicctl",
+    "crates/alembic-mcp",
 ]
 
 [workspace.package]
