@@ -1,3 +1,4 @@
+use alembic_gatekeeper::persist::O_NOFOLLOW;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
@@ -5,10 +6,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-#[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o400000;
+const O_NONBLOCK: i32 = 0o4000;
 
 use serde::{Deserialize, Serialize};
 
@@ -932,7 +930,7 @@ pub fn diff_trees_patch(
 fn open_regular_nofollow(p: &Path) -> io::Result<File> {
     let f = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(p)?;
     if !f.metadata()?.file_type().is_file() {
         return Err(io::Error::new(

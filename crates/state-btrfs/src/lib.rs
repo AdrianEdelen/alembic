@@ -879,11 +879,19 @@ impl<D: CoWDriver> StateManager<D> {
     }
 
     /// Computes a bounded unified text diff for `branch_id` against its base snapshot.
-    /// Fails closed if the branch contains hostile entries (escaping symlinks, FIFOs, setuid).
+    /// Fails closed if the branch is mounted by a live process or contains hostile entries.
     pub fn diff_branch_patch(&mut self, branch_id: &str) -> Result<BranchPatch> {
         validate_id(branch_id)?;
         self.reload()?;
         let branch = self.branch(branch_id)?.clone();
+        if let Some(pid) = branch.attached_pid
+            && is_pid_alive(pid)
+        {
+            return Err(StateError::BranchInUse {
+                branch_id: branch_id.to_string(),
+                pid,
+            });
+        }
         let base_path = self.snapshot_path(&branch.base);
         let target_path = match &branch.sealed_snap {
             Some(snap) => self.snapshot_path(snap),
@@ -1110,8 +1118,19 @@ impl<D: CoWDriver> StateManager<D> {
         }
 
         let mut dropped_branches = Vec::new();
+        let mut live_branches: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut live_volumes: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         let branches: Vec<Branch> = self.catalog.branches.values().cloned().collect();
         for branch in branches {
+            if let Some(pid) = branch.attached_pid
+                && is_pid_alive(pid)
+            {
+                live_branches.insert(branch.id.clone());
+                live_volumes.insert(branch.volume.clone());
+                continue;
+            }
             let branch_dir = self.branch_path(&branch.id);
             if branch_dir.exists() {
                 self.driver.delete_subvol(&branch_dir)?;
@@ -1136,7 +1155,9 @@ impl<D: CoWDriver> StateManager<D> {
         }
 
         let mut removed_orphans = Vec::new();
-        self.reap_orphans(&self.root.join("branches"), &mut removed_orphans, |_| true)?;
+        self.reap_orphans(&self.root.join("branches"), &mut removed_orphans, |name| {
+            !live_branches.contains(name)
+        })?;
         let known_snaps = self.catalog.snapshots.clone();
         self.reap_orphans(&self.root.join("snapshots"), &mut removed_orphans, |name| {
             !known_snaps.contains_key(name)
@@ -1145,7 +1166,7 @@ impl<D: CoWDriver> StateManager<D> {
 
         let mut released_leases = Vec::new();
         for vol in self.catalog.volumes.values_mut() {
-            if vol.lease != Lease::None {
+            if vol.lease != Lease::None && !live_volumes.contains(&vol.name) {
                 vol.lease = Lease::None;
                 released_leases.push(vol.name.clone());
             }
@@ -1354,9 +1375,21 @@ fn mark_policy_volume_untrusted(policy: &mut HostPolicy, volume: &str) -> Result
     Ok(())
 }
 
+fn dir_has_entries(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .ok()
+        .is_some_and(|mut it| it.next().is_some())
+}
+
 fn read_catalog(root: &Path) -> Result<Catalog> {
     let path = root.join("state.json");
     if !path.exists() {
+        if dir_has_entries(&root.join("snapshots")) || dir_has_entries(&root.join("branches")) {
+            return Err(StateError::PolicyViolation(
+                "state.json is missing while snapshots/ or branches/ is non-empty; refusing to start with empty catalog to prevent data loss"
+                    .into(),
+            ));
+        }
         return Ok(Catalog::default());
     }
     let catalog: Catalog = serde_json::from_slice(&fs::read(&path)?)?;
@@ -1538,5 +1571,28 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&seed);
         let _ = fs::remove_dir_all(&bad_seed);
+    }
+
+    #[test]
+    fn missing_state_json_refuses_empty_catalog_and_cleanup_keeps_live_attached_branch() {
+        let root = temp_dir("missing-state-live");
+        let mut mgr = StateManager::open(&root, DirCopyDriver).unwrap();
+        mgr.init_volume("work", VolumeMode::Branchable).unwrap();
+        mgr.branch_rw("work", "work-s0", "live-br").unwrap();
+        mgr.attach_branch("live-br", std::process::id()).unwrap();
+
+        // cleanup_uncommitted must NOT delete a branch held by a live PID.
+        let report = mgr.cleanup_uncommitted().unwrap();
+        assert!(report.dropped_branches.is_empty());
+        assert!(mgr.branch_path("live-br").exists());
+
+        // Missing state.json with populated snapshots/ must fail closed instead of wiping data.
+        fs::remove_file(root.join("state.json")).unwrap();
+        assert!(matches!(
+            StateManager::open(&root, DirCopyDriver),
+            Err(StateError::PolicyViolation(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

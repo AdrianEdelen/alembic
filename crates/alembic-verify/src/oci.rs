@@ -147,6 +147,7 @@ pub fn run_oci_verify<D: CoWDriver>(
         timeout: Duration::from_secs(60),
         trusted_override_pubkeys: Vec::new(),
         extra_egress_targets: Vec::new(),
+        extra_ca_pem: None,
     };
 
     let runner = VmmFetcherRunner {

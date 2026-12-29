@@ -62,7 +62,8 @@ pub use tar::{TarEntry, TarEntryKind, write_ustar_archive};
 
 const EGRESS_VSOCK_PORT: u32 = 3128;
 const EGRESS_GUEST_LOCAL_PORT: u16 = 3128;
-const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(180);
+const DEFAULT_FETCH_PROXY_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 static RUNTIME_SEQ: AtomicU64 = AtomicU64::new(0);
 static FETCHER_VSOCK_CID: AtomicU32 = AtomicU32::new(200);
@@ -541,6 +542,7 @@ pub struct FetcherBoxHost {
     pub timeout: Duration,
     pub trusted_override_pubkeys: Vec<[u8; 32]>,
     pub extra_egress_targets: Vec<AllowedTarget>,
+    pub extra_ca_pem: Option<Vec<u8>>,
 }
 
 impl Default for FetcherBoxHost {
@@ -552,6 +554,7 @@ impl Default for FetcherBoxHost {
             timeout: DEFAULT_FETCH_TIMEOUT,
             trusted_override_pubkeys: Vec::new(),
             extra_egress_targets: Vec::new(),
+            extra_ca_pem: None,
         }
     }
 }
@@ -623,6 +626,8 @@ impl FetcherBoxHost {
         let proxy_cfg = {
             let mut cfg = ProxyConfig::new(egress_policy);
             cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
+            cfg.io_timeout = DEFAULT_FETCH_PROXY_IO_TIMEOUT;
+            cfg.extra_ca_pem = self.extra_ca_pem.clone();
             cfg.allow_private_ips_for_test = self.allow_private_ips_for_test;
             cfg
         };
@@ -630,6 +635,8 @@ impl FetcherBoxHost {
         let proxy_cfg = {
             let mut cfg = ProxyConfig::new(egress_policy);
             cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
+            cfg.io_timeout = DEFAULT_FETCH_PROXY_IO_TIMEOUT;
+            cfg.extra_ca_pem = self.extra_ca_pem.clone();
             cfg
         };
 
@@ -829,12 +836,17 @@ impl FetcherBoxHost {
             }
         }
 
-        // Full layer chain hit with matching config digest: reuse sealed RO snapshot immediately.
+        // Full layer chain hit ONLY when config_digest also matches (prevents cross-image
+        // Entrypoint/Cmd/Env poisoning) and oci-meta.json is verified via O_NOFOLLOW.
         if let Some((k, snap_id)) = &hit_idx
             && *k + 1 == total
         {
             let snap_dir = state.snapshot_path(snap_id);
             let rootfs_dir = snap_dir.join("rootfs");
+            let config_matches = existing_index
+                .images
+                .values()
+                .any(|im| im.snapshot_id == *snap_id && im.config_digest == meta.config_digest);
             let image = CachedOciImage {
                 alias: alias.to_string(),
                 image_ref: meta.image_ref.clone(),
@@ -844,7 +856,11 @@ impl FetcherBoxHost {
                 snapshot_id: snap_id.clone(),
                 rootfs_dir,
             };
-            if image.rootfs_dir.join("etc/alembic/oci-meta.json").is_file() {
+            if config_matches
+                && state
+                    .read_snapshot_file(snap_id, Path::new("rootfs/etc/alembic/oci-meta.json"))
+                    .is_ok()
+            {
                 cache.update(|idx| {
                     idx.images.insert(alias.to_string(), image.clone());
                     Ok(())
@@ -1084,6 +1100,8 @@ impl FetcherBoxHost {
         let proxy_cfg = {
             let mut cfg = ProxyConfig::new(egress_policy.clone());
             cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
+            cfg.io_timeout = DEFAULT_FETCH_PROXY_IO_TIMEOUT;
+            cfg.extra_ca_pem = self.extra_ca_pem.clone();
             cfg.allow_private_ips_for_test = self.allow_private_ips_for_test;
             cfg
         };
@@ -1091,6 +1109,8 @@ impl FetcherBoxHost {
         let proxy_cfg = {
             let mut cfg = ProxyConfig::new(egress_policy.clone());
             cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
+            cfg.io_timeout = DEFAULT_FETCH_PROXY_IO_TIMEOUT;
+            cfg.extra_ca_pem = self.extra_ca_pem.clone();
             cfg
         };
 
@@ -1141,9 +1161,10 @@ pub fn allocate_private_run_dir(base_dir: &Path, prefix: &str) -> Result<PathBuf
 }
 
 fn current_epoch_s() -> u64 {
+    // Fail closed on clock read errors so expired OverrideGrants are never treated as valid.
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or(u64::MAX, |d| d.as_secs())
 }
 
 fn volume_modes_match(gate: GateVolumeMode, live: StateVolumeMode) -> bool {

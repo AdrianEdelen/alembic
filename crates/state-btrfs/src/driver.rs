@@ -1,3 +1,4 @@
+use alembic_gatekeeper::persist::O_NOFOLLOW;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
@@ -7,10 +8,6 @@ use std::process::Command;
 use crate::{Result, StateError};
 
 const MAX_TREE_DEPTH: usize = 64;
-#[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o400000;
 
 /// Narrow CoW storage driver boundary with optional Btrfs qgroup quotas.
 pub trait CoWDriver {
@@ -153,6 +150,7 @@ impl CoWDriver for BtrfsDriver {
         if let Some(id) = subvol_id {
             let fs_root = path
                 .parent()
+                .and_then(|p| p.parent())
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("/var/lib/alembic"));
             let qgroupid = format!("0/{id}");

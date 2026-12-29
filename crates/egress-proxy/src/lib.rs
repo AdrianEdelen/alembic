@@ -709,20 +709,16 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
             && max_body > first as u64
         {
             let remaining = max_body - first as u64;
-            match io::copy(&mut upstream.take(remaining), client) {
-                Ok(copied) => {
-                    if let Some(cl) = resp_cl
-                        && (first as u64 + copied) < cl
-                    {
-                        eprintln!(
-                            "egress-proxy: upstream response body truncated ({} of {cl} bytes)",
-                            first as u64 + copied
-                        );
-                    }
-                }
-                Err(e) => {
-                    eprintln!("egress-proxy: upstream body relay error: {e}");
-                }
+            let copied = io::copy(&mut upstream.take(remaining), client)
+                .map_err(|_| (502, "upstream body relay error"))?;
+            if let Some(cl) = resp_cl
+                && (first as u64 + copied) < cl
+            {
+                eprintln!(
+                    "egress-proxy: upstream response body truncated ({} of {cl} bytes)",
+                    first as u64 + copied
+                );
+                return Err((502, "upstream response body truncated"));
             }
         }
     }
@@ -776,6 +772,9 @@ fn parse_response_framing(
             }
             cl = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if has_te || !val.trim().eq_ignore_ascii_case("chunked") {
+                return Err((502, "unsupported or duplicate upstream Transfer-Encoding"));
+            }
             has_te = true;
         }
     }
