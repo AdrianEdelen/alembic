@@ -70,6 +70,7 @@ dependencies = [
 name = "alembic-egress-proxy"
 version = "0.1.0"
 dependencies = [
+ "alembic-http1",
  "http",
  "httparse",
  "rcgen",
@@ -95,9 +96,18 @@ name = "alembic-guest-shim"
 version = "0.1.0"
 
 [[package]]
+name = "alembic-http1"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "httparse",
+]
+
+[[package]]
 name = "alembic-ingress-proxy"
 version = "0.1.0"
 dependencies = [
+ "alembic-http1",
  "alembic-vmm",
  "http",
  "httparse",
@@ -111,6 +121,7 @@ version = "0.1.0"
 dependencies = [
  "alembic-egress-proxy",
  "alembic-gatekeeper",
+ "alembic-http1",
  "alembic-oci-fetcher",
  "alembic-vmm",
  "flate2",

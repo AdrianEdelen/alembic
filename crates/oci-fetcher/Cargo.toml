@@ -20,6 +20,7 @@ test-hooks = ["alembic-egress-proxy/test-hooks"]
 [dependencies]
 alembic-egress-proxy = { path = "../egress-proxy" }
 alembic-gatekeeper = { path = "../gatekeeper" }
+alembic-http1 = { path = "../http1" }
 alembic-vmm = { path = "../vmm" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 http = "1"

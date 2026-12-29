@@ -630,7 +630,8 @@ fn concurrent_seals_preserve_all_entries_and_recover_stale_pid_lock() {
     fs::write(&lock_path, "999999999\n").unwrap();
     let mut init_vault = SecretVault::open(&vault_path, key.clone()).unwrap();
     init_vault.seal("seed", "svc-0", b"seed-val").unwrap();
-    assert!(!lock_path.exists(), "lockfile must be cleaned up on Drop");
+    // Persistent flock lockfile stays on disk and never blocks unlocked recovery.
+    assert!(lock_path.exists());
 
     // 2. Concurrent seals across 8 threads must never overwrite each other.
     let mut handles = Vec::new();
@@ -651,7 +652,7 @@ fn concurrent_seals_preserve_all_entries_and_recover_stale_pid_lock() {
         h.join().unwrap();
     }
 
-    assert!(!lock_path.exists(), "lockfile must not leak after seals");
+    assert!(lock_path.exists(), "persistent flock lockfile stays on disk");
     let reloaded = SecretVault::open(&vault_path, key).unwrap();
     assert_eq!(reloaded.list().len(), 1 + 8 * 4);
     for t in 0..8usize {

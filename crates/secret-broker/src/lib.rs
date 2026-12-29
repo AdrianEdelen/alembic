@@ -2,18 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
 
-#[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o400000;
+use alembic_gatekeeper::persist::{
+    AtomicFileLock, O_NOFOLLOW, atomic_write_json, encode_hex, lock_path_for,
+};
 
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -23,8 +19,6 @@ use zeroize::Zeroizing;
 pub const VAULT_VERSION: u32 = 1;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub type Result<T> = std::result::Result<T, SecretError>;
 
@@ -246,7 +240,7 @@ impl SecretVault {
             )
             .map_err(|_| SecretError::AuthenticationFailed)?;
 
-        let _lock = VaultLock::acquire(&self.path)?;
+        let _lock = AtomicFileLock::acquire(&lock_path_for(&self.path))?;
         let mut next = read_catalog(&self.path)?;
         next.entries.insert(
             secret_id.into(),
@@ -256,7 +250,7 @@ impl SecretVault {
                 ciphertext_hex: hex_encode(&ct),
             },
         );
-        persist_atomic(&self.path, &next)?;
+        atomic_write_json(&self.path, &next)?;
         self.catalog = next;
         Ok(())
     }
@@ -490,119 +484,6 @@ pub fn decode_key_bytes(raw: &[u8]) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     Ok(key)
 }
 
-fn lock_path_for(vault_path: &Path) -> PathBuf {
-    let mut s = vault_path.as_os_str().to_os_string();
-    s.push(".lock");
-    PathBuf::from(s)
-}
-
-fn is_stale_lock(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    if let Ok(raw) = fs::read_to_string(path)
-        && let Ok(pid) = raw.trim().parse::<u32>()
-    {
-        return !is_pid_alive(pid);
-    }
-    meta.modified()
-        .ok()
-        .and_then(|m| m.elapsed().ok())
-        .is_some_and(|age| age >= Duration::from_secs(2))
-}
-
-struct VaultLock {
-    path: PathBuf,
-    ino: u64,
-}
-
-impl VaultLock {
-    fn acquire(vault_path: &Path) -> Result<Self> {
-        let parent = vault_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let path = lock_path_for(vault_path);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(O_NOFOLLOW)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    let ino = f.metadata()?.ino();
-                    let _ = writeln!(f, "{}", std::process::id());
-                    let _ = f.sync_all();
-                    return Ok(Self { path, ino });
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if is_stale_lock(&path) {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(SecretError::Io(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("timed out acquiring vault lock {}", path.display()),
-                        )));
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => return Err(SecretError::Io(e)),
-            }
-        }
-    }
-}
-
-impl Drop for VaultLock {
-    fn drop(&mut self) {
-        if let Ok(meta) = fs::symlink_metadata(&self.path)
-            && meta.ino() == self.ino
-        {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn persist_atomic(path: &Path, catalog: &VaultCatalog) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| SecretError::UnsafePath("invalid vault filename".into()))?;
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
-
-    let json = serde_json::to_vec_pretty(catalog)?;
-    let write_res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&json)?;
-        f.write_all(b"\n")?;
-        f.sync_all()
-    })();
-    if let Err(err) = write_res.and_then(|()| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    File::open(parent)?.sync_all()?;
-    Ok(())
-}
-
 fn wipe_and_unlink(path: &Path, min_len: usize) {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_file()
@@ -630,7 +511,7 @@ fn wipe_and_unlink(path: &Path, min_len: usize) {
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    encode_hex(bytes)
 }
 
 pub fn hex_decode(s: &str) -> Result<Vec<u8>> {

@@ -1,0 +1,15 @@
+[package]
+name = "alembic-http1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+description = "Shared bounded HTTP/1.1 framing and smuggling-defense helpers for Alembic proxies and OCI fetcher"
+
+[lib]
+name = "alembic_http1"
+path = "src/lib.rs"
+
+[dependencies]
+http = "1"
+httparse = "1"

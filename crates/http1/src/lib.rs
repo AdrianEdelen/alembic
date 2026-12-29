@@ -1,0 +1,203 @@
+//! Shared bounded HTTP/1.1 head parsing, header validation, hop-by-hop filtering, and worker caps.
+
+#![forbid(unsafe_code)]
+
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use http::{HeaderName, HeaderValue, StatusCode};
+
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_HEADERS: usize = 128;
+
+pub const HOP_HEADERS: &[&str] = &[
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+pub type HttpErr = (u16, &'static str);
+pub type HeadBuf = (Vec<u8>, Vec<u8>);
+pub type OwnedHeaders = Vec<(String, String)>;
+
+/// Reads until `\r\n\r\n`, returning `(head_bytes, leftover_body_bytes)`.
+/// Fails with `overflow_code` (e.g. `400` or `431`) if headers exceed `MAX_HEADER_BYTES`.
+pub fn read_head<R: Read>(r: &mut R, overflow_code: u16) -> Result<Option<HeadBuf>, HttpErr> {
+    let (mut buf, mut chunk) = (Vec::with_capacity(1024), [0u8; 1024]);
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let leftover = buf.split_off(pos + 4);
+            return Ok(Some((buf, leftover)));
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err((overflow_code, "headers exceed 16 KiB limit"));
+        }
+        let cap = (MAX_HEADER_BYTES - buf.len()).min(chunk.len());
+        match r.read(&mut chunk[..cap]) {
+            Ok(0) if buf.is_empty() => return Ok(None),
+            Ok(0) => return Err((400, "unexpected EOF in headers")),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err((400, "failed reading headers")),
+        }
+    }
+}
+
+pub fn reject_bare_lf_or_nul(raw: &[u8]) -> Result<(), HttpErr> {
+    if raw.contains(&0) {
+        return Err((400, "NUL byte in headers"));
+    }
+    for (i, &b) in raw.iter().enumerate() {
+        if b == b'\n' && (i == 0 || raw[i - 1] != b'\r') {
+            return Err((400, "bare LF in headers"));
+        }
+        if b == b'\r' && raw.get(i + 1) != Some(&b'\n') {
+            return Err((400, "bare CR in headers"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_reason_phrase(reason: &str) -> Result<(), HttpErr> {
+    if reason
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && b != b'\t'))
+    {
+        return Err((502, "control character in HTTP status reason"));
+    }
+    Ok(())
+}
+
+pub fn validate_headers(parsed: &[httparse::Header<'_>]) -> Result<OwnedHeaders, HttpErr> {
+    let mut out = Vec::with_capacity(parsed.len());
+    for h in parsed {
+        if HeaderName::from_bytes(h.name.as_bytes()).is_err() {
+            return Err((400, "invalid header name"));
+        }
+        if h.value
+            .iter()
+            .any(|&b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && b != b'\t'))
+        {
+            return Err((400, "control character in header value"));
+        }
+        let val_str = std::str::from_utf8(h.value)
+            .map_err(|_| (400, "non-UTF8 header value"))?
+            .trim_matches([' ', '\t']);
+        if HeaderValue::from_str(val_str).is_err() {
+            return Err((400, "invalid header value"));
+        }
+        out.push((h.name.to_owned(), val_str.to_owned()));
+    }
+    Ok(out)
+}
+
+pub fn parse_response(raw: &[u8]) -> Result<(StatusCode, String, OwnedHeaders), HttpErr> {
+    reject_bare_lf_or_nul(raw).map_err(|_| (502, "invalid upstream headers"))?;
+    let mut hdr_buf = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut resp = httparse::Response::new(&mut hdr_buf);
+    let parsed_len = match resp
+        .parse(raw)
+        .map_err(|_| (502, "malformed upstream response"))?
+    {
+        httparse::Status::Complete(n) => n,
+        httparse::Status::Partial => return Err((502, "incomplete upstream response")),
+    };
+    if parsed_len != raw.len() {
+        return Err((502, "trailing bytes in upstream response head"));
+    }
+    let version = resp.version.ok_or((502, "missing upstream HTTP version"))?;
+    let raw_code = resp.code.ok_or((502, "missing upstream status code"))?;
+    let status = StatusCode::from_u16(raw_code).map_err(|_| (502, "invalid upstream status"))?;
+    if status.as_u16() < 200 {
+        return Err((502, "informational upstream status unsupported"));
+    }
+    let reason = resp
+        .reason
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or(""));
+    validate_reason_phrase(reason)?;
+    let status_line = format!("HTTP/1.{version} {} {reason}", status.as_u16());
+    let headers = validate_headers(resp.headers).map_err(|_| (502, "invalid upstream headers"))?;
+    Ok((status, status_line, headers))
+}
+
+pub fn write_error<W: Write>(w: &mut W, (code, msg): HttpErr) -> io::Result<()> {
+    let reason = StatusCode::from_u16(code)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("Bad Gateway");
+    write!(
+        w,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{msg}\n",
+        msg.len() + 1
+    )?;
+    w.flush()
+}
+
+pub fn collect_connection_tokens(headers: &[(String, String)]) -> Vec<&str> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(',').map(str::trim).filter(|t| !t.is_empty()))
+        .collect()
+}
+
+pub fn is_hop_by_hop(name: &str, dynamic: &[&str]) -> bool {
+    if HOP_HEADERS.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+        return true;
+    }
+    // Never allow client/upstream Connection tokens to strip framing or Host headers (CL.0 smuggling).
+    if name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("host")
+    {
+        return false;
+    }
+    dynamic.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+pub struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn try_acquire_conn(active: &Arc<AtomicUsize>, max: usize) -> Option<ConnGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= max {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ConnGuard(Arc::clone(active))),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hop_by_hop_never_strips_framing_or_host_headers() {
+        let dyn_toks = [
+            "content-length",
+            "transfer-encoding",
+            "host",
+            "x-custom-hop",
+        ];
+        assert!(!is_hop_by_hop("Content-Length", &dyn_toks));
+        assert!(!is_hop_by_hop("Transfer-Encoding", &dyn_toks));
+        assert!(!is_hop_by_hop("Host", &dyn_toks));
+        assert!(is_hop_by_hop("X-Custom-Hop", &dyn_toks));
+        assert!(is_hop_by_hop("Connection", &dyn_toks));
+    }
+}

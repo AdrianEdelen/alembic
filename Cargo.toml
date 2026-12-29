@@ -8,6 +8,7 @@ members = [
     "crates/alembic",
     "crates/secret-broker",
     "crates/egress-proxy",
+    "crates/http1",
     "crates/ingress-proxy",
     "crates/ab-boot",
     "crates/appliance-init",

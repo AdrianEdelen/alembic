@@ -21,6 +21,7 @@ name = "redteam"
 required-features = ["test-hooks"]
 
 [dependencies]
+alembic-http1 = { path = "../http1" }
 http = "1"
 httparse = "1"
 rcgen = { version = "0.13", optional = true }

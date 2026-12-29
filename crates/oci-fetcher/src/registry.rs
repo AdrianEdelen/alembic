@@ -756,26 +756,10 @@ fn read_response_head<R: Read>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>), Oci
 }
 
 fn parse_response_head(head: &[u8]) -> Result<(StatusCode, String, Option<u64>, bool), OciError> {
-    if head.contains(&0) {
-        return Err(OciError::Http {
-            status: 0,
-            message: "NUL byte in HTTP response headers".to_string(),
-        });
-    }
-    for (i, &b) in head.iter().enumerate() {
-        if b == b'\n' && (i == 0 || head[i - 1] != b'\r') {
-            return Err(OciError::Http {
-                status: 0,
-                message: "bare LF in HTTP response headers".to_string(),
-            });
-        }
-        if b == b'\r' && head.get(i + 1) != Some(&b'\n') {
-            return Err(OciError::Http {
-                status: 0,
-                message: "bare CR in HTTP response headers".to_string(),
-            });
-        }
-    }
+    alembic_http1::reject_bare_lf_or_nul(head).map_err(|(_, msg)| OciError::Http {
+        status: 0,
+        message: msg.to_string(),
+    })?;
     let mut hdr_buf = [httparse::EMPTY_HEADER; 128];
     let mut resp = httparse::Response::new(&mut hdr_buf);
     let parsed_len = match resp.parse(head).map_err(|e| OciError::Http {
@@ -808,15 +792,10 @@ fn parse_response_head(head: &[u8]) -> Result<(StatusCode, String, Option<u64>, 
     let reason = resp
         .reason
         .unwrap_or_else(|| status.canonical_reason().unwrap_or(""));
-    if reason
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0x7f || (b < 0x20 && b != b'\t'))
-    {
-        return Err(OciError::Http {
-            status: status.as_u16(),
-            message: "control character in HTTP status reason".to_string(),
-        });
-    }
+    alembic_http1::validate_reason_phrase(reason).map_err(|(_, msg)| OciError::Http {
+        status: status.as_u16(),
+        message: msg.to_string(),
+    })?;
     let status_line = format!("HTTP/1.{version} {} {reason}", status.as_u16());
 
     let mut content_length: Option<u64> = None;
