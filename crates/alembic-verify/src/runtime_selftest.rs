@@ -1,0 +1,453 @@
+//! Standalone QEMU runtime verification driver for stock `alembicd` (zero `ab-boot` / `appliance-init`).
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use alembic_control_api::{ControlRequest, ControlResponse, ControlResult, ErrorCode, call_unix};
+use alembic_gatekeeper::{
+    EgressClass, Integrity, MountIntent, MountSpec, Sensitivity, WorkspaceReq,
+};
+use alembic_vmm::setup_appliance_cgroup_hierarchy;
+use state_btrfs::{BranchIntent, VolumeMode};
+
+const STATE_ROOT: &str = "/var/lib/alembic";
+const CONTROL_SOCK: &str = "/run/alembic/control.sock";
+const PLANNER_SOCK: &str = "/run/alembic/planner.sock";
+const CONFIG_PATH: &str = "/etc/alembic/runtime-test.json";
+const KEY_PATH: &str = "/run/alembic-test.key";
+const PLANNER_UID: u32 = 65534;
+
+fn run_cmd(bin: &str, args: &[&str], stdin_data: Option<&[u8]>) -> Result<(i32, String), String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd.spawn().map_err(|e| format!("spawn {bin}: {e}"))?;
+    if let Some(bytes) = stdin_data
+        && let Some(mut sin) = child.stdin.take()
+    {
+        sin.write_all(bytes)
+            .map_err(|e| format!("write stdin to {bin}: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait {bin}: {e}"))?;
+    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.code().unwrap_or(1), combined))
+}
+
+fn run_ctl(sock: &str, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String, String> {
+    let mut full = vec!["--socket", sock];
+    full.extend_from_slice(args);
+    let (code, out) = run_cmd("/bin/alembicctl", &full, stdin_data)?;
+    if code != 0 {
+        return Err(format!("alembicctl {args:?} exited {code}:\n{out}"));
+    }
+    Ok(out)
+}
+
+fn wait_for_sockets(timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if Path::new(CONTROL_SOCK).exists() && Path::new(PLANNER_SOCK).exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err("timed out waiting for alembicd sockets".into())
+}
+
+fn write_test_config() -> Result<(), String> {
+    fs::create_dir_all("/etc/alembic").map_err(|e| e.to_string())?;
+    let key_hex = "42".repeat(32);
+    fs::write(KEY_PATH, format!("{key_hex}\n")).map_err(|e| e.to_string())?;
+    fs::set_permissions(KEY_PATH, fs::Permissions::from_mode(0o400)).map_err(|e| e.to_string())?;
+
+    let cfg = serde_json::json!({
+        "planner_uid": PLANNER_UID,
+        "cgroup_strict": true,
+        "branch_quota_bytes": 4_194_304u64,
+        "secrets_vault": format!("{STATE_ROOT}/vault.json"),
+        "secrets_key_file": KEY_PATH,
+        "secrets_ram_root": "/dev/shm",
+        "assets": {
+            "kernel": "/opt/alembic/bzImage",
+            "initramfs": "/opt/alembic/guest-initramfs.cpio.gz",
+            "workspace_rootfs": "/opt/alembic/ffi-workspace-busybox",
+            "cloud_hypervisor_bin": "/bin/cloud-hypervisor",
+            "virtiofsd_bin": "/bin/virtiofsd"
+        },
+        "egress_policies": [],
+        "allowed_rootfs": {}
+    });
+    fs::write(CONFIG_PATH, serde_json::to_string_pretty(&cfg).unwrap()).map_err(|e| e.to_string())
+}
+
+fn run_planner_phase() -> Result<(), String> {
+    // 1. control.sock must reject UID 65534 via kernel DAC (EACCES).
+    match call_unix(Path::new(CONTROL_SOCK), &ControlRequest::Status {}) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+        other => {
+            return Err(format!(
+                "expected PermissionDenied connecting to control.sock as uid 65534, got {other:?}"
+            ));
+        }
+    }
+
+    // 2. planner.sock permits status.
+    match call_unix(Path::new(PLANNER_SOCK), &ControlRequest::Status {})
+        .map_err(|e| format!("planner status failed: {e}"))?
+    {
+        ControlResponse::Ok {
+            result: ControlResult::Status { .. },
+        } => {}
+        other => return Err(format!("unexpected planner status: {other:?}")),
+    }
+
+    // 3. Planner cannot call operator-only RPCs.
+    let forbidden_ops: Vec<(&str, ControlRequest)> = vec![
+        (
+            "CommitBranch",
+            ControlRequest::CommitBranch {
+                volume: "work".into(),
+                branch_id: "b-fake".into(),
+                declassify: false,
+            },
+        ),
+        (
+            "ImportVolume",
+            ControlRequest::ImportVolume {
+                volume: "work".into(),
+                host_dir: "/tmp/seed-repo".into(),
+            },
+        ),
+        (
+            "SecretSet",
+            ControlRequest::SecretSet {
+                id: "evil".into(),
+                consumer_id: "agent-1".into(),
+                value_hex: "6162".into(),
+            },
+        ),
+        (
+            "SetVolumeLabels",
+            ControlRequest::SetVolumeLabels {
+                name: "work".into(),
+                sensitivity: Sensitivity::Public,
+                integrity: Integrity::Trusted,
+            },
+        ),
+        (
+            "InitVolume",
+            ControlRequest::InitVolume {
+                name: "evil".into(),
+                mode: VolumeMode::Branchable,
+                sensitivity: Sensitivity::Public,
+                integrity: Integrity::Trusted,
+            },
+        ),
+    ];
+    for (label, req) in forbidden_ops {
+        match call_unix(Path::new(PLANNER_SOCK), &req)
+            .map_err(|e| format!("planner {label} rpc failed: {e}"))?
+        {
+            ControlResponse::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            } => {}
+            other => {
+                return Err(format!(
+                    "expected Unauthorized for planner {label}, got {other:?}"
+                ));
+            }
+        }
+    }
+
+    // 4. Planner creates a branch on sensitive volume `work`, writes via RunWorkspace,
+    //    and reads unified diff via `alembicctl diff` (tainting the planner UID session).
+    let pl_ws = WorkspaceReq {
+        id: "ws-planner-diff".into(),
+        integrity: Integrity::Untrusted,
+        egress: EgressClass::None,
+        mounts: vec![MountSpec {
+            volume_id: "work".into(),
+            intent: MountIntent::BranchCommit,
+            branch_id: Some("pl-diff-br".into()),
+        }],
+        secrets: vec![],
+    };
+    match call_unix(
+        Path::new(PLANNER_SOCK),
+        &ControlRequest::RunWorkspace {
+            volume: "work".into(),
+            branch_id: "pl-diff-br".into(),
+            intent: BranchIntent::Commit,
+            workspace: pl_ws,
+            override_grant: None,
+            rootfs: None,
+            egress_allow: vec![],
+            command: vec![
+                "/bin/busybox".into(),
+                "sh".into(),
+                "-c".into(),
+                "echo planner-change >> /var/lib/app/readme.txt".into(),
+            ],
+            timeout_secs: Some(30),
+            stream: false,
+        },
+    )
+    .map_err(|e| format!("planner RunWorkspace failed: {e}"))?
+    {
+        ControlResponse::Ok {
+            result: ControlResult::RunWorkspace { exit_code: 0, .. },
+        } => {}
+        other => return Err(format!("unexpected planner RunWorkspace: {other:?}")),
+    }
+
+    let diff_out = run_ctl(PLANNER_SOCK, &["diff", "pl-diff-br"], None)?;
+    if !diff_out.contains("+planner-change") {
+        return Err(format!("planner unified diff missing change:\n{diff_out}"));
+    }
+
+    // 5. After sensitive read/diff, planner session MUST be denied non-none egress.
+    let exfil = call_unix(
+        Path::new(PLANNER_SOCK),
+        &ControlRequest::CheckWorkspace {
+            workspace: WorkspaceReq {
+                id: "ws-exfil".into(),
+                integrity: Integrity::Untrusted,
+                egress: EgressClass::Unrestricted,
+                mounts: vec![],
+                secrets: vec![],
+            },
+            override_grant: None,
+        },
+    )
+    .map_err(|e| format!("planner CheckWorkspace failed: {e}"))?;
+    match exfil {
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+            ..
+        } if message.contains("tainted") => {}
+        other => {
+            return Err(format!(
+                "expected tainted PolicyDenied for planner egress, got {other:?}"
+            ));
+        }
+    }
+
+    let _ = call_unix(
+        Path::new(PLANNER_SOCK),
+        &ControlRequest::DiscardBranch {
+            branch_id: "pl-diff-br".into(),
+        },
+    );
+    Ok(())
+}
+
+fn run_root_suite() -> Result<(), String> {
+    // 1. Move PID 1 out of root cgroup and delegate cpu/memory/pids into /sys/fs/cgroup/boxes.
+    let boxes_dir =
+        setup_appliance_cgroup_hierarchy(Path::new("/sys/fs/cgroup"), std::process::id())
+            .map_err(|e| format!("setup_appliance_cgroup_hierarchy: {e}"))?;
+    println!("ALEMBIC_RUNTIME_CGROUP_ROOT={}", boxes_dir.display());
+
+    write_test_config()?;
+
+    // 2. Run `alembicd doctor`.
+    let (doc_code, doc_out) = run_cmd(
+        "/bin/alembicd",
+        &["doctor", "--root", STATE_ROOT, "--config", CONFIG_PATH],
+        None,
+    )?;
+    print!("{doc_out}");
+    if doc_code != 0 {
+        return Err(format!("alembicd doctor failed (exit {doc_code})"));
+    }
+    println!("ALEMBIC_RUNTIME_DOCTOR=PASS");
+
+    // 3. Start stock `alembicd` and isolate planner.sock to group 65534 (0o660).
+    let mut daemon: Child = Command::new("/bin/alembicd")
+        .args(["--root", STATE_ROOT, "--config", CONFIG_PATH])
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("spawn alembicd: {e}"))?;
+
+    let suite_res = (|| -> Result<(), String> {
+        wait_for_sockets(Duration::from_secs(10))?;
+        let (ch_code, ch_out) = run_cmd("/bin/busybox", &["chgrp", "65534", PLANNER_SOCK], None)?;
+        if ch_code != 0 {
+            return Err(format!("chgrp planner.sock failed: {ch_out}"));
+        }
+
+        // 4. Init volume, import seed dir, set/list secret via stdin.
+        fs::create_dir_all("/tmp/seed-repo").map_err(|e| e.to_string())?;
+        fs::write("/tmp/seed-repo/readme.txt", "initial-line\n").map_err(|e| e.to_string())?;
+        run_ctl(
+            CONTROL_SOCK,
+            &[
+                "volumes",
+                "init",
+                "work",
+                "--mode",
+                "branchable",
+                "--sensitivity",
+                "sensitive",
+                "--integrity",
+                "trusted",
+            ],
+            None,
+        )?;
+        let imp_out = run_ctl(
+            CONTROL_SOCK,
+            &["volumes", "import", "work", "/tmp/seed-repo"],
+            None,
+        )?;
+        if !imp_out.contains("Imported 'work'") {
+            return Err(format!("unexpected import output: {imp_out}"));
+        }
+        run_ctl(
+            CONTROL_SOCK,
+            &["secret", "set", "api-key", "--consumer", "agent-1"],
+            Some(b"alembic-rt-secret-val\n"),
+        )?;
+        let sec_ls = run_ctl(CONTROL_SOCK, &["secret", "list"], None)?;
+        if !sec_ls.contains("api-key consumer=agent-1") {
+            return Err(format!("secret list missing api-key: {sec_ls}"));
+        }
+
+        // 5. Run workspace under cgroup_strict=true with reusable --workspace-id + secret + streaming.
+        let run_out = run_ctl(
+            CONTROL_SOCK,
+            &[
+                "run",
+                "--volume",
+                "work",
+                "--workspace-id",
+                "agent-1",
+                "--secret",
+                "api-key",
+                "--yes",
+                "--",
+                "/bin/busybox",
+                "sh",
+                "-c",
+                "cat /run/alembic/secrets/api-key && echo && echo patched >> /var/lib/app/readme.txt",
+            ],
+            None,
+        )?;
+        if !run_out.contains("alembic-rt-secret-val") || !run_out.contains("Committed snapshot") {
+            return Err(format!("unexpected secret/cgroup run output:\n{run_out}"));
+        }
+        println!("ALEMBIC_RUNTIME_CGROUP_SECRET=PASS");
+
+        // 6. Btrfs squota ENOSPC containment through stock alembicd (4 MiB limit, 16 MiB write).
+        let fill_out = run_ctl(
+            CONTROL_SOCK,
+            &[
+                "run",
+                "--volume",
+                "work",
+                "--no",
+                "--",
+                "/bin/busybox",
+                "sh",
+                "-c",
+                "dd if=/dev/zero of=/var/lib/app/fill.bin bs=1M count=16",
+            ],
+            None,
+        )?;
+        if !fill_out.contains("No space left on device")
+            && !fill_out.contains("Disk quota exceeded")
+        {
+            return Err(format!(
+                "expected squota ENOSPC/EDQUOT in guest disk-fill output:\n{fill_out}"
+            ));
+        }
+        let post_fill = run_ctl(
+            CONTROL_SOCK,
+            &[
+                "run",
+                "--volume",
+                "work",
+                "--yes",
+                "--",
+                "/bin/busybox",
+                "sh",
+                "-c",
+                "echo after-enospc >> /var/lib/app/readme.txt",
+            ],
+            None,
+        )?;
+        if !post_fill.contains("Committed snapshot") {
+            return Err(format!(
+                "volume commit after squota ENOSPC failed:\n{post_fill}"
+            ));
+        }
+        println!("ALEMBIC_RUNTIME_SQUOTA_ENOSPC=PASS");
+
+        // 7. Cross-UID (65534:65534) planner isolation check.
+        let (pl_code, pl_out) = run_cmd(
+            "/bin/setpriv",
+            &[
+                "--reuid",
+                "65534",
+                "--regid",
+                "65534",
+                "--clear-groups",
+                "/bin/alembic-runtime-selftest",
+                "planner-phase",
+            ],
+            None,
+        )?;
+        if pl_code != 0 {
+            return Err(format!("planner-phase failed (exit {pl_code}):\n{pl_out}"));
+        }
+        println!("ALEMBIC_RUNTIME_CROSS_UID=PASS");
+        Ok(())
+    })();
+
+    // Cleanly stop alembicd with SIGTERM.
+    let pid_str = daemon.id().to_string();
+    let _ = run_cmd("/bin/busybox", &["kill", "-TERM", &pid_str], None);
+    let stop_status = daemon.wait().map_err(|e| format!("wait alembicd: {e}"))?;
+    suite_res?;
+    if !stop_status.success() {
+        return Err(format!(
+            "alembicd exited non-zero on SIGTERM: {stop_status}"
+        ));
+    }
+    println!("ALEMBIC_RUNTIME_QEMU_TEST=PASS");
+    Ok(())
+}
+
+pub fn run_main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let res = match args.first().map(String::as_str) {
+        Some("planner-phase") => run_planner_phase(),
+        _ => run_root_suite(),
+    };
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("ALEMBIC_RUNTIME_ERROR={err}");
+            ExitCode::from(1)
+        }
+    }
+}

@@ -1,0 +1,28 @@
+[Unit]
+Description=Alembic Host Capability Runtime Daemon
+Documentation=https://alembic.voidmethod.dev
+After=local-fs.target
+ConditionPathExists=/dev/kvm
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/alembicd --root /var/lib/alembic --config /etc/alembic/alembicd.json
+Group=alembic-planner
+SupplementaryGroups=kvm
+Delegate=yes
+StateDirectory=alembic
+StateDirectoryMode=0700
+RuntimeDirectory=alembic
+RuntimeDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/var/lib/alembic /run/alembic /dev/shm
+Restart=on-failure
+RestartSec=2s
+KillMode=mixed
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

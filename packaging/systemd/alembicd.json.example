@@ -1,0 +1,25 @@
+{
+  "planner_uid": 984,
+  "cgroup_strict": true,
+  "branch_quota_bytes": 1073741824,
+  "secrets_vault": "/var/lib/alembic/vault.json",
+  "secrets_key_file": "/etc/alembic/vault.key",
+  "secrets_ram_root": "/dev/shm",
+  "assets": {
+    "kernel": "/usr/share/alembic/bzImage",
+    "initramfs": "/usr/share/alembic/guest-initramfs.cpio.gz",
+    "workspace_rootfs": "/usr/share/alembic/ffi-workspace-busybox",
+    "oci_fetcher_rootfs": "/usr/share/alembic/ffi-oci-fetcher",
+    "cloud_hypervisor_bin": "/usr/bin/cloud-hypervisor",
+    "virtiofsd_bin": "/usr/libexec/virtiofsd"
+  },
+  "egress_policies": [
+    {
+      "policy_id": "docs-api",
+      "allowed_targets": [
+        { "host": "api.example.com", "port": 443, "allow_connect": true }
+      ]
+    }
+  ],
+  "allowed_rootfs": {}
+}

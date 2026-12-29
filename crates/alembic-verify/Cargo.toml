@@ -22,6 +22,10 @@ path = "src/bin/alembic-fuzz-diff.rs"
 name = "alembic-appliance-selftest"
 path = "src/bin/alembic-appliance-selftest.rs"
 
+[[bin]]
+name = "alembic-runtime-selftest"
+path = "src/bin/alembic-runtime-selftest.rs"
+
 [dependencies]
 alembic = { path = "../alembic", features = ["test-hooks"] }
 alembic-ab-boot = { path = "../ab-boot" }

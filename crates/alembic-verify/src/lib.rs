@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod oci;
+pub mod runtime_selftest;
 pub mod selftest;
 pub mod verify;
 pub mod workflows;

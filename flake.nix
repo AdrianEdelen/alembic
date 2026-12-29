@@ -86,22 +86,34 @@
         kernel = pkgs.linux;
       };
 
-      ociPythonLayer = pkgs.runCommand "alembic-python-oci-layer.tar.gz"
-        {
-          nativeBuildInputs = [
-            pkgs.gnutar
-            pkgs.gzip
-          ];
-        }
-        ''
-          work=$(mktemp -d)
-          mkdir -p "$work/nix/store" "$work/usr/local/bin" "$work/bin" "$work/opt/work" "$work/tmp"
-          while read -r storePath; do
-            cp -a "$storePath" "$work/nix/store/"
-          done < ${pkgs.closureInfo { rootPaths = [ pkgs.python3Minimal ]; }}/store-paths
-          ln -s "${pkgs.python3Minimal}/bin/python3" "$work/usr/local/bin/python3"
-          tar -C "$work" -czf "$out" .
-        '';
+      ociPythonLayer =
+        pkgs.runCommand "alembic-python-oci-layer.tar.gz"
+          {
+            nativeBuildInputs = [
+              pkgs.gnutar
+              pkgs.gzip
+            ];
+          }
+          ''
+            work=$(mktemp -d)
+            mkdir -p "$work/nix/store" "$work/usr/local/bin" "$work/bin" "$work/opt/work" "$work/tmp"
+            while read -r storePath; do
+              cp -a "$storePath" "$work/nix/store/"
+            done < ${pkgs.closureInfo { rootPaths = [ pkgs.python3Minimal ]; }}/store-paths
+            chmod -R u+w "$work"
+            ln -sr "$work${pkgs.python3Minimal}/bin/python3" "$work/usr/local/bin/python3"
+            find "$work" -type l | while read -r link; do
+              target=$(readlink "$link")
+              case "$target" in
+                /*)
+                  if [ -e "$work$target" ] || [ -L "$work$target" ]; then
+                    ln -sfr "$work$target" "$link"
+                  fi
+                  ;;
+              esac
+            done
+            tar -C "$work" -czf "$out" .
+          '';
 
       alembicPkg = mkCratePkg "alembic" {
         nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -162,6 +174,20 @@
         kernel = pkgs.linux;
       };
 
+      runtimeQemu = import ./nix/runtime-qemu-test.nix {
+        inherit
+          pkgs
+          ffiWorkspaceBusybox
+          guestInitramfs
+          ;
+        alembic = alembicPkg;
+        alembicctl = alembicctlPkg;
+        alembicVerify = alembicVerifyPkg;
+        kernel = pkgs.linux;
+      };
+
+      alembicdModule = import ./nix/nixos-module.nix alembicPkg;
+
       leanJsonUtil = pkgs.runCommand "lean-json-util" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
         mkdir -p $out
         lean -DwarningAsError=true --root=${self}/proofs -o $out/JsonUtil.olean ${self}/proofs/JsonUtil.lean
@@ -190,6 +216,7 @@
         alembic-vm = appliance.vmRunner;
         alembic-appliance-initramfs = appliance.applianceInitramfs;
         appliance-qemu-test = appliance.applianceQemuTest;
+        alembicd-runtime-qemu-test = runtimeQemu.runtimeQemuTest;
         appliance-init = applianceInitPkg;
         secret-broker = secretBrokerPkg;
         egress-proxy = egressProxyPkg;
@@ -204,6 +231,11 @@
         ffi-sqlite = ffiImages.ffiSqlite;
         guest-kernel = pkgs.linux;
         guest-initramfs = guestInitramfs;
+      };
+
+      nixosModules = {
+        alembicd = alembicdModule;
+        default = alembicdModule;
       };
 
       apps.${system}.alembicd = {
@@ -323,6 +355,35 @@
         alembicctl = alembicctlPkg;
         oci-fetcher = ociFetcherPkg;
         ffi-oci-fetcher = ffiOciFetcher;
+
+        nixos-module-eval =
+          let
+            eval = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                alembicdModule
+                {
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "nodev";
+                    fsType = "tmpfs";
+                  };
+                  system.stateVersion = "24.11";
+                  services.alembic = {
+                    enable = true;
+                    branchQuotaBytes = 1073741824;
+                  };
+                }
+              ];
+            };
+          in
+          pkgs.writeText "nixos-module-eval" (
+            builtins.toJSON {
+              execStart = eval.config.systemd.services.alembicd.serviceConfig.ExecStart;
+              delegate = eval.config.systemd.services.alembicd.serviceConfig.Delegate;
+              plannerUid = eval.config.users.users.alembic-planner.uid;
+            }
+          );
       };
     };
 }
