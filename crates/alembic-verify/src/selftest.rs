@@ -95,7 +95,7 @@ fn selftest_workspace(egress: EgressClass) -> WorkspaceReq {
 fn rpc_ok(socket_path: &Path, req: &ControlRequest) -> Result<ControlResult, String> {
     match call_unix(socket_path, req).map_err(|e| format!("control-api call failed: {e}"))? {
         ControlResponse::Ok { result } => Ok(result),
-        ControlResponse::Error { code, message } => {
+        ControlResponse::Error { code, message, .. } => {
             Err(format!("control-api error ({code:?}): {message}"))
         }
     }
@@ -127,7 +127,7 @@ fn rpc_expect_error_contains(
     match call_unix(socket_path, req)
         .map_err(|e| format!("{label}: control-api call failed: {e}"))?
     {
-        ControlResponse::Error { code, message }
+        ControlResponse::Error { code, message, .. }
             if code == expected && message.contains(substr) =>
         {
             Ok(())

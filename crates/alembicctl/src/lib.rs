@@ -32,7 +32,12 @@ static BRANCH_SEQ: AtomicU64 = AtomicU64::new(0);
 pub enum CliError {
     Usage(String),
     Io(String),
-    Rpc { code: ErrorCode, message: String },
+    Rpc {
+        code: ErrorCode,
+        message: String,
+        spec_hash: Option<String>,
+        reasons: Vec<String>,
+    },
     PolicyDenied(String),
 }
 
@@ -41,7 +46,9 @@ impl fmt::Display for CliError {
         match self {
             Self::Usage(msg) => write!(f, "{msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
-            Self::Rpc { code, message } => write!(f, "control API error ({code:?}): {message}"),
+            Self::Rpc { code, message, .. } => {
+                write!(f, "control API error ({code:?}): {message}")
+            }
             Self::PolicyDenied(msg) => write!(f, "policy denied: {msg}"),
         }
     }
@@ -761,7 +768,17 @@ fn send_rpc(socket: &Path, req: &ControlRequest) -> Result<ControlResult, CliErr
     })?;
     match resp {
         ControlResponse::Ok { result } => Ok(result),
-        ControlResponse::Error { code, message } => Err(CliError::Rpc { code, message }),
+        ControlResponse::Error {
+            code,
+            message,
+            spec_hash,
+            reasons,
+        } => Err(CliError::Rpc {
+            code,
+            message,
+            spec_hash,
+            reasons,
+        }),
     }
 }
 
@@ -923,37 +940,32 @@ fn handle_status<W: Write>(global: &GlobalOpts, out: &mut W) -> Result<(), CliEr
         return write_json(out, &view);
     }
 
-    match &view.boot {
-        Some(b) => {
-            let active_gen = b
-                .slot_gen(b.active_slot)
+    if let Some(b) = &view.boot {
+        let active_gen = b
+            .slot_gen(b.active_slot)
+            .map(|g| format!("{} (v{}, sv={})", g.id, g.version, g.security_version))
+            .unwrap_or_else(|| "<missing>".to_string());
+        writeln!(
+            out,
+            "Boot: slot={} gen={} min_sv={}",
+            b.active_slot, active_gen, b.min_security_version
+        )
+        .map_err(|e| CliError::Io(e.to_string()))?;
+        if let Some(pending) = b.pending_slot {
+            let pgen = b
+                .slot_gen(pending)
                 .map(|g| format!("{} (v{}, sv={})", g.id, g.version, g.security_version))
                 .unwrap_or_else(|| "<missing>".to_string());
             writeln!(
                 out,
-                "Boot: slot={} gen={} min_sv={}",
-                b.active_slot, active_gen, b.min_security_version
+                "  pending: slot={pending} gen={pgen} tries={}",
+                b.remaining_tries
             )
             .map_err(|e| CliError::Io(e.to_string()))?;
-            if let Some(pending) = b.pending_slot {
-                let pgen = b
-                    .slot_gen(pending)
-                    .map(|g| format!("{} (v{}, sv={})", g.id, g.version, g.security_version))
-                    .unwrap_or_else(|| "<missing>".to_string());
-                writeln!(
-                    out,
-                    "  pending: slot={pending} gen={pgen} tries={}",
-                    b.remaining_tries
-                )
-                .map_err(|e| CliError::Io(e.to_string()))?;
-            }
-            if let Some(failed) = b.last_rollback_from {
-                writeln!(out, "  last_rollback_from: slot={failed}")
-                    .map_err(|e| CliError::Io(e.to_string()))?;
-            }
         }
-        None => {
-            writeln!(out, "Boot: uninitialized").map_err(|e| CliError::Io(e.to_string()))?;
+        if let Some(failed) = b.last_rollback_from {
+            writeln!(out, "  last_rollback_from: slot={failed}")
+                .map_err(|e| CliError::Io(e.to_string()))?;
         }
     }
 
@@ -1233,20 +1245,13 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         Err(CliError::Rpc {
             code: ErrorCode::PolicyDenied,
             message,
+            spec_hash,
+            reasons,
         }) => {
-            // Query CheckWorkspace to obtain authoritative spec_hash & structured reasons
-            // so the operator can sign a scoped Ed25519 override if genuinely intended.
-            let (spec_hash, reasons) = match send_rpc(
-                &global.socket,
-                &ControlRequest::CheckWorkspace {
-                    workspace,
-                    override_grant,
-                },
-            ) {
-                Ok(ControlResult::CheckWorkspace {
-                    spec_hash, reasons, ..
-                }) => (Some(spec_hash), reasons),
-                _ => (None, vec![message.clone()]),
+            let reasons = if reasons.is_empty() {
+                vec![message.clone()]
+            } else {
+                reasons
             };
 
             if global.json {
@@ -1305,17 +1310,16 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         }
     }
 
-    let keep = match choice {
-        PromptChoice::Yes => true,
-        PromptChoice::No => false,
+    let (keep, commit_declassify) = match choice {
+        PromptChoice::Yes => (true, declassify),
+        PromptChoice::No => (false, false),
         PromptChoice::Ask => {
+            let prompt = format!("Keep changes to '{volume}'? [Keep / Declassify / Discard]: ");
             if global.json {
-                write!(err_out, "Keep changes to '{volume}'? [Keep/Discard]: ")
-                    .map_err(|e| CliError::Io(e.to_string()))?;
+                write!(err_out, "{prompt}").map_err(|e| CliError::Io(e.to_string()))?;
                 err_out.flush().map_err(|e| CliError::Io(e.to_string()))?;
             } else {
-                write!(out, "Keep changes to '{volume}'? [Keep/Discard]: ")
-                    .map_err(|e| CliError::Io(e.to_string()))?;
+                write!(out, "{prompt}").map_err(|e| CliError::Io(e.to_string()))?;
                 out.flush().map_err(|e| CliError::Io(e.to_string()))?;
             }
             let mut line = String::new();
@@ -1323,12 +1327,13 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
                 .read_line(&mut line)
                 .map_err(|e| CliError::Io(format!("read prompt response: {e}")))?;
             if n == 0 {
-                false
+                (false, false)
             } else {
-                matches!(
-                    line.trim().to_ascii_lowercase().as_str(),
-                    "k" | "keep" | "y" | "yes"
-                )
+                match line.trim().to_ascii_lowercase().as_str() {
+                    "k" | "keep" | "y" | "yes" => (true, declassify),
+                    "d" | "declassify" => (true, true),
+                    _ => (false, false),
+                }
             }
         }
     };
@@ -1354,7 +1359,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
             &ControlRequest::CommitBranch {
                 volume: volume.clone(),
                 branch_id: branch_id.clone(),
-                declassify,
+                declassify: commit_declassify,
             },
         ) {
             Ok(ControlResult::CommitBranch {
@@ -1365,12 +1370,19 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
                     "unexpected CommitBranch response: {other:?} (branch '{branch_id}' may still exist; run `alembicctl discard {branch_id}` to clean up)"
                 )));
             }
-            Err(CliError::Rpc { code, message }) => {
+            Err(CliError::Rpc {
+                code,
+                message,
+                spec_hash,
+                reasons,
+            }) => {
                 return Err(CliError::Rpc {
                     code,
                     message: format!(
                         "{message} (branch '{branch_id}' may still exist; inspect with `alembicctl status` or discard with `alembicctl discard {branch_id}`)"
                     ),
+                    spec_hash,
+                    reasons,
                 });
             }
             Err(CliError::Io(msg)) => {
@@ -1390,7 +1402,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
                     branch_id,
                     snapshot: Some(snapshot),
                     tainted: Some(tainted),
-                    declassified: declassify && !tainted,
+                    declassified: commit_declassify && !tainted,
                     exit_code,
                     output,
                     diff,
@@ -1404,7 +1416,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
                 "Committed snapshot '{snapshot}' (taint preserved: volume '{volume}' marked integrity=untrusted)"
             )
             .map_err(|e| CliError::Io(e.to_string()))
-        } else if declassify {
+        } else if commit_declassify {
             writeln!(
                 out,
                 "Committed snapshot '{snapshot}' (declassified by operator: volume '{volume}' kept existing integrity)"

@@ -299,8 +299,17 @@ mod server {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
     pub enum ControlResponse {
-        Ok { result: ControlResult },
-        Error { code: ErrorCode, message: String },
+        Ok {
+            result: ControlResult,
+        },
+        Error {
+            code: ErrorCode,
+            message: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            spec_hash: Option<String>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            reasons: Vec<String>,
+        },
     }
 
     impl ControlResponse {
@@ -312,6 +321,21 @@ mod server {
             Self::Error {
                 code,
                 message: message.into(),
+                spec_hash: None,
+                reasons: Vec::new(),
+            }
+        }
+
+        fn policy_denied(
+            message: impl Into<String>,
+            spec_hash: String,
+            reasons: Vec<String>,
+        ) -> Self {
+            Self::Error {
+                code: ErrorCode::PolicyDenied,
+                message: message.into(),
+                spec_hash: Some(spec_hash),
+                reasons,
             }
         }
     }
@@ -338,17 +362,23 @@ mod server {
         }
     }
 
+    struct BootBackend {
+        store: BootStore,
+        slots_root: PathBuf,
+        verifying_key: [u8; 32],
+    }
+
     struct Backend<D: CoWDriver> {
         state: StateManager<D>,
-        boot: BootStore,
-        slots_root: PathBuf,
+        boot: Option<BootBackend>,
         planner_sessions: BTreeMap<u32, PlannerSession>,
     }
 
-    /// Thread-safe Layer 3 Control API server backing the unified atomic `StateManager` store and `BootStore`.
+    /// Thread-safe Layer 3 Control API server backing the unified atomic `StateManager` store
+    /// and (for AlembicOS appliance builds) an optional A/B `BootStore`.
     pub struct ControlServer<D: CoWDriver> {
         backend: Mutex<Backend<D>>,
-        boot_verifying_key: [u8; 32],
+        boot_verifying_key: Option<[u8; 32]>,
         operator_uids: Vec<u32>,
         planner_uids: Vec<u32>,
         executor: Option<Arc<dyn WorkspaceExecutor>>,
@@ -356,6 +386,26 @@ mod server {
     }
 
     impl<D: CoWDriver> ControlServer<D> {
+        /// Create a host-mode server with A/B boot management disabled (`boot: None`).
+        pub fn host_only(
+            state: StateManager<D>,
+            operator_uids: Vec<u32>,
+            planner_uids: Vec<u32>,
+        ) -> Self {
+            Self {
+                backend: Mutex::new(Backend {
+                    state,
+                    boot: None,
+                    planner_sessions: BTreeMap::new(),
+                }),
+                boot_verifying_key: None,
+                operator_uids,
+                planner_uids,
+                executor: None,
+                planner_limits: PlannerLimits::default(),
+            }
+        }
+
         /// Create a server storing `state.json` and `slots/` under `state.root()`,
         /// authorizing the current effective UID for both `Operator` and `Planner` roles.
         pub fn new(state: StateManager<D>, boot: BootStore, boot_verifying_key: [u8; 32]) -> Self {
@@ -384,11 +434,14 @@ mod server {
             Self {
                 backend: Mutex::new(Backend {
                     state,
-                    boot,
-                    slots_root,
+                    boot: Some(BootBackend {
+                        store: boot,
+                        slots_root,
+                        verifying_key: boot_verifying_key,
+                    }),
                     planner_sessions: BTreeMap::new(),
                 }),
-                boot_verifying_key,
+                boot_verifying_key: Some(boot_verifying_key),
                 operator_uids,
                 planner_uids,
                 executor: None,
@@ -436,8 +489,8 @@ mod server {
         }
 
         /// Return the pinned Ed25519 verifying key used to authenticate A/B `StageUpgrade` metadata.
-        pub fn boot_verifying_key(&self) -> &[u8; 32] {
-            &self.boot_verifying_key
+        pub fn boot_verifying_key(&self) -> Option<&[u8; 32]> {
+            self.boot_verifying_key.as_ref()
         }
 
         /// Auto-seed any volume present in `StateManager` without a `HostPolicy` entry using the
@@ -520,9 +573,15 @@ mod server {
                 artifact_path,
             } = req
             {
+                let Some(ref boot_vk) = self.boot_verifying_key else {
+                    return ControlResponse::err(
+                        ErrorCode::Unauthorized,
+                        "A/B boot management is disabled in host daemon mode",
+                    );
+                };
                 return handle_stage_upgrade(
                     &self.backend,
-                    &self.boot_verifying_key,
+                    boot_vk,
                     StageUpgradeArgs {
                         generation,
                         version,
@@ -751,12 +810,20 @@ mod server {
                 ControlRequest::RewindVolume { volume, snapshot } => {
                     handle_rewind_volume(&mut guard, volume, snapshot)
                 }
-                ControlRequest::ConfirmBoot { slot } => match guard.boot.confirm_boot(slot) {
-                    Ok(boot) => ControlResponse::ok(ControlResult::ConfirmBoot {
-                        boot: Box::new(boot),
-                    }),
-                    Err(e) => map_boot_err(e),
-                },
+                ControlRequest::ConfirmBoot { slot } => {
+                    let Some(ref boot) = guard.boot else {
+                        return ControlResponse::err(
+                            ErrorCode::Unauthorized,
+                            "A/B boot management is disabled in host daemon mode",
+                        );
+                    };
+                    match boot.store.confirm_boot(slot) {
+                        Ok(boot) => ControlResponse::ok(ControlResult::ConfirmBoot {
+                            boot: Box::new(boot),
+                        }),
+                        Err(e) => map_boot_err(e),
+                    }
+                }
             }
         }
     }
@@ -1007,13 +1074,12 @@ mod server {
             Ok(r) => r,
             Err(e) => return map_state_err(e),
         };
-        let boot = if backend.boot.path().exists() {
-            match backend.boot.load() {
-                Ok(b) => Some(Box::new(b)),
+        let boot = match &backend.boot {
+            Some(b) if b.store.path().exists() => match b.store.load() {
+                Ok(state) => Some(Box::new(state)),
                 Err(e) => return map_boot_err(e),
-            }
-        } else {
-            None
+            },
+            _ => None,
         };
         ControlResponse::ok(ControlResult::Status {
             volumes: report.volumes,
@@ -1096,6 +1162,33 @@ mod server {
         }
     }
 
+    struct BranchErr {
+        code: ErrorCode,
+        message: String,
+        spec_hash: Option<String>,
+        reasons: Vec<String>,
+    }
+
+    impl From<ApiErr> for BranchErr {
+        fn from((code, message): ApiErr) -> Self {
+            Self {
+                code,
+                message,
+                spec_hash: None,
+                reasons: Vec::new(),
+            }
+        }
+    }
+
+    impl BranchErr {
+        fn into_response(self) -> ControlResponse {
+            match self.spec_hash {
+                Some(hash) => ControlResponse::policy_denied(self.message, hash, self.reasons),
+                None => ControlResponse::err(self.code, self.message),
+            }
+        }
+    }
+
     fn admit_and_branch<D: CoWDriver>(
         backend: &mut Backend<D>,
         role: ClientRole,
@@ -1104,10 +1197,13 @@ mod server {
         intent: BranchIntent,
         workspace: &WorkspaceReq,
         override_grant: Option<OverrideGrant>,
-    ) -> Result<(PathBuf, bool), ApiErr> {
-        let state_err = |e: StateError| match e {
-            StateError::Policy(pe) => policy_err_parts(pe),
-            other => (ErrorCode::StateError, other.to_string()),
+    ) -> Result<(PathBuf, bool), BranchErr> {
+        let state_err = |e: StateError| {
+            let (code, msg) = match e {
+                StateError::Policy(pe) => policy_err_parts(pe),
+                other => (ErrorCode::StateError, other.to_string()),
+            };
+            BranchErr::from((code, msg))
         };
         let status = backend.state.status().map_err(state_err)?;
         let Some(vol) = status.volumes.iter().find(|v| v.name == volume) else {
@@ -1121,12 +1217,12 @@ mod server {
                 && m.branch_id.as_deref() == Some(branch_id)
         });
         if !has_matching_mount {
-            return Err((
+            return Err(BranchErr::from((
                 ErrorCode::PolicyDenied,
                 format!(
                     "workspace mounts do not match requested branch ({volume}, {branch_id}, {intent:?})"
                 ),
-            ));
+            )));
         }
 
         reconcile_missing_policy_volumes(backend, &status)?;
@@ -1135,16 +1231,14 @@ mod server {
             assemble_authoritative_spec(&policy, &status, workspace.clone(), override_grant)?;
         let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
         if !decision.admitted {
-            let reasons = decision
-                .reasons
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err((
-                ErrorCode::PolicyDenied,
-                format!("gatekeeper denied branch ({volume}/{branch_id}): {reasons}"),
-            ));
+            let reasons: Vec<String> = decision.reasons.iter().map(ToString::to_string).collect();
+            let joined = reasons.join("; ");
+            return Err(BranchErr {
+                code: ErrorCode::PolicyDenied,
+                message: format!("gatekeeper denied branch ({volume}/{branch_id}): {joined}"),
+                spec_hash: Some(decision.spec_hash),
+                reasons,
+            });
         }
 
         let sensitive = workspace_reads_sensitive(backend, workspace);
@@ -1185,7 +1279,7 @@ mod server {
                 branch_id: branch_id.to_string(),
                 path: path.display().to_string(),
             }),
-            Err((code, msg)) => ControlResponse::err(code, msg),
+            Err(err) => err.into_response(),
         }
     }
 
@@ -1272,7 +1366,7 @@ mod server {
                 args.override_grant,
             ) {
                 Ok(v) => v,
-                Err((code, msg)) => return ControlResponse::err(code, msg),
+                Err(err) => return err.into_response(),
             };
             if let Err(e) = guard
                 .state
@@ -1549,7 +1643,13 @@ mod server {
         let Ok(guard) = backend.lock() else {
             return ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
         };
-        let current = match guard.boot.load() {
+        let Some(ref boot) = guard.boot else {
+            return ControlResponse::err(
+                ErrorCode::Unauthorized,
+                "A/B boot management is disabled in host daemon mode",
+            );
+        };
+        let current = match boot.store.load() {
             Ok(state) => state,
             Err(e) => return map_boot_err(e),
         };
@@ -1584,7 +1684,7 @@ mod server {
         }
 
         let target_slot = current.active_slot.other();
-        let target_path = guard
+        let target_path = boot
             .slots_root
             .join("slots")
             .join(target_slot.as_str())
@@ -1595,9 +1695,9 @@ mod server {
             return ControlResponse::err(code, msg);
         }
 
-        match guard
-            .boot
-            .verify_and_stage_update(meta, 1, boot_verifying_key)
+        match boot
+            .store
+            .verify_and_stage_update(meta, 1, &boot.verifying_key)
         {
             Ok(next) => ControlResponse::ok(ControlResult::StageUpgrade {
                 boot: Box::new(next),

@@ -22,7 +22,6 @@ dependencies = [
 name = "alembic"
 version = "0.1.0"
 dependencies = [
- "alembic-ab-boot",
  "alembic-control-api",
  "alembic-egress-proxy",
  "alembic-gatekeeper",

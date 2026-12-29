@@ -2036,6 +2036,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
         ControlResponse::Error {
             code: ErrorCode::PolicyDenied,
             message,
+            ..
         } if message.contains("branch cap")
     ));
     for bid in ["pl-b1", "pl-b2"] {
@@ -2099,6 +2100,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
         ControlResponse::Error {
             code: ErrorCode::PolicyDenied,
             message,
+            ..
         } if message.contains("tainted")
     ));
     // Distinct untainted planner PID is still allowed to propose public restricted workspace.
@@ -2179,6 +2181,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
         ControlResponse::Error {
             code: ErrorCode::PolicyDenied,
             message,
+            ..
         } if message.contains("tainted")
     ));
 
@@ -2190,6 +2193,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
             ControlResponse::Error {
                 code: ErrorCode::PolicyDenied,
                 message,
+                ..
             } if message.contains("rate limit")
         ) {
             denied_rate = true;
@@ -2258,6 +2262,86 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
             ..
         }
     ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn host_only_disables_ab_boot_and_policy_denied_carries_spec_hash_and_reasons() {
+    let root = temp_dir("host-only-boot");
+    let state = StateManager::open(&root, DirCopyDriver).unwrap();
+    let uid = current_euid();
+    let server = ControlServer::host_only(state, vec![uid], vec![uid]);
+
+    // Status omits boot in host-only mode.
+    match server.handle_request(ControlRequest::Status {}) {
+        ControlResponse::Ok {
+            result: ControlResult::Status { boot, .. },
+        } => assert!(boot.is_none()),
+        other => panic!("unexpected host-only Status: {other:?}"),
+    }
+
+    // StageUpgrade and ConfirmBoot fail closed with Unauthorized.
+    assert!(matches!(
+        server.handle_request(ControlRequest::ConfirmBoot { slot: Slot::B }),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert!(matches!(
+        server.handle_request(ControlRequest::StageUpgrade {
+            generation: "gen-2".into(),
+            version: 2,
+            artifact_sha256: "b".repeat(64),
+            security_version: 2,
+            signature_hex: "0".repeat(128),
+            artifact_path: "/nonexistent".into(),
+        }),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
+    // Gatekeeper denial returns spec_hash and reasons inline (no follow-up CheckWorkspace needed).
+    assert!(matches!(
+        server.handle_request(ControlRequest::InitVolume {
+            name: "priv".into(),
+            mode: VolumeMode::Branchable,
+            sensitivity: Sensitivity::Sensitive,
+            integrity: Integrity::Trusted,
+        }),
+        ControlResponse::Ok { .. }
+    ));
+    match server.handle_request(ControlRequest::BranchVolume {
+        volume: "priv".into(),
+        branch_id: "b-exfil".into(),
+        intent: BranchIntent::Commit,
+        workspace: WorkspaceReq {
+            id: "ws-exfil".into(),
+            integrity: Integrity::Untrusted,
+            egress: EgressClass::Unrestricted,
+            mounts: vec![MountSpec {
+                volume_id: "priv".into(),
+                intent: MountIntent::BranchCommit,
+                branch_id: Some("b-exfil".into()),
+            }],
+            secrets: vec![],
+        },
+        override_grant: None,
+    }) {
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            spec_hash: Some(hash),
+            reasons,
+            ..
+        } => {
+            assert_eq!(hash.len(), 64);
+            assert!(!reasons.is_empty());
+        }
+        other => panic!("expected PolicyDenied with inline spec_hash/reasons, got {other:?}"),
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

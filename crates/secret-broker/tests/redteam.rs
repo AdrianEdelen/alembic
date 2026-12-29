@@ -652,7 +652,10 @@ fn concurrent_seals_preserve_all_entries_and_recover_stale_pid_lock() {
         h.join().unwrap();
     }
 
-    assert!(lock_path.exists(), "persistent flock lockfile stays on disk");
+    assert!(
+        lock_path.exists(),
+        "persistent flock lockfile stays on disk"
+    );
     let reloaded = SecretVault::open(&vault_path, key).unwrap();
     assert_eq!(reloaded.list().len(), 1 + 8 * 4);
     for t in 0..8usize {

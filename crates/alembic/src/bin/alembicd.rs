@@ -11,7 +11,6 @@ use std::thread;
 
 use alembic::RuntimeAssets;
 use alembic::daemon::{DriverKind, VmmWorkspaceExecutor, bind_role_socket, detect_driver};
-use alembic_ab_boot::BootStore;
 use alembic_control_api::{ClientRole, ControlServer, current_euid, serve_unix_listener_for_role};
 use alembic_egress_proxy::build_tls_client_config;
 use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager};
@@ -111,12 +110,6 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         );
     }
 
-    let boot_path = opts.root.join("boot_state.json");
-    let boot = BootStore::new(&boot_path);
-    // Host-mode daemon leaves OS slot upgrades inert unless initialized externally;
-    // keep a zero verifying key so unsigned/dev-key StageUpgrade attempts fail closed.
-    let boot_vk = [0u8; 32];
-
     if !Path::new("/dev/kvm").exists() {
         return Err("missing /dev/kvm: KVM hardware virtualization is required".into());
     }
@@ -134,15 +127,8 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     let op_uid = current_euid();
     let planner_uid = opts.planner_uid.unwrap_or(op_uid);
     let server = Arc::new(
-        ControlServer::with_config(
-            state,
-            boot,
-            opts.root.clone(),
-            boot_vk,
-            vec![op_uid],
-            vec![planner_uid],
-        )
-        .with_executor(Arc::new(executor)),
+        ControlServer::host_only(state, vec![op_uid], vec![planner_uid])
+            .with_executor(Arc::new(executor)),
     );
     server.reconcile_policy()?;
 

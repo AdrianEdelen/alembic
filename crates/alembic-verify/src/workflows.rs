@@ -449,6 +449,7 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
         ControlResponse::Error {
             code: ErrorCode::PolicyDenied,
             message,
+            ..
         } if message.contains("tainted") => {}
         other => {
             return Err(format!(

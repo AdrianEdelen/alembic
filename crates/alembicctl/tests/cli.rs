@@ -280,7 +280,7 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
     let tainted_snap = docs_vol["head"].as_str().unwrap().to_string();
     assert_ne!(tainted_snap, "docs-s0");
 
-    // Run Keep + explicit --declassify (via interactive prompt "keep\n" + --json)
+    // Run Keep + interactive `declassify\n` choice after diff (no blind pre-run --declassify)
     let (declass_json, declass_err) = run_cli(
         &env.operator_sock,
         &[
@@ -294,16 +294,15 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
             "none",
             "--integrity",
             "untrusted",
-            "--declassify",
             "--",
             "write",
             "reviewed.txt",
             "human-reviewed\n",
         ],
-        "keep\n",
+        "declassify\n",
     )
     .unwrap();
-    assert!(declass_err.contains("Keep changes to 'clean'?"));
+    assert!(declass_err.contains("[Keep / Declassify / Discard]"));
     let declass_val: Value = serde_json::from_str(&declass_json).expect("valid run --json");
     assert_eq!(declass_val["outcome"], "committed");
     assert_eq!(declass_val["tainted"], false);
@@ -694,7 +693,7 @@ fn server_side_egress_fail_closed_and_cas_conflict_recovery() {
             )
             .map_err(|e| e.to_string())?;
             match mid_commit {
-                alembic_control_api::ControlResponse::Error { code, message }
+                alembic_control_api::ControlResponse::Error { code, message, .. }
                     if code == alembic_control_api::ErrorCode::StateError
                         && message.contains("currently mounted") => {}
                 other => {
