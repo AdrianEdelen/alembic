@@ -139,8 +139,27 @@ impl fmt::Display for OciError {
                 "refusing to commit OCI rootfs containing hostile entries: {}",
                 entries.join(", ")
             ),
-            Self::FetcherBoxFailed { exit_code, .. } => {
-                write!(f, "Fetcher Box microVM failed with exit code {exit_code}")
+            Self::FetcherBoxFailed {
+                exit_code,
+                serial_log,
+            } => {
+                let tail: String = serial_log
+                    .lines()
+                    .rev()
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if tail.is_empty() {
+                    write!(f, "Fetcher Box microVM failed with exit code {exit_code}")
+                } else {
+                    write!(
+                        f,
+                        "Fetcher Box microVM failed with exit code {exit_code}:\n{tail}"
+                    )
+                }
             }
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Json(e) => write!(f, "JSON error: {e}"),
@@ -603,11 +622,16 @@ impl FetcherBoxHost {
         #[cfg(any(test, feature = "test-hooks"))]
         let proxy_cfg = {
             let mut cfg = ProxyConfig::new(egress_policy);
+            cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
             cfg.allow_private_ips_for_test = self.allow_private_ips_for_test;
             cfg
         };
         #[cfg(not(any(test, feature = "test-hooks")))]
-        let proxy_cfg = ProxyConfig::new(egress_policy);
+        let proxy_cfg = {
+            let mut cfg = ProxyConfig::new(egress_policy);
+            cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
+            cfg
+        };
 
         let proxy = Arc::new(match &self.dns_resolver {
             Some(resolver) => ProxyServer::new(proxy_cfg, Arc::clone(resolver)),
@@ -1059,11 +1083,16 @@ impl FetcherBoxHost {
         #[cfg(any(test, feature = "test-hooks"))]
         let proxy_cfg = {
             let mut cfg = ProxyConfig::new(egress_policy.clone());
+            cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
             cfg.allow_private_ips_for_test = self.allow_private_ips_for_test;
             cfg
         };
         #[cfg(not(any(test, feature = "test-hooks")))]
-        let proxy_cfg = ProxyConfig::new(egress_policy.clone());
+        let proxy_cfg = {
+            let mut cfg = ProxyConfig::new(egress_policy.clone());
+            cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
+            cfg
+        };
 
         let proxy = Arc::new(match &self.dns_resolver {
             Some(resolver) => ProxyServer::new(proxy_cfg, Arc::clone(resolver)),

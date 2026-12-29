@@ -373,6 +373,8 @@ pub struct ProxyConfig {
     #[cfg(any(test, feature = "test-hooks"))]
     pub allow_private_ips_for_test: bool,
     pub io_timeout: Duration,
+    /// Maximum upstream HTTP response body size relayed per request (defaults to `MAX_RESP_BYTES`).
+    pub max_resp_bytes: u64,
 }
 
 impl ProxyConfig {
@@ -383,6 +385,7 @@ impl ProxyConfig {
             #[cfg(any(test, feature = "test-hooks"))]
             allow_private_ips_for_test: false,
             io_timeout: Duration::from_secs(10),
+            max_resp_bytes: MAX_RESP_BYTES,
         }
     }
 
@@ -486,6 +489,7 @@ impl ProxyServer {
                 &req,
                 &leftover,
                 &self.config.policy,
+                self.config.max_resp_bytes,
             )
         } else {
             let mut upstream = upstream;
@@ -497,6 +501,7 @@ impl ProxyServer {
                 &req,
                 &leftover,
                 &self.config.policy,
+                self.config.max_resp_bytes,
             )
         }
     }
@@ -624,6 +629,7 @@ fn handle_connect<S: ClientStream>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_http_over<S: ClientStream, U: Read + Write>(
     client: &mut S,
     upstream: &mut U,
@@ -632,6 +638,7 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
     req: &Request,
     leftover: &[u8],
     policy: &EgressPolicy,
+    max_resp_bytes: u64,
 ) -> Result<(), HttpErr> {
     let host_val = if req.port == default_port {
         norm_host.to_string()
@@ -663,8 +670,8 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
     let (status, status_line, resp_headers) = parse_response(&resp_head)?;
     let code = status.as_u16();
 
-    let (resp_cl, resp_te) = parse_response_framing(&resp_headers)?;
-    if (resp_cl.is_some() && resp_te) || resp_leftover.len() as u64 > MAX_RESP_BYTES {
+    let (resp_cl, resp_te) = parse_response_framing(&resp_headers, max_resp_bytes)?;
+    if (resp_cl.is_some() && resp_te) || resp_leftover.len() as u64 > max_resp_bytes {
         return Err((502, "invalid or oversized upstream response"));
     }
 
@@ -696,7 +703,7 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
         && code != 204
         && code != 304
     {
-        let max_body = resp_cl.map_or(MAX_RESP_BYTES, |cl| cl.min(MAX_RESP_BYTES));
+        let max_body = resp_cl.map_or(max_resp_bytes, |cl| cl.min(max_resp_bytes));
         let first = resp_leftover.len().min(max_body as usize);
         if (first == 0 || client.write_all(&resp_leftover[..first]).is_ok())
             && max_body > first as u64
@@ -751,7 +758,10 @@ fn relay_request_body<R: Read, W: Write>(
     Ok(())
 }
 
-fn parse_response_framing(headers: &[(String, String)]) -> Result<(Option<u64>, bool), HttpErr> {
+fn parse_response_framing(
+    headers: &[(String, String)],
+    max_resp_bytes: u64,
+) -> Result<(Option<u64>, bool), HttpErr> {
     let (mut cl, mut has_te) = (None, false);
     for (name, val) in headers {
         if name.eq_ignore_ascii_case("content-length") {
@@ -761,8 +771,8 @@ fn parse_response_framing(headers: &[(String, String)]) -> Result<(Option<u64>, 
             let parsed = val
                 .parse::<u64>()
                 .map_err(|_| (502, "bad upstream Content-Length"))?;
-            if parsed > MAX_RESP_BYTES {
-                return Err((502, "upstream response exceeds 16 MiB limit"));
+            if parsed > max_resp_bytes {
+                return Err((502, "upstream response exceeds configured body limit"));
             }
             cl = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
