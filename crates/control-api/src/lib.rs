@@ -759,8 +759,9 @@ mod server {
                     };
                     if let Err(e) = guard
                         .state
-                        .update_policy(|p| p.upsert_secret(SecretSpec { id }))
+                        .update_policy(|p| p.upsert_secret(SecretSpec { id: id.clone() }))
                     {
+                        let _ = mgr.remove(&id);
                         return map_state_err(e);
                     }
                     ControlResponse::ok(ControlResult::SecretSet { secret })
@@ -832,6 +833,12 @@ mod server {
                     override_grant,
                 } => {
                     if role == ClientRole::Planner {
+                        if !workspace.secrets.is_empty() {
+                            return ControlResponse::err(
+                                ErrorCode::Unauthorized,
+                                "planner cannot request secrets",
+                            );
+                        }
                         workspace.integrity = Integrity::Untrusted;
                         if let Some(resp) =
                             check_planner_taint_egress(&guard, peer_uid, &workspace.egress)
@@ -917,6 +924,12 @@ mod server {
                                 "planner cannot acquire exclusive maintenance leases",
                             );
                         }
+                        if !workspace.secrets.is_empty() {
+                            return ControlResponse::err(
+                                ErrorCode::Unauthorized,
+                                "planner cannot request secrets",
+                            );
+                        }
                         workspace.integrity = Integrity::Untrusted;
                         if let Some(resp) =
                             check_planner_taint_egress(&guard, peer_uid, &workspace.egress)
@@ -997,9 +1010,10 @@ mod server {
     }
 
     fn current_epoch_s() -> u64 {
+        // Fail closed on clock read errors so expired OverrideGrants are never treated as valid.
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
+            .map_or(u64::MAX, |d| d.as_secs())
     }
 
     fn state_mode_to_gate_mode(mode: VolumeMode) -> GateVolumeMode {
@@ -1494,6 +1508,12 @@ mod server {
                 return ControlResponse::err(
                     ErrorCode::Unauthorized,
                     "egress_allow and rootfs overrides require operator role",
+                );
+            }
+            if !args.workspace.secrets.is_empty() {
+                return ControlResponse::err(
+                    ErrorCode::Unauthorized,
+                    "planner cannot request secrets",
                 );
             }
             args.workspace.integrity = Integrity::Untrusted;

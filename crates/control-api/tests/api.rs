@@ -2417,5 +2417,27 @@ fn import_diff_patch_secrets_and_streaming_work_end_to_end() {
         } if message.contains("tainted")
     ));
 
+    // Planner must never be allowed to request secrets (prevents workspace.id impersonation theft).
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            7002,
+            ControlRequest::CheckWorkspace {
+                workspace: WorkspaceReq {
+                    id: "ws-deploy".into(),
+                    integrity: Integrity::Untrusted,
+                    egress: EgressClass::None,
+                    mounts: vec![],
+                    secrets: vec!["tok".into()],
+                },
+                override_grant: None,
+            }
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
     let _ = fs::remove_dir_all(&root);
 }

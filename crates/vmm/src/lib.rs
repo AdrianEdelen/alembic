@@ -284,7 +284,7 @@ pub fn build_cmdline(cfg: &BoxConfig) -> String {
 
 fn quote_cmdline_arg(arg: &str) -> String {
     if arg.is_empty() || arg.chars().any(char::is_whitespace) {
-        let escaped = arg.replace('"', "\\\"");
+        let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
         format!("\"{escaped}\"")
     } else {
         arg.to_string()

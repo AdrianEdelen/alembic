@@ -44,8 +44,6 @@ struct RunSandboxedArgs {
     #[serde(default)]
     egress: Option<String>,
     #[serde(default)]
-    secrets: Vec<String>,
-    #[serde(default)]
     timeout_secs: Option<u64>,
 }
 
@@ -86,19 +84,17 @@ fn jsonrpc_err(id: Value, code: i32, message: impl Into<String>) -> Value {
     })
 }
 
-fn tool_ok(payload: Value) -> Value {
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+fn tool_ok(summary: &str, payload: Value) -> Value {
     json!({
-        "content": [{ "type": "text", "text": text }],
+        "content": [{ "type": "text", "text": summary }],
         "structuredContent": payload,
         "isError": false,
     })
 }
 
-fn tool_err(payload: Value) -> Value {
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+fn tool_err(summary: &str, payload: Value) -> Value {
     json!({
-        "content": [{ "type": "text", "text": text }],
+        "content": [{ "type": "text", "text": summary }],
         "structuredContent": payload,
         "isError": true,
     })
@@ -117,7 +113,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "image_list",
-            "description": "List cached read-only OCI workspace images registered in alembicd.",
+            "description": "List cached read-only OCI workspace images registered in alembicd (informational; planner runs use the daemon default workspace image).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -126,7 +122,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "run_sandboxed",
-            "description": "Execute a command inside an isolated KVM microVM on a writable CoW branch (untrusted integrity; never commits to HEAD).",
+            "description": "Execute a command inside an isolated KVM microVM on a writable CoW branch (untrusted integrity, zero secrets; never commits to HEAD).",
             "inputSchema": {
                 "type": "object",
                 "required": ["volume", "command"],
@@ -134,9 +130,8 @@ fn tool_definitions() -> Value {
                     "volume": { "type": "string" },
                     "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "branch_id": { "type": "string" },
-                    "intent": { "type": "string", "enum": ["commit", "discard"] },
+                    "intent": { "type": "string", "enum": ["discard", "commit"], "description": "Default 'discard'; 'commit' retains an uncommitted branch for operator review." },
                     "egress": { "type": "string", "description": "'none' or 'restricted:<policy_id>'" },
-                    "secrets": { "type": "array", "items": { "type": "string" } },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 570 }
                 },
                 "additionalProperties": false
@@ -186,59 +181,90 @@ fn parse_planner_egress(raw: Option<&str>) -> Result<EgressClass, String> {
 
 fn map_control_response(resp: ControlResponse) -> Value {
     match resp {
-        ControlResponse::Ok { result } => tool_ok(match result {
+        ControlResponse::Ok { result } => match result {
             ControlResult::Status {
                 volumes,
                 snapshots,
                 branches,
-            } => json!({ "volumes": volumes, "snapshots": snapshots, "branches": branches }),
-            ControlResult::ImageList { images } => json!({ "images": images }),
+            } => tool_ok(
+                &format!(
+                    "status: {} volumes, {} snapshots, {} branches",
+                    volumes.len(),
+                    snapshots.len(),
+                    branches.len()
+                ),
+                json!({ "volumes": volumes, "snapshots": snapshots, "branches": branches }),
+            ),
+            ControlResult::ImageList { images } => tool_ok(
+                &format!("images: {} cached", images.len()),
+                json!({ "images": images }),
+            ),
             ControlResult::RunWorkspace {
                 volume,
                 branch_id,
                 exit_code,
                 output,
                 diff,
-            } => json!({
-                "volume": volume,
-                "branch_id": branch_id,
-                "exit_code": exit_code,
-                "output": output,
-                "diff": diff,
-            }),
+            } => tool_ok(
+                &format!(
+                    "run_sandboxed {volume}/{branch_id}: exit={exit_code}, diff_entries={}",
+                    diff.len()
+                ),
+                json!({
+                    "volume": volume,
+                    "branch_id": branch_id,
+                    "exit_code": exit_code,
+                    "output": output,
+                    "diff": diff,
+                }),
+            ),
             ControlResult::DiffBranchPatch {
                 volume,
                 branch_id,
                 entries,
                 patch,
                 truncated,
-            } => json!({
-                "volume": volume,
-                "branch_id": branch_id,
-                "entries": entries,
-                "patch": patch,
-                "truncated": truncated,
-            }),
-            ControlResult::DiscardBranch { branch_id } => {
-                json!({ "outcome": "discarded", "branch_id": branch_id })
-            }
-            other => json!({ "result": other }),
-        }),
+            } => tool_ok(
+                &format!(
+                    "diff {volume}/{branch_id}: {} entries{}",
+                    entries.len(),
+                    if truncated { " (truncated)" } else { "" }
+                ),
+                json!({
+                    "volume": volume,
+                    "branch_id": branch_id,
+                    "entries": entries,
+                    "patch": patch,
+                    "truncated": truncated,
+                }),
+            ),
+            ControlResult::DiscardBranch { branch_id } => tool_ok(
+                &format!("discarded branch {branch_id}"),
+                json!({ "outcome": "discarded", "branch_id": branch_id }),
+            ),
+            other => tool_ok("ok", json!({ "result": other })),
+        },
         ControlResponse::Error {
             code,
             message,
             spec_hash,
             reasons,
-        } => tool_err(json!({
-            "code": code,
-            "message": message,
-            "spec_hash": spec_hash,
-            "reasons": reasons,
-        })),
-        ControlResponse::Chunk { .. } => tool_err(json!({
-            "code": "internal",
-            "message": "unexpected streaming Chunk response from planner socket",
-        })),
+        } => tool_err(
+            &format!("{code:?}: {message}"),
+            json!({
+                "code": code,
+                "message": message,
+                "spec_hash": spec_hash,
+                "reasons": reasons,
+            }),
+        ),
+        ControlResponse::Chunk { .. } => tool_err(
+            "unexpected streaming Chunk response from planner socket",
+            json!({
+                "code": "internal",
+                "message": "unexpected streaming Chunk response from planner socket",
+            }),
+        ),
     }
 }
 
@@ -252,7 +278,7 @@ fn call_tool(socket: &Path, name: &str, args: Value) -> Result<Value, (i32, Stri
             if parsed.command.is_empty() {
                 return Err((-32602, "run_sandboxed requires non-empty command".into()));
             }
-            let (intent, mount_intent) = match parsed.intent.as_deref().unwrap_or("commit") {
+            let (intent, mount_intent) = match parsed.intent.as_deref().unwrap_or("discard") {
                 "commit" => (BranchIntent::Commit, MountIntent::BranchCommit),
                 "discard" => (BranchIntent::Discard, MountIntent::ForkDiscard),
                 "maint" => {
@@ -291,7 +317,7 @@ fn call_tool(socket: &Path, name: &str, args: Value) -> Result<Value, (i32, Stri
                         intent: mount_intent,
                         branch_id: Some(branch_id),
                     }],
-                    secrets: parsed.secrets,
+                    secrets: vec![],
                 },
                 override_grant: None,
                 rootfs: None,
@@ -322,10 +348,13 @@ fn call_tool(socket: &Path, name: &str, args: Value) -> Result<Value, (i32, Stri
 
     match call_unix(socket, &req) {
         Ok(resp) => Ok(map_control_response(resp)),
-        Err(err) => Ok(tool_err(json!({
-            "code": "io_error",
-            "message": format!("planner socket {}: {err}", socket.display()),
-        }))),
+        Err(err) => Ok(tool_err(
+            &format!("io_error: planner socket {}: {err}", socket.display()),
+            json!({
+                "code": "io_error",
+                "message": format!("planner socket {}: {err}", socket.display()),
+            }),
+        )),
     }
 }
 

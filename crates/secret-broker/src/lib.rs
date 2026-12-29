@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use alembic_gatekeeper::persist::{
-    AtomicFileLock, O_NOFOLLOW, atomic_write_json, encode_hex, lock_path_for,
+    AtomicFileLock, O_NOFOLLOW, atomic_write_json, encode_hex, is_pid_alive, lock_path_for,
 };
 
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
@@ -124,6 +124,26 @@ pub fn read_catalog(path: impl AsRef<Path>) -> Result<VaultCatalog> {
     Ok(cat)
 }
 
+fn unescape_mount_field(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4])
+            && let Ok(val) = u8::from_str_radix(oct, 8)
+        {
+            out.push(val as char);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
 /// Checks `/proc/self/mounts` to verify whether `path` resides on a RAM-backed filesystem
 /// (`tmpfs` or `ramfs`), preventing accidental plaintext secret writes onto persistent disks.
 pub fn is_ram_backed_mount(path: &Path) -> bool {
@@ -134,10 +154,11 @@ pub fn is_ram_backed_mount(path: &Path) -> bool {
     let mut best: Option<(usize, &str)> = None;
     for line in mounts.lines() {
         let mut parts = line.split_whitespace();
-        let (_dev, Some(mnt), Some(fstype)) = (parts.next(), parts.next(), parts.next()) else {
+        let (_dev, Some(mnt_raw), Some(fstype)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
-        let mnt_path = Path::new(mnt);
+        let mnt = unescape_mount_field(mnt_raw);
+        let mnt_path = Path::new(&mnt);
         if canonical.starts_with(mnt_path) {
             let len = mnt.len();
             if best.is_none_or(|(best_len, _)| len >= best_len) {
@@ -146,10 +167,6 @@ pub fn is_ram_backed_mount(path: &Path) -> bool {
         }
     }
     matches!(best, Some((_, "tmpfs" | "ramfs")))
-}
-
-fn is_pid_alive(pid: u32) -> bool {
-    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// Sweeps and securely wipes any stale ephemeral secret directories matching `prefix`
@@ -405,13 +422,28 @@ fn write_secrets_into_ram_dir(
     ram_dir: &Path,
     unsealed: &[(&str, Zeroizing<Vec<u8>>)],
 ) -> Result<InjectedSecretDir> {
-    if matches!(fs::symlink_metadata(ram_dir), Err(ref e) if e.kind() == io::ErrorKind::NotFound) {
+    if let Some(parent) = ram_dir.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(ram_dir)?;
+            .create(parent)?;
     }
-    if !fs::symlink_metadata(ram_dir)?.file_type().is_dir() {
+    // Fail closed if `ram_dir` already exists (defeats predictable-dir pre-creation races).
+    DirBuilder::new().mode(0o700).create(ram_dir).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            SecretError::UnsafePath(format!(
+                "refusing to reuse pre-existing ram_dir {}",
+                ram_dir.display()
+            ))
+        } else {
+            e.into()
+        }
+    })?;
+    let meta = fs::symlink_metadata(ram_dir)?;
+    if !meta.file_type().is_dir() {
         return Err(SecretError::UnsafePath(
             "ram_dir is not a real directory".into(),
         ));

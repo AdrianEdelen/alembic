@@ -189,17 +189,18 @@ fn load_oci_meta(path: &Path) -> Result<Option<GuestOciMeta>, String> {
 
 fn forward_prefixed<R: Read>(reader: R, prefix: &str) {
     let mut br = BufReader::new(reader);
-    let mut line = String::new();
-    while let Ok(n) = br.read_line(&mut line) {
+    let mut raw = Vec::new();
+    while let Ok(n) = br.read_until(b'\n', &mut raw) {
         if n == 0 {
             break;
         }
+        let line = String::from_utf8_lossy(&raw);
         let mut out = io::stdout().lock();
         let _ = write!(out, "{prefix}{line}");
         if !line.ends_with('\n') {
             let _ = writeln!(out);
         }
-        line.clear();
+        raw.clear();
     }
 }
 

@@ -89,14 +89,14 @@ fn mcp_bridge_exposes_safe_planner_tools_and_blocks_operator_or_tainted_egress()
             "name": "run_sandboxed", "arguments": { "volume": "repo", "command": ["go"], "egress": "unrestricted" }
         }}),
         json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
-            "name": "run_sandboxed", "arguments": { "volume": "repo", "branch_id": "mcp-b1", "command": ["go"] }
+            "name": "run_sandboxed", "arguments": { "volume": "repo", "branch_id": "mcp-b1", "intent": "commit", "command": ["go"] }
         }}),
         json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
             "name": "diff_branch", "arguments": { "branch_id": "mcp-b1" }
         }}),
         // After reading sensitive volume, restricted egress MUST be denied (session tainted).
         json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
-            "name": "run_sandboxed", "arguments": { "volume": "repo", "branch_id": "mcp-b2", "command": ["go"], "egress": "restricted:web" }
+            "name": "run_sandboxed", "arguments": { "volume": "repo", "branch_id": "mcp-b2", "intent": "commit", "command": ["go"], "egress": "restricted:web" }
         }}),
         json!({ "jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {
             "name": "discard_branch", "arguments": { "branch_id": "mcp-b1" }

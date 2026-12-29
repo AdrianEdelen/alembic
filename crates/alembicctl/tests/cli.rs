@@ -408,6 +408,24 @@ fn end_to_end_override_trust_key_sign_and_admitted_run() {
 
     let sk_path = env.root.join("operator-override.key");
     fs::write(&sk_path, OVERRIDE_SK).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sk_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            run_cli(
+                &env.operator_sock,
+                &[
+                    "override",
+                    "trust-key",
+                    "--signing-key-file",
+                    &sk_path.display().to_string(),
+                ],
+                "",
+            ),
+            Err(CliError::Usage(_))
+        ));
+        fs::set_permissions(&sk_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let (trust_json, _) = run_cli(
         &env.operator_sock,
@@ -514,6 +532,10 @@ fn end_to_end_override_trust_key_sign_and_admitted_run() {
     let hex_sk_path = env.root.join("operator-override.hex");
     let hex_sk: String = OVERRIDE_SK.iter().map(|b| format!("{b:02x}")).collect();
     fs::write(&hex_sk_path, format!("{hex_sk}\n")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hex_sk_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let (stdout_grant, _) = run_cli(
         &env.operator_sock,
         &[

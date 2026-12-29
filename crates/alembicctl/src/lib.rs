@@ -15,6 +15,7 @@ use alembic_control_api::{
     ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, SecretSummary,
     call_unix, call_unix_streaming,
 };
+use alembic_gatekeeper::persist::O_NOFOLLOW;
 use alembic_gatekeeper::{
     EgressClass, HostPolicy, Integrity, MountIntent, MountSpec, OverrideGrant, Sensitivity,
     WorkspaceReq, decode_hex_array, sign_override_grant,
@@ -24,10 +25,6 @@ use serde::Serialize;
 use state_btrfs::{Branch, BranchIntent, DiffEntry, Lease, Snapshot, Volume, VolumeMode};
 use zeroize::Zeroizing;
 
-#[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o400000;
 const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 
 /// Default operator Control API Unix domain socket path.
@@ -838,18 +835,42 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 /// Load a 32-byte Ed25519 signing seed from either a raw 32-byte file or a 64-char hex text file.
-pub fn load_signing_key_file(path: &Path) -> Result<[u8; 32], CliError> {
-    let bytes = fs::read(path)
+/// Enforces `O_NOFOLLOW`, regular file, and owner-only permissions (`0o077 == 0`).
+pub fn load_signing_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, CliError> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| CliError::Io(format!("read signing key {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| CliError::Io(format!("stat signing key {}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(CliError::Usage(format!(
+            "signing key file {} must be a regular file (symlinks rejected)",
+            path.display()
+        )));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(CliError::Usage(format!(
+            "signing key file {} must not be group/world readable (run chmod 600)",
+            path.display()
+        )));
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(128)
+        .read_to_end(&mut bytes)
         .map_err(|e| CliError::Io(format!("read signing key {}: {e}", path.display())))?;
     if bytes.len() == 32 {
-        let mut seed = [0u8; 32];
+        let mut seed = Zeroizing::new([0u8; 32]);
         seed.copy_from_slice(&bytes);
         return Ok(seed);
     }
     if let Ok(text) = std::str::from_utf8(&bytes)
         && let Some(seed) = decode_hex_array::<32>(text.trim())
     {
-        return Ok(seed);
+        return Ok(Zeroizing::new(seed));
     }
     Err(CliError::Usage(format!(
         "signing key file {} must be 32 raw bytes or 64 hex characters",
@@ -2001,11 +2022,21 @@ fn handle_override_sign<W: Write>(
     );
 
     if let Some(dest) = out_path {
+        use std::os::unix::fs::PermissionsExt;
         let mut payload = serde_json::to_string_pretty(&grant)
             .map_err(|e| CliError::Io(format!("serialize grant: {e}")))?;
         payload.push('\n');
-        fs::write(&dest, payload.as_bytes())
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(O_NOFOLLOW)
+            .mode(0o600)
+            .open(&dest)
             .map_err(|e| CliError::Io(format!("write override grant {}: {e}", dest.display())))?;
+        f.write_all(payload.as_bytes())
+            .map_err(|e| CliError::Io(format!("write override grant {}: {e}", dest.display())))?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
 
         if global.json {
             #[derive(Serialize)]
