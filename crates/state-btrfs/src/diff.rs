@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(target_arch = "aarch64")]
@@ -14,7 +14,12 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_DIFF_DEPTH: usize = 64;
 pub const MAX_DIFF_ENTRIES: usize = 10_000;
+pub const MAX_IMPORT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PATCH_FILE_BYTES: u64 = 256 * 1024;
+pub const MAX_PATCH_TOTAL_BYTES: usize = 512 * 1024;
 const MAX_COMPARE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PATCH_LCS_CELLS: usize = 2_000_000;
+const UNIFIED_CONTEXT_LINES: usize = 3;
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_SYMLINK_PENDING_COMPONENTS: usize = 4096;
 
@@ -33,6 +38,17 @@ pub struct DiffEntry {
     pub path: String,
     pub old_size: Option<u64>,
     pub new_size: Option<u64>,
+}
+
+/// Structured diff summary plus bounded unified text patch for a branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchPatch {
+    pub volume: String,
+    pub branch_id: String,
+    pub entries: Vec<DiffEntry>,
+    pub patch: String,
+    pub truncated: bool,
 }
 
 impl fmt::Display for DiffEntry {
@@ -363,10 +379,180 @@ fn entries_differ(a: &TreeEntry, b: &TreeEntry) -> io::Result<bool> {
     }
 }
 
+/// Safely copies a host directory tree into an existing destination directory (`dst`) without
+/// following symlinks, enforcing depth/entry/byte caps and rejecting hostile entries before
+/// and after copying (defense-in-depth against TOCTOU races).
+pub fn copy_tree_safe(src: &Path, dst: &Path) -> io::Result<u64> {
+    if !src.is_absolute() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("import source path must be absolute: {}", src.display()),
+        ));
+    }
+    let src_meta = fs::symlink_metadata(src)?;
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "import source must be a real directory (symlinks rejected): {}",
+                src.display()
+            ),
+        ));
+    }
+    let dst_meta = fs::symlink_metadata(dst)?;
+    if !dst_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("import destination is not a directory: {}", dst.display()),
+        ));
+    }
+
+    let hostile = find_hostile_entries(src)?;
+    if !hostile.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "refusing to import directory with hostile entries: {}",
+                hostile.join(", ")
+            ),
+        ));
+    }
+
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    copy_dir_safe_inner(src, dst, 0, &mut count, &mut total_bytes)?;
+
+    let post_hostile = find_hostile_entries(dst)?;
+    if !post_hostile.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "imported tree contains hostile entries after copy: {}",
+                post_hostile.join(", ")
+            ),
+        ));
+    }
+    Ok(total_bytes)
+}
+
+fn copy_dir_safe_inner(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    count: &mut usize,
+    total_bytes: &mut u64,
+) -> io::Result<()> {
+    if depth > MAX_DIFF_DEPTH {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("directory nesting exceeds limit ({MAX_DIFF_DEPTH})"),
+        ));
+    }
+    let mut names: Vec<_> = fs::read_dir(src)?
+        .map(|e| Ok(e?.file_name()))
+        .collect::<io::Result<_>>()?;
+    names.sort();
+
+    for name in names {
+        *count += 1;
+        if *count > MAX_DIFF_ENTRIES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("entry count exceeds limit ({MAX_DIFF_ENTRIES})"),
+            ));
+        }
+        let src_path = src.join(&name);
+        let dst_path = dst.join(&name);
+        let meta = fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
+        let mode = meta.mode();
+        if ft.is_dir() {
+            if mode & 0o6000 != 0 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "refusing to import setuid/setgid dir {}",
+                        src_path.display()
+                    ),
+                ));
+            }
+            fs::create_dir(&dst_path)?;
+            fs::set_permissions(&dst_path, fs::Permissions::from_mode(0o755))?;
+            copy_dir_safe_inner(&src_path, &dst_path, depth + 1, count, total_bytes)?;
+        } else if ft.is_file() {
+            if mode & 0o6000 != 0 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "refusing to import setuid/setgid file {}",
+                        src_path.display()
+                    ),
+                ));
+            }
+            let mut in_file = open_regular_nofollow(&src_path)?;
+            let remaining = MAX_IMPORT_BYTES.saturating_sub(*total_bytes);
+            let mut out_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(O_NOFOLLOW)
+                .mode((mode & 0o777) | 0o200)
+                .open(&dst_path)?;
+            let mut buf = [0u8; 8192];
+            let mut copied = 0u64;
+            loop {
+                let n = in_file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                copied = copied.saturating_add(n as u64);
+                if copied > remaining {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("import exceeds {MAX_IMPORT_BYTES} byte limit"),
+                    ));
+                }
+                out_file.write_all(&buf[..n])?;
+            }
+            *total_bytes = total_bytes.saturating_add(copied);
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&src_path)?;
+            if target.is_absolute() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("refusing to import absolute symlink {}", src_path.display()),
+                ));
+            }
+            symlink(target, &dst_path)?;
+        } else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "refusing to import special file {} (mode=0o{mode:o})",
+                    src_path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Safely reads a regular file at `rel_path` beneath `root` without ever following symlinks.
 /// Rejects empty, absolute, root, or `..` path components, verifies every intermediate directory
 /// and the final path via `symlink_metadata`, and opens the file with `O_NOFOLLOW`.
 pub fn read_file_no_follow(root: &Path, rel_path: &Path) -> io::Result<Vec<u8>> {
+    read_file_no_follow_inner(root, rel_path, None)
+}
+
+/// Same as [`read_file_no_follow`], reading at most `max_bytes`.
+pub fn read_file_no_follow_bounded(
+    root: &Path,
+    rel_path: &Path,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    read_file_no_follow_inner(root, rel_path, Some(max_bytes))
+}
+
+fn validate_rel_path_no_follow(root: &Path, rel_path: &Path) -> io::Result<PathBuf> {
     if rel_path.as_os_str().is_empty() || rel_path.is_absolute() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -428,6 +614,15 @@ pub fn read_file_no_follow(root: &Path, rel_path: &Path) -> io::Result<Vec<u8>> 
     }
 
     cur.push(components[components.len() - 1]);
+    Ok(cur)
+}
+
+fn read_file_no_follow_inner(
+    root: &Path,
+    rel_path: &Path,
+    max_bytes: Option<u64>,
+) -> io::Result<Vec<u8>> {
+    let cur = validate_rel_path_no_follow(root, rel_path)?;
     let meta = fs::symlink_metadata(&cur)?;
     let ft = meta.file_type();
     if ft.is_symlink() {
@@ -443,10 +638,295 @@ pub fn read_file_no_follow(root: &Path, rel_path: &Path) -> io::Result<Vec<u8>> 
         ));
     }
 
-    let mut f = open_regular_nofollow(&cur)?;
+    let f = open_regular_nofollow(&cur)?;
     let mut data = Vec::new();
-    f.read_to_end(&mut data)?;
+    match max_bytes {
+        Some(limit) => f.take(limit).read_to_end(&mut data)?,
+        None => {
+            let mut f = f;
+            f.read_to_end(&mut data)?
+        }
+    };
     Ok(data)
+}
+
+enum PatchContent {
+    Missing,
+    Symlink(String),
+    Text(Vec<String>),
+    Binary,
+    Oversized(u64),
+}
+
+fn load_patch_content(root: &Path, rel: &str) -> io::Result<PatchContent> {
+    let rel_path = Path::new(rel);
+    let full = validate_rel_path_no_follow(root, rel_path)?;
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(PatchContent::Missing),
+        Err(e) => return Err(e),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = fs::read_link(&full)?;
+        return Ok(PatchContent::Symlink(target.display().to_string()));
+    }
+    if !ft.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("refusing to diff non-regular file {rel}"),
+        ));
+    }
+    let size = meta.len();
+    if size > MAX_PATCH_FILE_BYTES {
+        return Ok(PatchContent::Oversized(size));
+    }
+    let bytes = read_file_no_follow_bounded(root, rel_path, MAX_PATCH_FILE_BYTES + 1)?;
+    if bytes.len() as u64 > MAX_PATCH_FILE_BYTES {
+        return Ok(PatchContent::Oversized(size));
+    }
+    if bytes.contains(&0) {
+        return Ok(PatchContent::Binary);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => {
+            let lines = text.lines().map(str::to_owned).collect();
+            Ok(PatchContent::Text(lines))
+        }
+        Err(_) => Ok(PatchContent::Binary),
+    }
+}
+
+fn append_bounded(out: &mut String, chunk: &str, truncated: &mut bool) -> bool {
+    if out.len() + chunk.len() > MAX_PATCH_TOTAL_BYTES {
+        let avail = MAX_PATCH_TOTAL_BYTES.saturating_sub(out.len());
+        let mut cut = avail;
+        while cut > 0 && !chunk.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.push_str(&chunk[..cut]);
+        *truncated = true;
+        return false;
+    }
+    out.push_str(chunk);
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Same(&'a str),
+    Del(&'a str),
+    Add(&'a str),
+}
+
+fn compute_line_ops<'a>(old_lines: &'a [String], new_lines: &'a [String]) -> Vec<DiffOp<'a>> {
+    let n = old_lines.len();
+    let m = new_lines.len();
+    if n.saturating_mul(m) > MAX_PATCH_LCS_CELLS {
+        let mut ops = Vec::with_capacity(n + m);
+        for line in old_lines {
+            ops.push(DiffOp::Del(line.as_str()));
+        }
+        for line in new_lines {
+            ops.push(DiffOp::Add(line.as_str()));
+        }
+        return ops;
+    }
+
+    let stride = m + 1;
+    let mut dp = vec![0u32; (n + 1) * stride];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * stride + j] = if old_lines[i] == new_lines[j] {
+                dp[(i + 1) * stride + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+            };
+        }
+    }
+
+    let mut ops = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if old_lines[i] == new_lines[j] {
+            ops.push(DiffOp::Same(old_lines[i].as_str()));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+            ops.push(DiffOp::Del(old_lines[i].as_str()));
+            i += 1;
+        } else {
+            ops.push(DiffOp::Add(new_lines[j].as_str()));
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push(DiffOp::Del(old_lines[i].as_str()));
+        i += 1;
+    }
+    while j < m {
+        ops.push(DiffOp::Add(new_lines[j].as_str()));
+        j += 1;
+    }
+    ops
+}
+
+fn format_unified_text_diff(rel: &str, old_lines: &[String], new_lines: &[String]) -> String {
+    let ops = compute_line_ops(old_lines, new_lines);
+    let change_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| (!matches!(op, DiffOp::Same(_))).then_some(idx))
+        .collect();
+    if change_indices.is_empty() {
+        return String::new();
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in change_indices {
+        let start = idx.saturating_sub(UNIFIED_CONTEXT_LINES);
+        let end = (idx + UNIFIED_CONTEXT_LINES + 1).min(ops.len());
+        if let Some(last) = ranges.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            ranges.push((start, end));
+        }
+    }
+
+    let old_label = if old_lines.is_empty() {
+        "/dev/null".to_string()
+    } else {
+        format!("a/{rel}")
+    };
+    let new_label = if new_lines.is_empty() {
+        "/dev/null".to_string()
+    } else {
+        format!("b/{rel}")
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "--- {old_label}");
+    let _ = writeln!(out, "+++ {new_label}");
+
+    for (start, end) in ranges {
+        let mut old_pos = 1usize;
+        let mut new_pos = 1usize;
+        for op in &ops[..start] {
+            match op {
+                DiffOp::Same(_) => {
+                    old_pos += 1;
+                    new_pos += 1;
+                }
+                DiffOp::Del(_) => old_pos += 1,
+                DiffOp::Add(_) => new_pos += 1,
+            }
+        }
+        let mut old_len = 0usize;
+        let mut new_len = 0usize;
+        for op in &ops[start..end] {
+            match op {
+                DiffOp::Same(_) => {
+                    old_len += 1;
+                    new_len += 1;
+                }
+                DiffOp::Del(_) => old_len += 1,
+                DiffOp::Add(_) => new_len += 1,
+            }
+        }
+        let old_hdr = if old_len == 0 {
+            old_pos.saturating_sub(1)
+        } else {
+            old_pos
+        };
+        let new_hdr = if new_len == 0 {
+            new_pos.saturating_sub(1)
+        } else {
+            new_pos
+        };
+        let _ = writeln!(out, "@@ -{old_hdr},{old_len} +{new_hdr},{new_len} @@");
+        for op in &ops[start..end] {
+            match op {
+                DiffOp::Same(line) => {
+                    let _ = writeln!(out, " {line}");
+                }
+                DiffOp::Del(line) => {
+                    let _ = writeln!(out, "-{line}");
+                }
+                DiffOp::Add(line) => {
+                    let _ = writeln!(out, "+{line}");
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Computes `diff_trees` plus a bounded unified text diff without following symlinks.
+pub fn diff_trees_patch(
+    base_root: &Path,
+    target_root: &Path,
+) -> io::Result<(Vec<DiffEntry>, String, bool)> {
+    let entries = diff_trees(base_root, target_root)?;
+    let mut patch = String::new();
+    let mut truncated = false;
+
+    for entry in &entries {
+        if truncated {
+            break;
+        }
+        let old_c = load_patch_content(base_root, &entry.path)?;
+        let new_c = load_patch_content(target_root, &entry.path)?;
+        let section = match (old_c, new_c) {
+            (PatchContent::Text(o), PatchContent::Text(n)) => {
+                format_unified_text_diff(&entry.path, &o, &n)
+            }
+            (PatchContent::Missing, PatchContent::Text(n)) => {
+                format_unified_text_diff(&entry.path, &[], &n)
+            }
+            (PatchContent::Text(o), PatchContent::Missing) => {
+                format_unified_text_diff(&entry.path, &o, &[])
+            }
+            (PatchContent::Oversized(sz), _) | (_, PatchContent::Oversized(sz)) => {
+                format!("Oversized file {} ({sz} B) omitted\n", entry.path)
+            }
+            (PatchContent::Binary, _) | (_, PatchContent::Binary) => {
+                format!(
+                    "Binary files a/{} and b/{} differ\n",
+                    entry.path, entry.path
+                )
+            }
+            (PatchContent::Symlink(o), PatchContent::Symlink(n)) => {
+                format!(
+                    "symlink a/{} -> {o}\nsymlink b/{} -> {n}\n",
+                    entry.path, entry.path
+                )
+            }
+            (PatchContent::Missing, PatchContent::Symlink(n)) => {
+                format!("symlink b/{} -> {n}\n", entry.path)
+            }
+            (PatchContent::Symlink(o), PatchContent::Missing) => {
+                format!("symlink a/{} -> {o}\n", entry.path)
+            }
+            (PatchContent::Symlink(o), PatchContent::Text(n)) => {
+                let mut s = format!("symlink a/{} -> {o}\n", entry.path);
+                s.push_str(&format_unified_text_diff(&entry.path, &[], &n));
+                s
+            }
+            (PatchContent::Text(o), PatchContent::Symlink(n)) => {
+                let mut s = format_unified_text_diff(&entry.path, &o, &[]);
+                let _ = writeln!(s, "symlink b/{} -> {n}", entry.path);
+                s
+            }
+            (PatchContent::Missing, PatchContent::Missing) => String::new(),
+        };
+        if !section.is_empty() && !append_bounded(&mut patch, &section, &mut truncated) {
+            break;
+        }
+    }
+
+    Ok((entries, patch, truncated))
 }
 
 fn open_regular_nofollow(p: &Path) -> io::Result<File> {
@@ -544,5 +1024,96 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_tree_safe_imports_clean_tree_and_rejects_hostile_inputs() {
+        let src = temp_dir("import-src");
+        let dst = temp_dir("import-dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/hello.txt"), b"hello\n").unwrap();
+        symlink("hello.txt", src.join("sub/link.txt")).unwrap();
+
+        let copied = copy_tree_safe(&src, &dst).unwrap();
+        assert_eq!(copied, 6);
+        assert_eq!(
+            fs::read_to_string(dst.join("sub/hello.txt")).unwrap(),
+            "hello\n"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("sub/link.txt")).unwrap(),
+            PathBuf::from("hello.txt")
+        );
+
+        // Relative source rejected.
+        assert!(copy_tree_safe(Path::new("relative/dir"), &dst).is_err());
+
+        // Symlinked root rejected.
+        let link_root = temp_dir("import-root-parent").join("sym");
+        symlink(&src, &link_root).unwrap();
+        let dst2 = temp_dir("import-dst2");
+        assert!(copy_tree_safe(&link_root, &dst2).is_err());
+
+        // Escaping symlink rejected.
+        let bad_src = temp_dir("import-bad");
+        symlink("../../etc/passwd", bad_src.join("escape")).unwrap();
+        assert!(copy_tree_safe(&bad_src, &dst2).is_err());
+
+        // Chained escaping symlink rejected.
+        let chain_src = temp_dir("import-chain");
+        fs::create_dir_all(chain_src.join("a/b")).unwrap();
+        fs::create_dir_all(chain_src.join("x")).unwrap();
+        symlink("../..", chain_src.join("a/b/l1")).unwrap();
+        symlink("../a/b/l1/../../..", chain_src.join("x/l2")).unwrap();
+        assert!(copy_tree_safe(&chain_src, &dst2).is_err());
+
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+        let _ = fs::remove_dir_all(&dst2);
+        let _ = fs::remove_dir_all(&bad_src);
+        let _ = fs::remove_dir_all(&chain_src);
+        let _ = fs::remove_dir_all(link_root.parent().unwrap());
+    }
+
+    #[test]
+    fn diff_trees_patch_handles_text_binary_oversized_and_truncation() {
+        let base = temp_dir("patch-base");
+        let target = temp_dir("patch-target");
+        fs::write(base.join("app.txt"), "l1\nl2\nl3\n").unwrap();
+        fs::write(base.join("del.txt"), "gone\n").unwrap();
+        fs::write(target.join("app.txt"), "l1\nL2\nl3\n").unwrap();
+        fs::write(target.join("add.txt"), "new line\n").unwrap();
+        fs::write(target.join("bin.dat"), [0u8, 1, 2, 3]).unwrap();
+
+        let (entries, patch, truncated) = diff_trees_patch(&base, &target).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert!(!truncated);
+        assert!(patch.contains("--- a/app.txt"));
+        assert!(patch.contains("+++ b/app.txt"));
+        assert!(patch.contains("-l2"));
+        assert!(patch.contains("+L2"));
+        assert!(patch.contains("+++ b/add.txt"));
+        assert!(patch.contains("--- a/del.txt"));
+        assert!(patch.contains("Binary files a/bin.dat and b/bin.dat differ"));
+
+        // Oversized file omitted cleanly.
+        let big = vec![b'a'; (MAX_PATCH_FILE_BYTES + 10) as usize];
+        fs::write(target.join("big.txt"), &big).unwrap();
+        let (_, patch2, _) = diff_trees_patch(&base, &target).unwrap();
+        assert!(patch2.contains("Oversized file big.txt"));
+
+        // Total patch truncation triggers cap.
+        for i in 0..8 {
+            let content: String = (0..1800)
+                .map(|j| format!("line-{i}-{j:04}-abcdefghijklmnopqrstuvwxyz0123456789\n"))
+                .collect();
+            fs::write(target.join(format!("many-{i}.txt")), content).unwrap();
+        }
+        let (_, patch3, trunc3) = diff_trees_patch(&base, &target).unwrap();
+        assert!(trunc3);
+        assert!(patch3.len() <= MAX_PATCH_TOTAL_BYTES);
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&target);
     }
 }

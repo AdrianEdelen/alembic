@@ -263,6 +263,19 @@ impl SecretVault {
             .collect()
     }
 
+    /// Removes `secret_id` atomically from the vault catalog, returning whether it existed.
+    pub fn remove(&mut self, secret_id: &str) -> Result<bool> {
+        validate_id(secret_id)?;
+        let _lock = AtomicFileLock::acquire(&lock_path_for(&self.path))?;
+        let mut next = read_catalog(&self.path)?;
+        let removed = next.entries.remove(secret_id).is_some();
+        if removed {
+            atomic_write_json(&self.path, &next)?;
+        }
+        self.catalog = next;
+        Ok(removed)
+    }
+
     /// Verifies AEAD tags for one secret or every entry without exposing plaintext.
     pub fn verify(&self, secret_id: Option<&str>) -> Result<usize> {
         let ids: Vec<&str> = match secret_id {
@@ -527,4 +540,31 @@ pub fn hex_decode(s: &str) -> Result<Vec<u8>> {
                 .map_err(|_| SecretError::CorruptVault("invalid hex character".into()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_deletes_secret_atomically_and_returns_false_when_missing() {
+        let dir = std::env::temp_dir().join(format!("alembic-sec-rm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vault_path = dir.join("vault.json");
+        let key = SecretVault::generate_key();
+        let mut vault = SecretVault::open(&vault_path, key).unwrap();
+
+        vault.seal("api-key", "agent-1", b"super-secret").unwrap();
+        assert_eq!(vault.list(), vec![("api-key", "agent-1")]);
+        assert!(vault.remove("api-key").unwrap());
+        assert!(vault.list().is_empty());
+        assert!(!vault.remove("api-key").unwrap());
+        assert!(matches!(
+            vault.unseal_for_consumer("api-key", "agent-1", &["api-key"]),
+            Err(SecretError::NotFound(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -15,7 +15,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub use diff::{DiffEntry, DiffKind, diff_trees, find_hostile_entries, read_file_no_follow};
+pub use diff::{
+    BranchPatch, DiffEntry, DiffKind, MAX_IMPORT_BYTES, MAX_PATCH_FILE_BYTES,
+    MAX_PATCH_TOTAL_BYTES, copy_tree_safe, diff_trees, diff_trees_patch, find_hostile_entries,
+    read_file_no_follow, read_file_no_follow_bounded,
+};
 use driver::fsync_tree;
 pub use driver::{
     BtrfsDriver, CoWDriver, DirCopyDriver, build_btrfs_qgroup_destroy_args, build_btrfs_quota_args,
@@ -792,6 +796,69 @@ impl<D: CoWDriver> StateManager<D> {
         )?)
     }
 
+    /// Safely imports a host directory into a new sealed RO snapshot and advances `vol`'s HEAD.
+    /// Rejects relative/symlinked roots, escaping symlinks, special files, and setuid/setgid entries.
+    pub fn import_dir(&mut self, vol: &str, host_dir: &Path) -> Result<String> {
+        validate_id(vol)?;
+        if !host_dir.is_absolute() {
+            return Err(StateError::PolicyViolation(format!(
+                "import_dir requires an absolute path, got {}",
+                host_dir.display()
+            )));
+        }
+        let src_meta = fs::symlink_metadata(host_dir)?;
+        if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+            return Err(StateError::PolicyViolation(format!(
+                "import_dir requires a real directory (symlinks rejected): {}",
+                host_dir.display()
+            )));
+        }
+        let _lock = CatalogLock::acquire(&self.root)?;
+        self.reload()?;
+        let volume = self.volume(vol)?.clone();
+        if volume.lease != Lease::None {
+            return Err(StateError::LeaseConflict {
+                volume: vol.to_string(),
+                active: volume.lease,
+            });
+        }
+
+        let snap_id = self.next_snap_id(vol, "import");
+        let dst = self.snapshot_path(&snap_id);
+        self.driver.create_subvol(&dst)?;
+        if let Err(err) = copy_tree_safe(host_dir, &dst) {
+            let _ = self.driver.delete_subvol(&dst);
+            return Err(match err.kind() {
+                io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
+                    StateError::PolicyViolation(err.to_string())
+                }
+                _ => StateError::Io(err),
+            });
+        }
+        if let Err(err) = fsync_tree(&dst)
+            .map_err(StateError::Io)
+            .and_then(|()| self.driver.seal_ro(&dst))
+            .and_then(|()| fsync_dir(&self.root.join("snapshots")).map_err(StateError::Io))
+        {
+            let _ = self.driver.delete_subvol(&dst);
+            return Err(err);
+        }
+
+        self.catalog.snapshots.insert(
+            snap_id.clone(),
+            Snapshot {
+                id: snap_id.clone(),
+                volume: vol.to_string(),
+                parent: Some(volume.head),
+                retained_conflict: false,
+                tainted: false,
+            },
+        );
+        self.volume_mut(vol)?.head = snap_id.clone();
+        self.persist()?;
+        Ok(snap_id)
+    }
+
     /// Diffs a branch (writable or sealed) against its base snapshot.
     pub fn diff_branch(&mut self, vol: &str, branch_id: &str) -> Result<Vec<DiffEntry>> {
         validate_id(vol)?;
@@ -809,6 +876,34 @@ impl<D: CoWDriver> StateManager<D> {
             None => self.branch_path(branch_id),
         };
         Ok(diff_trees(&self.snapshot_path(&branch.base), &target_path)?)
+    }
+
+    /// Computes a bounded unified text diff for `branch_id` against its base snapshot.
+    /// Fails closed if the branch contains hostile entries (escaping symlinks, FIFOs, setuid).
+    pub fn diff_branch_patch(&mut self, branch_id: &str) -> Result<BranchPatch> {
+        validate_id(branch_id)?;
+        self.reload()?;
+        let branch = self.branch(branch_id)?.clone();
+        let base_path = self.snapshot_path(&branch.base);
+        let target_path = match &branch.sealed_snap {
+            Some(snap) => self.snapshot_path(snap),
+            None => self.branch_path(branch_id),
+        };
+        let hostile = find_hostile_entries(&target_path)?;
+        if !hostile.is_empty() {
+            return Err(StateError::PolicyViolation(format!(
+                "refusing to diff branch {branch_id:?} with hostile entries: {}",
+                hostile.join(", ")
+            )));
+        }
+        let (entries, patch, truncated) = diff_trees_patch(&base_path, &target_path)?;
+        Ok(BranchPatch {
+            volume: branch.volume,
+            branch_id: branch.id,
+            entries,
+            patch,
+            truncated,
+        })
     }
 
     /// Op 5: Atomic Compare-And-Swap on `vol.head`.
@@ -1389,5 +1484,59 @@ mod tests {
         assert!(lock_path.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_dir_and_diff_branch_patch_enforce_safety() {
+        let root = temp_dir("import-patch");
+        let seed = temp_dir("import-seed");
+        fs::write(seed.join("readme.md"), "line 1\nline 2\n").unwrap();
+        let mut mgr = StateManager::open(&root, DirCopyDriver).unwrap();
+        mgr.init_volume("repo", VolumeMode::Branchable).unwrap();
+
+        let snap = mgr.import_dir("repo", &seed).unwrap();
+        assert_eq!(
+            mgr.read_snapshot_file(&snap, Path::new("readme.md"))
+                .unwrap(),
+            b"line 1\nline 2\n"
+        );
+        let status = mgr.status().unwrap();
+        assert_eq!(status.volumes[0].head, snap);
+
+        // Hostile import fails closed without advancing HEAD or leaking snapshot dirs.
+        let bad_seed = temp_dir("import-bad-seed");
+        std::os::unix::fs::symlink("/etc/passwd", bad_seed.join("evil")).unwrap();
+        assert!(matches!(
+            mgr.import_dir("repo", &bad_seed),
+            Err(StateError::PolicyViolation(_))
+        ));
+        assert_eq!(mgr.status().unwrap().volumes[0].head, snap);
+
+        // Relative import rejected.
+        assert!(matches!(
+            mgr.import_dir("repo", Path::new("relative")),
+            Err(StateError::PolicyViolation(_))
+        ));
+
+        // Branch + unified patch.
+        let br = mgr.branch_rw("repo", &snap, "b1").unwrap();
+        fs::write(br.join("readme.md"), "line 1\nline two\nline 3\n").unwrap();
+        let bp = mgr.diff_branch_patch("b1").unwrap();
+        assert_eq!(bp.volume, "repo");
+        assert_eq!(bp.branch_id, "b1");
+        assert!(!bp.truncated);
+        assert!(bp.patch.contains("-line 2"));
+        assert!(bp.patch.contains("+line two"));
+
+        // Hostile symlink inside branch fails diff_branch_patch closed.
+        std::os::unix::fs::symlink("../../etc/shadow", br.join("escape")).unwrap();
+        assert!(matches!(
+            mgr.diff_branch_patch("b1"),
+            Err(StateError::PolicyViolation(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&seed);
+        let _ = fs::remove_dir_all(&bad_seed);
     }
 }

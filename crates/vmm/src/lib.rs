@@ -618,11 +618,34 @@ pub fn run_ephemeral_with_hook<F: FnOnce(u32)>(
     timeout: Duration,
     on_vmm_pid: F,
 ) -> Result<EphemeralResult, VmmError> {
+    run_ephemeral_streaming(cfg, timeout, on_vmm_pid, |_| {})
+}
+
+/// Like [`run_ephemeral_with_hook`], incrementally forwarding newly appended guest serial bytes
+/// to `on_output_chunk` while the microVM executes (capped at `MAX_SERIAL_LOG_BYTES`).
+pub fn run_ephemeral_streaming<F, G>(
+    cfg: &BoxConfig,
+    timeout: Duration,
+    on_vmm_pid: F,
+    mut on_output_chunk: G,
+) -> Result<EphemeralResult, VmmError>
+where
+    F: FnOnce(u32),
+    G: FnMut(&str),
+{
     let mut running = boot_box(cfg)?;
     on_vmm_pid(running.vmm_pid());
     let deadline = Instant::now() + timeout;
+    let mut streamed_offset: u64 = 0;
+    let mut utf8_carry: Vec<u8> = Vec::new();
 
     let vmm_status = loop {
+        stream_serial_delta(
+            &running.layout.serial_log,
+            &mut streamed_offset,
+            &mut utf8_carry,
+            &mut on_output_chunk,
+        );
         if let Some(status) = running.try_wait_vmm()? {
             break status;
         }
@@ -632,6 +655,17 @@ pub fn run_ephemeral_with_hook<F: FnOnce(u32)>(
         }
         thread::sleep(Duration::from_millis(25));
     };
+
+    stream_serial_delta(
+        &running.layout.serial_log,
+        &mut streamed_offset,
+        &mut utf8_carry,
+        &mut on_output_chunk,
+    );
+    if !utf8_carry.is_empty() {
+        let tail = String::from_utf8_lossy(&utf8_carry);
+        on_output_chunk(&tail);
+    }
 
     let serial_log = read_bounded_tail(&running.layout.serial_log, MAX_SERIAL_LOG_BYTES);
     stop_box(running)?;
@@ -647,6 +681,68 @@ pub fn run_ephemeral_with_hook<F: FnOnce(u32)>(
         exit_code,
         serial_log,
     })
+}
+
+fn stream_serial_delta(
+    path: &Path,
+    offset: &mut u64,
+    carry: &mut Vec<u8>,
+    on_chunk: &mut impl FnMut(&str),
+) {
+    if *offset >= MAX_SERIAL_LOG_BYTES {
+        return;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    if meta.len() <= *offset {
+        return;
+    }
+    let remaining = MAX_SERIAL_LOG_BYTES.saturating_sub(*offset);
+    let to_read = (meta.len() - *offset).min(remaining);
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return;
+    }
+    let mut raw = std::mem::take(carry);
+    let start_len = raw.len();
+    if file.take(to_read).read_to_end(&mut raw).is_err() {
+        return;
+    }
+    let newly_read = (raw.len().saturating_sub(start_len)) as u64;
+    if newly_read == 0 {
+        *carry = raw;
+        return;
+    }
+    *offset = offset.saturating_add(newly_read);
+
+    match std::str::from_utf8(&raw) {
+        Ok(valid) => {
+            if !valid.is_empty() {
+                on_chunk(valid);
+            }
+        }
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            if valid_up_to > 0 {
+                on_chunk(&String::from_utf8_lossy(&raw[..valid_up_to]));
+            }
+            if err.error_len().is_none() {
+                // Incomplete multi-byte UTF-8 sequence at EOF: carry until the next read.
+                carry.extend_from_slice(&raw[valid_up_to..]);
+            } else {
+                let err_len = err.error_len().unwrap_or(1);
+                on_chunk("\u{FFFD}");
+                let rest = &raw[valid_up_to + err_len..];
+                if !rest.is_empty() {
+                    let s = String::from_utf8_lossy(rest);
+                    on_chunk(&s);
+                }
+            }
+        }
+    }
 }
 
 fn read_bounded_tail(path: &Path, max_bytes: u64) -> String {
