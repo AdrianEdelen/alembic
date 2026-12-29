@@ -800,3 +800,97 @@ fn server_side_egress_fail_closed_and_cas_conflict_recovery() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn run_forwards_repeated_secret_flags_and_rejects_empty() {
+    struct CaptureSecretsExecutor;
+    impl WorkspaceExecutor for CaptureSecretsExecutor {
+        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+            Ok(WorkspaceExecOutcome {
+                exit_code: 0,
+                output: format!("secrets={}\n", req.workspace.secrets.join(",")),
+            })
+        }
+    }
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root =
+        std::env::temp_dir().join(format!("alembicctl-secrets-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let state_root = root.join("state");
+    let mut state = StateManager::open(&state_root, DirCopyDriver).unwrap();
+    state
+        .update_policy(|policy| {
+            policy.upsert_secret(alembic_gatekeeper::SecretSpec {
+                id: "api-token".into(),
+            })?;
+            policy.upsert_secret(alembic_gatekeeper::SecretSpec {
+                id: "db-pass".into(),
+            })?;
+            Ok(())
+        })
+        .unwrap();
+    let op_sock = root.join("control.sock");
+    let server = Arc::new(
+        ControlServer::host_only(state, vec![current_euid()], vec![current_euid()])
+            .with_executor(Arc::new(CaptureSecretsExecutor)),
+    );
+    let listener = UnixListener::bind(&op_sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+    });
+
+    run_cli(
+        &op_sock,
+        &[
+            "volumes",
+            "init",
+            "app",
+            "--mode",
+            "branchable",
+            "--sensitivity",
+            "public",
+            "--integrity",
+            "trusted",
+        ],
+        "",
+    )
+    .unwrap();
+
+    let (empty_res, _, _) = run_cli_raw(
+        &op_sock,
+        &[
+            "run", "--volume", "app", "--secret", "", "--no", "--", "run",
+        ],
+        "",
+    );
+    assert!(matches!(empty_res, Err(CliError::Usage(_))));
+
+    let (undeclared_res, _, _) = run_cli_raw(
+        &op_sock,
+        &[
+            "run", "--volume", "app", "--secret", "nope", "--no", "--", "run",
+        ],
+        "",
+    );
+    assert!(matches!(undeclared_res, Err(CliError::PolicyDenied(_))));
+
+    let (out, _) = run_cli(
+        &op_sock,
+        &[
+            "run",
+            "--volume",
+            "app",
+            "--secret",
+            "api-token",
+            "--secret=db-pass",
+            "--no",
+            "--",
+            "run",
+        ],
+        "",
+    )
+    .unwrap();
+    assert!(out.contains("secrets=api-token,db-pass"), "got: {out}");
+    let _ = fs::remove_dir_all(&root);
+}

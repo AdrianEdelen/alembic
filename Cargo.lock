@@ -27,6 +27,7 @@ dependencies = [
  "alembic-gatekeeper",
  "alembic-secret-broker",
  "alembic-vmm",
+ "serde",
  "serde_json",
  "state-btrfs",
 ]

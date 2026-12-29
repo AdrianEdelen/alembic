@@ -91,6 +91,7 @@ pub enum Command {
         egress: EgressClass,
         egress_allow: Vec<EgressTarget>,
         integrity: Integrity,
+        secrets: Vec<String>,
         override_path: Option<PathBuf>,
         rootfs: Option<PathBuf>,
         choice: PromptChoice,
@@ -148,8 +149,8 @@ pub fn usage_text() -> &'static str {
        volumes init <name> [--mode branchable|exclusive] [--sensitivity sensitive|public] [--integrity trusted|untrusted]\n\
        label <volume> --sensitivity sensitive|public --integrity trusted|untrusted\n\
        run --volume <vol> [--branch <id>] [--egress none|restricted:<policy>|unrestricted]\n\
-           [--egress-allow <host:port>]... [--integrity untrusted|trusted] [--override <grant.json>]\n\
-           [--rootfs <dir>] [--yes|--no] [--declassify] -- <cmd...>\n\
+           [--egress-allow <host:port>]... [--integrity untrusted|trusted] [--secret <id>]...\n\
+           [--override <grant.json>] [--rootfs <dir>] [--yes|--no] [--declassify] -- <cmd...>\n\
        rewind <volume> <snapshot>\n\
        discard <branch-id>\n\
        update stage --generation <id> --version <v> --security-version <sv> --signature-hex <hex> --artifact <path>\n\
@@ -414,6 +415,7 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
     let mut egress = EgressClass::None;
     let mut egress_allow: Vec<EgressTarget> = Vec::new();
     let mut integrity = Integrity::Untrusted;
+    let mut secrets: Vec<String> = Vec::new();
     let mut override_path: Option<PathBuf> = None;
     let mut rootfs: Option<PathBuf> = None;
     let mut yes = false;
@@ -441,6 +443,12 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
             )?)?);
         } else if a == "--integrity" || a.starts_with("--integrity=") {
             integrity = parse_integrity(&take_opt_value(args, &mut i, "--integrity")?)?;
+        } else if a == "--secret" || a.starts_with("--secret=") {
+            let sec = take_opt_value(args, &mut i, "--secret")?;
+            if sec.is_empty() {
+                return Err(CliError::Usage("--secret requires a non-empty id".into()));
+            }
+            secrets.push(sec);
         } else if a == "--override" || a.starts_with("--override=") {
             override_path = Some(PathBuf::from(take_opt_value(args, &mut i, "--override")?));
         } else if a == "--rootfs" || a.starts_with("--rootfs=") {
@@ -486,6 +494,7 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
         egress,
         egress_allow,
         integrity,
+        secrets,
         override_path,
         rootfs,
         choice,
@@ -1173,6 +1182,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
     egress: EgressClass,
     egress_allow: Vec<EgressTarget>,
     integrity: Integrity,
+    secrets: Vec<String>,
     override_path: Option<PathBuf>,
     rootfs: Option<PathBuf>,
     choice: PromptChoice,
@@ -1211,7 +1221,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
             intent: MountIntent::BranchCommit,
             branch_id: Some(branch_id.clone()),
         }],
-        secrets: vec![],
+        secrets,
     };
 
     let (exit_code, output, diff) = match send_rpc(
@@ -1794,6 +1804,7 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             egress,
             egress_allow,
             integrity,
+            secrets,
             override_path,
             rootfs,
             choice,
@@ -1809,6 +1820,7 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             egress,
             egress_allow,
             integrity,
+            secrets,
             override_path,
             rootfs,
             choice,

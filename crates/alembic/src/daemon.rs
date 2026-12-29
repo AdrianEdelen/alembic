@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -17,8 +17,12 @@ use alembic_egress_proxy::{
     AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer, build_tls_client_config,
     normalize_domain_host,
 };
-use alembic_gatekeeper::EgressClass;
+use alembic_gatekeeper::{EgressClass, validate_id};
+use alembic_secret_broker::{
+    InjectedSecretDir, SecretVault, is_ram_backed_mount, sweep_stale_ram_dirs,
+};
 use alembic_vmm::{BoxConfig, EgressVsockBridge, ResourceLimits, StateMount, run_ephemeral};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     EGRESS_GUEST_LOCAL_PORT, EGRESS_VSOCK_PORT, EgressProxyHandle, RunDirGuard, RuntimeAssets,
@@ -144,13 +148,97 @@ pub fn bind_role_socket(path: &Path, same_uid_only: bool) -> io::Result<UnixList
     Ok(listener)
 }
 
-/// Server-side KVM microVM executor wired with per-run `AF_VSOCK` L7 egress proxy.
+/// Declarative JSON host configuration for `alembicd`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    #[serde(default)]
+    pub egress_policies: Vec<EgressPolicy>,
+    #[serde(default)]
+    pub allowed_rootfs: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub secrets_vault: Option<PathBuf>,
+    #[serde(default)]
+    pub secrets_key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub secrets_ram_root: Option<PathBuf>,
+    #[serde(default)]
+    pub extra_ca_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub planner_uid: Option<u32>,
+    #[serde(default)]
+    pub branch_quota_bytes: Option<u64>,
+    #[serde(default)]
+    pub cgroup_strict: Option<bool>,
+}
+
+impl DaemonConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw =
+            fs::read(path).map_err(|e| format!("read daemon config {}: {e}", path.display()))?;
+        let cfg: Self = serde_json::from_slice(&raw)
+            .map_err(|e| format!("parse daemon config {}: {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for pol in &self.egress_policies {
+            validate_id(&pol.policy_id)
+                .map_err(|e| format!("invalid egress policy id {:?}: {e}", pol.policy_id))?;
+            if !seen.insert(pol.policy_id.as_str()) {
+                return Err(format!("duplicate egress policy id {:?}", pol.policy_id));
+            }
+            if pol.allowed_targets.is_empty() {
+                return Err(format!(
+                    "egress policy '{}' must declare at least one allowed target",
+                    pol.policy_id
+                ));
+            }
+            for t in &pol.allowed_targets {
+                if normalize_domain_host(&t.host).is_none() {
+                    return Err(format!(
+                        "egress policy '{}' has invalid or raw-IP target host {:?}",
+                        pol.policy_id, t.host
+                    ));
+                }
+                if t.port == 0 {
+                    return Err(format!(
+                        "egress policy '{}' target '{}' port must be > 0",
+                        pol.policy_id, t.host
+                    ));
+                }
+            }
+        }
+        for (key, path) in &self.allowed_rootfs {
+            validate_id(key).map_err(|e| format!("invalid allowed_rootfs key {key:?}: {e}"))?;
+            if path.as_os_str().is_empty() {
+                return Err(format!("allowed_rootfs entry '{key}' has empty path"));
+            }
+        }
+        if self.secrets_vault.is_some() != self.secrets_key_file.is_some() {
+            return Err(
+                "secrets_vault and secrets_key_file must both be configured together".into(),
+            );
+        }
+        if self.branch_quota_bytes == Some(0) {
+            return Err("branch_quota_bytes must be > 0".into());
+        }
+        Ok(())
+    }
+}
+
+/// Server-side KVM microVM executor wired with per-run `AF_VSOCK` L7 egress proxy and RAM secrets.
 pub struct VmmWorkspaceExecutor {
     pub assets: RuntimeAssets,
     pub runtime_dir: PathBuf,
     pub egress_policies: BTreeMap<String, EgressPolicy>,
+    pub allowed_rootfs: BTreeMap<String, PathBuf>,
+    pub secret_vault: Option<(Arc<SecretVault>, PathBuf)>,
     pub extra_ca_pem: Option<Vec<u8>>,
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
+    pub cgroup_strict: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub allow_private_ips_for_test: bool,
 }
@@ -161,11 +249,35 @@ impl VmmWorkspaceExecutor {
             assets,
             runtime_dir,
             egress_policies: BTreeMap::new(),
+            allowed_rootfs: BTreeMap::new(),
+            secret_vault: None,
             extra_ca_pem: None,
             dns_resolver: None,
+            cgroup_strict: false,
             #[cfg(any(test, feature = "test-hooks"))]
             allow_private_ips_for_test: false,
         }
+    }
+
+    pub fn resolve_rootfs(&self, requested: Option<&Path>) -> Result<PathBuf, String> {
+        let Some(req_path) = requested else {
+            return Ok(self.assets.workspace_rootfs.clone());
+        };
+        if self.allowed_rootfs.is_empty() {
+            return Ok(req_path.to_path_buf());
+        }
+        if let Some(key) = req_path.to_str()
+            && let Some(registered) = self.allowed_rootfs.get(key)
+        {
+            return Ok(registered.clone());
+        }
+        if self.allowed_rootfs.values().any(|v| v == req_path) {
+            return Ok(req_path.to_path_buf());
+        }
+        Err(format!(
+            "requested rootfs {} is not in daemon allowed_rootfs registry (fail closed)",
+            req_path.display()
+        ))
     }
 
     fn resolve_egress_policy(
@@ -225,13 +337,7 @@ impl VmmWorkspaceExecutor {
 
 impl WorkspaceExecutor for VmmWorkspaceExecutor {
     fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
-        if !req.workspace.secrets.is_empty() {
-            return Err(
-                "RunWorkspace secret injection is not yet wired in alembicd (fail closed)"
-                    .to_string(),
-            );
-        }
-
+        let rootfs_dir = self.resolve_rootfs(req.rootfs.as_deref())?;
         let egress_pol = self.resolve_egress_policy(req)?;
         if egress_pol.is_some()
             && let Some(ca_pem) = self.extra_ca_pem.as_deref()
@@ -240,9 +346,32 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
                 .map_err(|e| format!("invalid extra_ca_pem configuration: {e}"))?;
         }
 
+        let seq = DAEMON_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let injected_secrets: Option<InjectedSecretDir> = if req.workspace.secrets.is_empty() {
+            None
+        } else {
+            let Some((vault, ram_root)) = &self.secret_vault else {
+                return Err(
+                    "workspace declares secrets but alembicd has no secret_vault configured (fail closed)"
+                        .to_string(),
+                );
+            };
+            if !is_ram_backed_mount(ram_root) {
+                return Err(format!(
+                    "secret RAM root {} is not a verified tmpfs/ramfs mount (fail closed)",
+                    ram_root.display()
+                ));
+            }
+            let _ = sweep_stale_ram_dirs(ram_root, "alembic-sec-");
+            let ram_dir = ram_root.join(format!("alembic-sec-{}-{seq}", std::process::id()));
+            let injected = vault
+                .inject_many_into_ram_dir(&ram_dir, &req.workspace.id, &req.workspace.secrets)
+                .map_err(|e| format!("secret injection failed: {e}"))?;
+            Some(injected)
+        };
+
         fs::create_dir_all(&self.runtime_dir)
             .map_err(|e| format!("create runtime root {}: {e}", self.runtime_dir.display()))?;
-        let seq = DAEMON_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let run_dir = self
             .runtime_dir
             .join(format!("run-{}-{seq}", std::process::id()));
@@ -288,20 +417,18 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
         }
 
         let mut limits = ResourceLimits::default_for_box(256);
-        limits.strict = std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
+        limits.strict =
+            self.cgroup_strict || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
 
         let cfg = BoxConfig {
             kernel: self.assets.kernel.clone(),
             initramfs: self.assets.initramfs.clone(),
-            rootfs_dir: req
-                .rootfs
-                .clone()
-                .unwrap_or_else(|| self.assets.workspace_rootfs.clone()),
+            rootfs_dir,
             state: Some(StateMount {
                 host_dir: req.branch_path.clone(),
                 read_only: false,
             }),
-            secrets_dir: None,
+            secrets_dir: injected_secrets.as_ref().map(|d| d.dir().to_path_buf()),
             vsock: None,
             egress_vsock: egress_bridge,
             memory_mib: 256,
@@ -314,6 +441,7 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
         };
 
         let res = run_ephemeral(&cfg, req.timeout);
+        drop(injected_secrets);
         drop(egress_proxy_handle);
         let outcome = res.map_err(|e| e.to_string())?;
         Ok(WorkspaceExecOutcome {
@@ -389,6 +517,110 @@ mod tests {
         req_unres.workspace.egress = EgressClass::Unrestricted;
         assert!(
             exec.execute(&req_unres)
+                .unwrap_err()
+                .contains("fail closed")
+        );
+
+        let mut req_sec = req_unres;
+        req_sec.workspace.egress = EgressClass::None;
+        req_sec.workspace.secrets = vec!["api-token".into()];
+        assert!(
+            exec.execute(&req_sec)
+                .unwrap_err()
+                .contains("no secret_vault configured")
+        );
+    }
+
+    #[test]
+    fn daemon_config_load_validates_policies_rootfs_quota_and_secret_pairing() {
+        let dir = std::env::temp_dir().join(format!("alembic-cfg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("alembicd.json");
+
+        let valid = r#"{
+            "egress_policies": [
+                {
+                    "policy_id": "docs-api",
+                    "allowed_targets": [
+                        { "host": "api.example.com", "port": 443, "allow_connect": true }
+                    ]
+                }
+            ],
+            "allowed_rootfs": {
+                "alpine": "/opt/alembic/oci-alpine"
+            },
+            "secrets_vault": "/var/lib/alembic/vault.json",
+            "secrets_key_file": "/run/alembic/vault.key",
+            "secrets_ram_root": "/dev/shm",
+            "planner_uid": 1001,
+            "branch_quota_bytes": 1048576,
+            "cgroup_strict": true
+        }"#;
+        fs::write(&cfg_path, valid).unwrap();
+        let parsed = DaemonConfig::load(&cfg_path).unwrap();
+        assert_eq!(parsed.egress_policies.len(), 1);
+        assert_eq!(parsed.allowed_rootfs.len(), 1);
+        assert_eq!(parsed.planner_uid, Some(1001));
+        assert_eq!(parsed.branch_quota_bytes, Some(1048576));
+        assert_eq!(parsed.cgroup_strict, Some(true));
+
+        let bad_cases = [
+            r#"{ "unknown_field": true }"#,
+            r#"{ "secrets_vault": "/tmp/v.json" }"#,
+            r#"{ "branch_quota_bytes": 0 }"#,
+            r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [] } ] }"#,
+            r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [ { "host": "127.0.0.1", "port": 80 } ] } ] }"#,
+            r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [ { "host": "a.example", "port": 0 } ] } ] }"#,
+            r#"{ "egress_policies": [ { "policy_id": "dup", "allowed_targets": [ { "host": "a.example", "port": 443 } ] }, { "policy_id": "dup", "allowed_targets": [ { "host": "b.example", "port": 443 } ] } ] }"#,
+            r#"{ "allowed_rootfs": { "../bad": "/opt/x" } }"#,
+        ];
+        for body in bad_cases {
+            fs::write(&cfg_path, body).unwrap();
+            assert!(
+                DaemonConfig::load(&cfg_path).is_err(),
+                "expected config rejection for: {body}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_rootfs_enforces_registry_when_populated() {
+        let mut exec = VmmWorkspaceExecutor::new(
+            RuntimeAssets {
+                kernel: PathBuf::from("/unused"),
+                initramfs: None,
+                notes_svc_rootfs: PathBuf::from("/unused"),
+                workspace_rootfs: PathBuf::from("/opt/default-ws"),
+                sqlite_rootfs: PathBuf::from("/unused"),
+                cloud_hypervisor_bin: PathBuf::from("/unused"),
+                virtiofsd_bin: PathBuf::from("/unused"),
+            },
+            std::env::temp_dir().join("alembic-daemon-test-rootfs"),
+        );
+        assert_eq!(
+            exec.resolve_rootfs(None).unwrap(),
+            PathBuf::from("/opt/default-ws")
+        );
+        assert_eq!(
+            exec.resolve_rootfs(Some(Path::new("/tmp/custom"))).unwrap(),
+            PathBuf::from("/tmp/custom")
+        );
+
+        exec.allowed_rootfs
+            .insert("alpine".into(), PathBuf::from("/opt/oci-alpine"));
+        assert_eq!(
+            exec.resolve_rootfs(Some(Path::new("alpine"))).unwrap(),
+            PathBuf::from("/opt/oci-alpine")
+        );
+        assert_eq!(
+            exec.resolve_rootfs(Some(Path::new("/opt/oci-alpine")))
+                .unwrap(),
+            PathBuf::from("/opt/oci-alpine")
+        );
+        assert!(
+            exec.resolve_rootfs(Some(Path::new("/tmp/evil")))
                 .unwrap_err()
                 .contains("fail closed")
         );

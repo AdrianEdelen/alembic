@@ -10,14 +10,19 @@ use std::sync::Arc;
 use std::thread;
 
 use alembic::RuntimeAssets;
-use alembic::daemon::{DriverKind, VmmWorkspaceExecutor, bind_role_socket, detect_driver};
+use alembic::daemon::{
+    DaemonConfig, DriverKind, VmmWorkspaceExecutor, bind_role_socket, detect_driver,
+};
 use alembic_control_api::{ClientRole, ControlServer, current_euid, serve_unix_listener_for_role};
 use alembic_egress_proxy::build_tls_client_config;
+use alembic_gatekeeper::SecretSpec;
+use alembic_secret_broker::{SecretVault, decode_key_bytes, is_ram_backed_mount};
 use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager};
 
 const DEFAULT_ROOT: &str = "/var/lib/alembic";
 const DEFAULT_OPERATOR_SOCK: &str = "/run/alembic/control.sock";
 const DEFAULT_PLANNER_SOCK: &str = "/run/alembic/planner.sock";
+const DEFAULT_SECRETS_RAM_ROOT: &str = "/dev/shm";
 
 fn env_path(key: &str, default: &str) -> PathBuf {
     env::var_os(key)
@@ -32,6 +37,7 @@ struct DaemonOpts {
     planner_sock: PathBuf,
     planner_uid: Option<u32>,
     extra_ca_cert: Option<PathBuf>,
+    config_path: Option<PathBuf>,
 }
 
 fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
@@ -42,6 +48,7 @@ fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
         planner_sock: env_path("ALEMBIC_PLANNER_SOCK", DEFAULT_PLANNER_SOCK),
         planner_uid: None,
         extra_ca_cert: env::var_os("ALEMBIC_EXTRA_CA_CERT").map(PathBuf::from),
+        config_path: env::var_os("ALEMBIC_CONFIG").map(PathBuf::from),
     };
     let mut i = 0;
     while i < args.len() {
@@ -75,6 +82,10 @@ fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
                 opts.extra_ca_cert = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--config" if i + 1 < args.len() => {
+                opts.config_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -85,7 +96,7 @@ fn print_usage() {
     eprintln!(
         "alembicd — Alembic Host Capability Runtime Daemon\n\
          Usage:\n\
-         \x20 alembicd [--root <dir>] [--driver auto|btrfs|dir]\n\
+         \x20 alembicd [--root <dir>] [--driver auto|btrfs|dir] [--config <json>]\n\
          \x20          [--operator-sock <path>] [--planner-sock <path>]\n\
          \x20          [--planner-uid <uid>] [--extra-ca-cert <pem>]"
     );
@@ -96,7 +107,13 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     driver_name: &str,
     opts: DaemonOpts,
 ) -> Result<(), String> {
+    let cfg = match &opts.config_path {
+        Some(path) => DaemonConfig::load(path)?,
+        None => DaemonConfig::default(),
+    };
+
     let mut state = StateManager::open(&opts.root, driver).map_err(|e| e.to_string())?;
+    state.set_branch_quota(cfg.branch_quota_bytes);
     let report = state.cleanup_uncommitted().map_err(|e| e.to_string())?;
     if !report.dropped_branches.is_empty()
         || !report.released_leases.is_empty()
@@ -116,7 +133,48 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
 
     let mut executor =
         VmmWorkspaceExecutor::new(RuntimeAssets::from_env(), opts.root.join("runtime"));
-    if let Some(ca_path) = &opts.extra_ca_cert {
+    for pol in cfg.egress_policies {
+        executor.egress_policies.insert(pol.policy_id.clone(), pol);
+    }
+    executor.allowed_rootfs = cfg.allowed_rootfs;
+    executor.cgroup_strict = cfg.cgroup_strict.unwrap_or(false);
+
+    if let (Some(vault_path), Some(key_path)) = (&cfg.secrets_vault, &cfg.secrets_key_file) {
+        let ram_root = cfg
+            .secrets_ram_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SECRETS_RAM_ROOT));
+        if !is_ram_backed_mount(&ram_root) {
+            return Err(format!(
+                "secrets_ram_root {} is not a verified tmpfs/ramfs mount",
+                ram_root.display()
+            ));
+        }
+        let key_bytes = fs::read(key_path)
+            .map_err(|e| format!("read secrets_key_file {}: {e}", key_path.display()))?;
+        let master_key = decode_key_bytes(&key_bytes)
+            .map_err(|e| format!("decode secrets_key_file {}: {e}", key_path.display()))?;
+        let vault = SecretVault::open(vault_path, master_key)
+            .map_err(|e| format!("open secrets_vault {}: {e}", vault_path.display()))?;
+        let declared_secrets: Vec<SecretSpec> = vault
+            .list()
+            .into_iter()
+            .map(|(id, _)| SecretSpec { id: id.to_string() })
+            .collect();
+        state
+            .update_policy(|policy| {
+                policy.secrets.clear();
+                for secret in declared_secrets {
+                    policy.upsert_secret(secret)?;
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("sync vault secrets into host policy: {e}"))?;
+        executor.secret_vault = Some((Arc::new(vault), ram_root));
+    }
+
+    let extra_ca_cert = opts.extra_ca_cert.or(cfg.extra_ca_cert);
+    if let Some(ca_path) = &extra_ca_cert {
         let pem = fs::read(ca_path)
             .map_err(|e| format!("read --extra-ca-cert {}: {e}", ca_path.display()))?;
         build_tls_client_config(Some(&pem))
@@ -125,7 +183,7 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     }
 
     let op_uid = current_euid();
-    let planner_uid = opts.planner_uid.unwrap_or(op_uid);
+    let planner_uid = opts.planner_uid.or(cfg.planner_uid).unwrap_or(op_uid);
     let server = Arc::new(
         ControlServer::host_only(state, vec![op_uid], vec![planner_uid])
             .with_executor(Arc::new(executor)),
