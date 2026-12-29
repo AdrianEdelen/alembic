@@ -14,21 +14,16 @@ pub use server::{
 #[forbid(unsafe_code)]
 mod server {
     use std::collections::{BTreeMap, VecDeque};
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self};
     use std::io::{self, BufRead, BufReader, Write};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use alembic_ab_boot::{
-        BootError, BootState, BootStore, GenerationMeta, Slot, sha256_file,
-        verify_generation_signature,
-    };
-    use alembic_gatekeeper::persist::O_NOFOLLOW;
     use alembic_gatekeeper::{
         ActiveLease, EgressClass, HostPolicy, HostPolicyError, Integrity, LeaseKind, MountIntent,
         OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec,
@@ -54,8 +49,6 @@ mod server {
     const PLANNER_MAX_ACTIVE_BRANCHES: usize = 4;
     const PLANNER_RATE_LIMIT_MAX_REQS: usize = 60;
     const PLANNER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
-
-    static SLOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     /// Inline allowlisted egress target passed by an operator on `RunWorkspace`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,17 +192,6 @@ mod server {
             volume: String,
             snapshot: String,
         },
-        StageUpgrade {
-            generation: String,
-            version: u64,
-            artifact_sha256: String,
-            security_version: u64,
-            signature_hex: String,
-            artifact_path: String,
-        },
-        ConfirmBoot {
-            slot: Slot,
-        },
     }
 
     impl ControlRequest {
@@ -237,7 +219,6 @@ mod server {
         Unauthorized,
         PolicyDenied,
         StateError,
-        BootError,
         Internal,
     }
 
@@ -248,7 +229,6 @@ mod server {
             volumes: Vec<Volume>,
             snapshots: Vec<Snapshot>,
             branches: Vec<Branch>,
-            boot: Option<Box<BootState>>,
         },
         CheckWorkspace {
             admitted: bool,
@@ -296,12 +276,6 @@ mod server {
         },
         RewindVolume {
             volume: Volume,
-        },
-        StageUpgrade {
-            boot: Box<BootState>,
-        },
-        ConfirmBoot {
-            boot: Box<BootState>,
         },
     }
 
@@ -371,23 +345,14 @@ mod server {
         }
     }
 
-    struct BootBackend {
-        store: BootStore,
-        slots_root: PathBuf,
-        verifying_key: [u8; 32],
-    }
-
     struct Backend<D: CoWDriver> {
         state: StateManager<D>,
-        boot: Option<BootBackend>,
         planner_sessions: BTreeMap<u32, PlannerSession>,
     }
 
-    /// Thread-safe Layer 3 Control API server backing the unified atomic `StateManager` store
-    /// and (for AlembicOS appliance builds) an optional A/B `BootStore`.
+    /// Thread-safe Layer 3 Control API server backing the unified atomic `StateManager` store.
     pub struct ControlServer<D: CoWDriver> {
         backend: Mutex<Backend<D>>,
-        boot_verifying_key: Option<[u8; 32]>,
         operator_uids: Vec<u32>,
         planner_uids: Vec<u32>,
         executor: Option<Arc<dyn WorkspaceExecutor>>,
@@ -395,62 +360,23 @@ mod server {
     }
 
     impl<D: CoWDriver> ControlServer<D> {
-        /// Create a host-mode server with A/B boot management disabled (`boot: None`).
-        pub fn host_only(
-            state: StateManager<D>,
-            operator_uids: Vec<u32>,
-            planner_uids: Vec<u32>,
-        ) -> Self {
-            Self {
-                backend: Mutex::new(Backend {
-                    state,
-                    boot: None,
-                    planner_sessions: BTreeMap::new(),
-                }),
-                boot_verifying_key: None,
-                operator_uids,
-                planner_uids,
-                executor: None,
-                planner_limits: PlannerLimits::default(),
-            }
-        }
-
-        /// Create a server storing `state.json` and `slots/` under `state.root()`,
-        /// authorizing the current effective UID for both `Operator` and `Planner` roles.
-        pub fn new(state: StateManager<D>, boot: BootStore, boot_verifying_key: [u8; 32]) -> Self {
-            let state_root = state.root().to_path_buf();
+        /// Create a server authorizing the current effective UID for both `Operator` and `Planner` roles.
+        pub fn new(state: StateManager<D>) -> Self {
             let uid = peer_cred::current_euid();
-            Self::with_config(
-                state,
-                boot,
-                state_root,
-                boot_verifying_key,
-                vec![uid],
-                vec![uid],
-            )
+            Self::with_uids(state, vec![uid], vec![uid])
         }
 
-        /// Create a server with explicit `slots_root`, Ed25519 boot verifying key,
-        /// and separate `SO_PEERCRED` UID allowlists for `Operator` and `Planner` sockets.
-        pub fn with_config(
+        /// Create a server with separate `SO_PEERCRED` UID allowlists for `Operator` and `Planner` sockets.
+        pub fn with_uids(
             state: StateManager<D>,
-            boot: BootStore,
-            slots_root: PathBuf,
-            boot_verifying_key: [u8; 32],
             operator_uids: Vec<u32>,
             planner_uids: Vec<u32>,
         ) -> Self {
             Self {
                 backend: Mutex::new(Backend {
                     state,
-                    boot: Some(BootBackend {
-                        store: boot,
-                        slots_root,
-                        verifying_key: boot_verifying_key,
-                    }),
                     planner_sessions: BTreeMap::new(),
                 }),
-                boot_verifying_key: Some(boot_verifying_key),
                 operator_uids,
                 planner_uids,
                 executor: None,
@@ -495,11 +421,6 @@ mod server {
                 ClientRole::Operator => &self.operator_uids,
                 ClientRole::Planner => &self.planner_uids,
             }
-        }
-
-        /// Return the pinned Ed25519 verifying key used to authenticate A/B `StageUpgrade` metadata.
-        pub fn boot_verifying_key(&self) -> Option<&[u8; 32]> {
-            self.boot_verifying_key.as_ref()
         }
 
         /// Auto-seed any volume present in `StateManager` without a `HostPolicy` entry using the
@@ -573,35 +494,6 @@ mod server {
                 );
             }
 
-            if let ControlRequest::StageUpgrade {
-                generation,
-                version,
-                artifact_sha256,
-                security_version,
-                signature_hex,
-                artifact_path,
-            } = req
-            {
-                let Some(ref boot_vk) = self.boot_verifying_key else {
-                    return ControlResponse::err(
-                        ErrorCode::Unauthorized,
-                        "A/B boot management is disabled in host daemon mode",
-                    );
-                };
-                return handle_stage_upgrade(
-                    &self.backend,
-                    boot_vk,
-                    StageUpgradeArgs {
-                        generation,
-                        version,
-                        artifact_sha256,
-                        security_version,
-                        signature_hex,
-                        artifact_path,
-                    },
-                );
-            }
-
             if let ControlRequest::RunWorkspace {
                 volume,
                 branch_id,
@@ -646,9 +538,7 @@ mod server {
             }
 
             match req {
-                ControlRequest::StageUpgrade { .. } | ControlRequest::RunWorkspace { .. } => {
-                    unreachable!()
-                }
+                ControlRequest::RunWorkspace { .. } => unreachable!(),
                 ControlRequest::Status {} => handle_status(&mut guard),
                 ControlRequest::GetHostPolicy {} => match guard.state.policy() {
                     Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
@@ -818,20 +708,6 @@ mod server {
                 }
                 ControlRequest::RewindVolume { volume, snapshot } => {
                     handle_rewind_volume(&mut guard, volume, snapshot)
-                }
-                ControlRequest::ConfirmBoot { slot } => {
-                    let Some(ref boot) = guard.boot else {
-                        return ControlResponse::err(
-                            ErrorCode::Unauthorized,
-                            "A/B boot management is disabled in host daemon mode",
-                        );
-                    };
-                    match boot.store.confirm_boot(slot) {
-                        Ok(boot) => ControlResponse::ok(ControlResult::ConfirmBoot {
-                            boot: Box::new(boot),
-                        }),
-                        Err(e) => map_boot_err(e),
-                    }
                 }
             }
         }
@@ -1083,18 +959,10 @@ mod server {
             Ok(r) => r,
             Err(e) => return map_state_err(e),
         };
-        let boot = match &backend.boot {
-            Some(b) if b.store.path().exists() => match b.store.load() {
-                Ok(state) => Some(Box::new(state)),
-                Err(e) => return map_boot_err(e),
-            },
-            _ => None,
-        };
         ControlResponse::ok(ControlResult::Status {
             volumes: report.volumes,
             snapshots: report.snapshots,
             branches: report.branches,
-            boot,
         })
     }
 
@@ -1498,251 +1366,11 @@ mod server {
         }
     }
 
-    fn is_lowercase_sha256(s: &str) -> bool {
-        s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    }
-
-    fn open_regular_nofollow(path: &Path) -> Result<File, (ErrorCode, String)> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW)
-            .open(path)
-            .map_err(|e| {
-                (
-                    ErrorCode::BootError,
-                    format!("open artifact {}: {e}", path.display()),
-                )
-            })?;
-        let meta = file.metadata().map_err(|e| {
-            (
-                ErrorCode::BootError,
-                format!("stat artifact {}: {e}", path.display()),
-            )
-        })?;
-        if !meta.file_type().is_file() {
-            return Err((
-                ErrorCode::BootError,
-                format!("artifact_path {} must be a regular file", path.display()),
-            ));
-        }
-        Ok(file)
-    }
-
-    /// Atomically install `src` into `dst` (mode `0o755`), opening `src` with `O_NOFOLLOW`
-    /// and re-verifying SHA-256 on the written temp file prior to `rename`.
-    fn atomic_install_verified_slot(
-        src: &Path,
-        dst: &Path,
-        expected_sha256: &str,
-    ) -> Result<(), (ErrorCode, String)> {
-        let mut reader = open_regular_nofollow(src)?;
-        let parent = dst
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| {
-            (
-                ErrorCode::BootError,
-                format!("create slot dir {}: {e}", parent.display()),
-            )
-        })?;
-
-        let seq = SLOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".gen.tmp.{}.{seq}", std::process::id()));
-
-        let install_res = (|| -> Result<(), (ErrorCode, String)> {
-            let mut writer = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(O_NOFOLLOW)
-                .open(&tmp)
-                .map_err(|e| {
-                    (
-                        ErrorCode::BootError,
-                        format!("create temp slot file {}: {e}", tmp.display()),
-                    )
-                })?;
-            io::copy(&mut reader, &mut writer).map_err(|e| {
-                (
-                    ErrorCode::BootError,
-                    format!("copy artifact into {}: {e}", tmp.display()),
-                )
-            })?;
-            writer.sync_all().map_err(|e| {
-                (
-                    ErrorCode::BootError,
-                    format!("fsync temp slot file {}: {e}", tmp.display()),
-                )
-            })?;
-            drop(writer);
-
-            let actual = sha256_file(&tmp).map_err(|e| (ErrorCode::BootError, e.to_string()))?;
-            if actual != expected_sha256 {
-                return Err((
-                    ErrorCode::BootError,
-                    format!(
-                        "artifact sha256 mismatch during install: expected {expected_sha256}, got {actual}"
-                    ),
-                ));
-            }
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| {
-                (
-                    ErrorCode::BootError,
-                    format!("chmod temp slot file {}: {e}", tmp.display()),
-                )
-            })?;
-            fs::rename(&tmp, dst).map_err(|e| {
-                (
-                    ErrorCode::BootError,
-                    format!("rename {} -> {}: {e}", tmp.display(), dst.display()),
-                )
-            })?;
-            Ok(())
-        })();
-
-        if let Err(err) = install_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-
-        File::open(parent).and_then(|d| d.sync_all()).map_err(|e| {
-            (
-                ErrorCode::BootError,
-                format!("fsync slot dir {}: {e}", parent.display()),
-            )
-        })?;
-        Ok(())
-    }
-
-    struct StageUpgradeArgs {
-        generation: String,
-        version: u64,
-        artifact_sha256: String,
-        security_version: u64,
-        signature_hex: String,
-        artifact_path: String,
-    }
-
-    fn handle_stage_upgrade<D: CoWDriver>(
-        backend: &Mutex<Backend<D>>,
-        boot_verifying_key: &[u8; 32],
-        args: StageUpgradeArgs,
-    ) -> ControlResponse {
-        if !is_lowercase_sha256(&args.artifact_sha256) {
-            return ControlResponse::err(
-                ErrorCode::BootError,
-                "artifact_sha256 must be 64 lowercase hex characters",
-            );
-        }
-
-        let meta = GenerationMeta {
-            id: args.generation,
-            image_sha256: args.artifact_sha256.clone(),
-            version: args.version,
-            security_version: args.security_version,
-            signature_hex: args.signature_hex,
-        };
-
-        // Verify Ed25519 signature BEFORE inspecting or touching disk.
-        if let Err(e) = verify_generation_signature(&meta, boot_verifying_key) {
-            return map_boot_err(e);
-        }
-
-        // Validate artifact_path is a regular file (no symlinks) and matches artifact_sha256
-        // before acquiring the global backend lock.
-        let src_path = Path::new(&args.artifact_path);
-        if let Err((code, msg)) = open_regular_nofollow(src_path) {
-            return ControlResponse::err(code, msg);
-        }
-        let actual = match sha256_file(src_path) {
-            Ok(digest) => digest,
-            Err(e) => return map_boot_err(e),
-        };
-        if actual != args.artifact_sha256 {
-            return ControlResponse::err(
-                ErrorCode::BootError,
-                format!(
-                    "artifact sha256 mismatch for {}: expected {}, got {actual}",
-                    args.artifact_path, args.artifact_sha256
-                ),
-            );
-        }
-
-        let Ok(guard) = backend.lock() else {
-            return ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
-        };
-        let Some(ref boot) = guard.boot else {
-            return ControlResponse::err(
-                ErrorCode::Unauthorized,
-                "A/B boot management is disabled in host daemon mode",
-            );
-        };
-        let current = match boot.store.load() {
-            Ok(state) => state,
-            Err(e) => return map_boot_err(e),
-        };
-
-        if !current.is_well_formed() {
-            return map_boot_err(BootError::MissingGeneration(current.active_slot));
-        }
-        if let Some(pending) = current.pending_slot {
-            return map_boot_err(BootError::PendingUpdateActive(pending));
-        }
-        if meta.security_version < current.min_security_version {
-            return map_boot_err(BootError::SecurityVersionDowngrade {
-                min: current.min_security_version,
-                got: meta.security_version,
-            });
-        }
-        let current_max_version = [
-            current.gen_a.as_ref().map_or(0, |g| g.version),
-            current.gen_b.as_ref().map_or(0, |g| g.version),
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0);
-        if meta.version <= current_max_version {
-            return ControlResponse::err(
-                ErrorCode::BootError,
-                format!(
-                    "upgrade version {} must be greater than current max version {current_max_version}",
-                    meta.version
-                ),
-            );
-        }
-
-        let target_slot = current.active_slot.other();
-        let target_path = boot
-            .slots_root
-            .join("slots")
-            .join(target_slot.as_str())
-            .join("gen");
-        if let Err((code, msg)) =
-            atomic_install_verified_slot(src_path, &target_path, &args.artifact_sha256)
-        {
-            return ControlResponse::err(code, msg);
-        }
-
-        match boot
-            .store
-            .verify_and_stage_update(meta, 1, &boot.verifying_key)
-        {
-            Ok(next) => ControlResponse::ok(ControlResult::StageUpgrade {
-                boot: Box::new(next),
-            }),
-            Err(e) => map_boot_err(e),
-        }
-    }
-
     fn map_state_err(err: StateError) -> ControlResponse {
         match err {
             StateError::Policy(pe) => map_policy_err(pe),
             other => ControlResponse::err(ErrorCode::StateError, other.to_string()),
         }
-    }
-
-    fn map_boot_err(err: BootError) -> ControlResponse {
-        ControlResponse::err(ErrorCode::BootError, err.to_string())
     }
 
     fn policy_err_parts(err: HostPolicyError) -> (ErrorCode, String) {

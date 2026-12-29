@@ -76,7 +76,6 @@ fn print_usage() {
          \x20 alembic demo [--root <dir>] [--driver btrfs|dir] [--discard]\n\
          \x20 alembic check <spec.json>\n\
          \x20 alembic run-workspace --spec <spec.json> [--root <dir>] [--driver btrfs|dir] [--commit|--discard] -- <cmd...>\n\
-         \x20 alembic headless [--root <dir>] [--driver btrfs|dir]\n\
          \x20 alembic shell [--root <dir>] [--driver btrfs|dir]"
     );
 }
@@ -324,24 +323,6 @@ fn main() -> ExitCode {
                         println!("{}", format_diff_line(&d));
                     }
                     ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        "headless" => {
-            match parse_opts(rest, CommitPolicy::Commit).and_then(|o| match o.driver.as_str() {
-                "btrfs" | "dir" => Ok(o),
-                other => Err(format!("unknown driver {other:?} (use btrfs or dir)")),
-            }) {
-                Ok(_opts) => {
-                    println!("ALEMBIC_SLOT_RUNTIME_READY=1");
-                    let _ = io::stdout().flush();
-                    loop {
-                        std::thread::sleep(Duration::from_secs(3600));
-                    }
                 }
                 Err(e) => {
                     eprintln!("error: {e}");

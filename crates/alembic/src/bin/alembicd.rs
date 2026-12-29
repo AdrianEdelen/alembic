@@ -116,7 +116,13 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     };
 
     let mut state = StateManager::open(&opts.root, driver).map_err(|e| e.to_string())?;
-    state.set_branch_quota(cfg.branch_quota_bytes);
+    let quota_bytes = cfg.branch_quota_bytes.or_else(|| {
+        env::var("ALEMBIC_BRANCH_QUOTA_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&b| b > 0)
+    });
+    state.set_branch_quota(quota_bytes);
     let report = state.cleanup_uncommitted().map_err(|e| e.to_string())?;
     if !report.dropped_branches.is_empty()
         || !report.released_leases.is_empty()
@@ -188,7 +194,7 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     let op_uid = current_euid();
     let planner_uid = opts.planner_uid.or(cfg.planner_uid).unwrap_or(op_uid);
     let server = Arc::new(
-        ControlServer::host_only(state, vec![op_uid], vec![planner_uid])
+        ControlServer::with_uids(state, vec![op_uid], vec![planner_uid])
             .with_executor(Arc::new(executor)),
     );
     server.reconcile_policy()?;

@@ -16,7 +16,6 @@ path = "src/main.rs"
 
 [dependencies]
 ed25519-dalek = { version = "2", default-features = false, features = ["fast", "std"] }
-alembic-ab-boot = { path = "../ab-boot" }
 alembic-control-api = { path = "../control-api" }
 alembic-gatekeeper = { path = "../gatekeeper" }
 serde = { version = "1.0", features = ["derive"] }

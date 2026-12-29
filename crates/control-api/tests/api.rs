@@ -2,17 +2,12 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alembic_ab_boot::{
-    BootStore, GenerationMeta, Slot, sha256_bytes, sha256_file, sign_generation,
-    verifying_key_from_signing_key,
-};
 use alembic_control_api::{
     ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, ErrorCode,
     MAX_REQUEST_BYTES, call_unix, current_euid, serve_unix_listener_for_role,
@@ -23,8 +18,6 @@ use alembic_gatekeeper::{
 };
 use state_btrfs::{BranchIntent, DiffKind, DirCopyDriver, StateManager, VolumeMode};
 
-const BOOT_SK: [u8; 32] = [0x11; 32];
-const WRONG_BOOT_SK: [u8; 32] = [0x22; 32];
 const TRUSTED_OVERRIDE_SK: [u8; 32] = [0x42; 32];
 const UNTRUSTED_OVERRIDE_SK: [u8; 32] = [0x99; 32];
 
@@ -64,49 +57,15 @@ fn override_pubkey_hex(sk: &[u8; 32]) -> String {
     dummy.signer_pubkey_hex
 }
 
-fn signed_gen(
-    id: &str,
-    version: u64,
-    security_version: u64,
-    sha256: String,
-    sk: &[u8; 32],
-) -> GenerationMeta {
-    sign_generation(
-        &GenerationMeta {
-            id: id.into(),
-            image_sha256: sha256,
-            version,
-            security_version,
-            signature_hex: String::new(),
-        },
-        sk,
-    )
-    .expect("sign generation")
-}
-
 struct TestSockets {
     operator: PathBuf,
     planner: PathBuf,
-    state_root: PathBuf,
 }
 
 fn spawn_test_servers(root: &Path, operator_uids: Vec<u32>, planner_uids: Vec<u32>) -> TestSockets {
     let state_root = root.join("state");
     let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
-    let boot = BootStore::new(state_root.join("boot_state.json"));
-    let boot_vk = verifying_key_from_signing_key(&BOOT_SK);
-
-    let gen1 = signed_gen("gen-1", 1, 5, "a".repeat(64), &BOOT_SK);
-    boot.init(Slot::A, gen1).unwrap();
-
-    let server = Arc::new(ControlServer::with_config(
-        state,
-        boot,
-        state_root.clone(),
-        boot_vk,
-        operator_uids,
-        planner_uids,
-    ));
+    let server = Arc::new(ControlServer::with_uids(state, operator_uids, planner_uids));
 
     let op_sock = root.join("control.sock");
     let pl_sock = root.join("planner.sock");
@@ -124,7 +83,6 @@ fn spawn_test_servers(root: &Path, operator_uids: Vec<u32>, planner_uids: Vec<u3
     TestSockets {
         operator: op_sock,
         planner: pl_sock,
-        state_root,
     }
 }
 
@@ -164,18 +122,12 @@ fn workspace_for_branch(
     }
 }
 
-fn flip_first_hex_char(hex: &str) -> String {
-    let mut chars: Vec<char> = hex.chars().collect();
-    chars[0] = if chars[0] == '0' { '1' } else { '0' };
-    chars.into_iter().collect()
-}
-
 #[test]
 fn operator_end_to_end_lifecycle_and_host_policy_ops() {
     let root = temp_dir("operator-e2e");
     let socks = spawn_default_servers(&root);
 
-    // 1. Initial status shows active Slot A gen-1 (sv=5) and empty volumes.
+    // 1. Initial status shows empty volumes.
     match call_unix(&socks.operator, &ControlRequest::Status {}).unwrap() {
         ControlResponse::Ok {
             result:
@@ -183,16 +135,11 @@ fn operator_end_to_end_lifecycle_and_host_policy_ops() {
                     volumes,
                     snapshots,
                     branches,
-                    boot,
                 },
         } => {
             assert!(volumes.is_empty());
             assert!(snapshots.is_empty());
             assert!(branches.is_empty());
-            let b = boot.expect("boot state initialized");
-            assert_eq!(b.active_slot, Slot::A);
-            assert_eq!(b.min_security_version, 5);
-            assert_eq!(b.gen_a.unwrap().id, "gen-1");
         }
         other => panic!("unexpected status: {other:?}"),
     }
@@ -579,61 +526,6 @@ fn operator_end_to_end_lifecycle_and_host_policy_ops() {
         other => panic!("unexpected CheckWorkspace: {other:?}"),
     }
 
-    // 6. Valid signed StageUpgrade installs slots/b/gen atomically and ConfirmBoot promotes + raises min_sv.
-    let gen2_artifact = root.join("gen2.bin");
-    let gen2_bytes = b"#!/bin/sh\necho gen-2-verified\n";
-    fs::write(&gen2_artifact, gen2_bytes).unwrap();
-    let gen2_sha = sha256_bytes(gen2_bytes);
-    let gen2_meta = signed_gen("gen-2", 2, 7, gen2_sha.clone(), &BOOT_SK);
-
-    match call_unix(
-        &socks.operator,
-        &ControlRequest::StageUpgrade {
-            generation: gen2_meta.id.clone(),
-            version: gen2_meta.version,
-            artifact_sha256: gen2_meta.image_sha256.clone(),
-            security_version: gen2_meta.security_version,
-            signature_hex: gen2_meta.signature_hex.clone(),
-            artifact_path: gen2_artifact.display().to_string(),
-        },
-    )
-    .unwrap()
-    {
-        ControlResponse::Ok {
-            result: ControlResult::StageUpgrade { boot },
-        } => {
-            assert_eq!(boot.active_slot, Slot::A);
-            assert_eq!(boot.pending_slot, Some(Slot::B));
-            assert_eq!(boot.gen_b.as_ref().unwrap().id, "gen-2");
-            assert_eq!(boot.gen_b.as_ref().unwrap().version, 2);
-            assert_eq!(boot.gen_b.as_ref().unwrap().security_version, 7);
-        }
-        other => panic!("unexpected StageUpgrade: {other:?}"),
-    }
-
-    let slot_b_bin = socks.state_root.join("slots").join("b").join("gen");
-    assert_eq!(sha256_file(&slot_b_bin).unwrap(), gen2_sha);
-    assert_eq!(
-        fs::metadata(&slot_b_bin).unwrap().permissions().mode() & 0o777,
-        0o755
-    );
-
-    match call_unix(
-        &socks.operator,
-        &ControlRequest::ConfirmBoot { slot: Slot::B },
-    )
-    .unwrap()
-    {
-        ControlResponse::Ok {
-            result: ControlResult::ConfirmBoot { boot },
-        } => {
-            assert_eq!(boot.active_slot, Slot::B);
-            assert_eq!(boot.pending_slot, None);
-            assert_eq!(boot.min_security_version, 7);
-        }
-        other => panic!("unexpected ConfirmBoot: {other:?}"),
-    }
-
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -658,10 +550,6 @@ fn planner_role_is_strictly_sandboxed_and_cannot_tamper_policy_or_commit() {
     ));
 
     // Every operator-only op MUST return Unauthorized on the Planner socket.
-    let artifact = root.join("upgrade.bin");
-    fs::write(&artifact, b"payload").unwrap();
-    let gen2 = signed_gen("gen-2", 2, 6, sha256_bytes(b"payload"), &BOOT_SK);
-
     let forbidden_ops: Vec<ControlRequest> = vec![
         ControlRequest::GetHostPolicy {},
         ControlRequest::InitVolume {
@@ -714,15 +602,6 @@ fn planner_role_is_strictly_sandboxed_and_cannot_tamper_policy_or_commit() {
             volume: "vault".into(),
             snapshot: "vault-s0".into(),
         },
-        ControlRequest::StageUpgrade {
-            generation: gen2.id,
-            version: gen2.version,
-            artifact_sha256: gen2.image_sha256,
-            security_version: gen2.security_version,
-            signature_hex: gen2.signature_hex,
-            artifact_path: artifact.display().to_string(),
-        },
-        ControlRequest::ConfirmBoot { slot: Slot::B },
     ];
 
     for op in forbidden_ops {
@@ -880,192 +759,6 @@ fn planner_role_is_strictly_sandboxed_and_cannot_tamper_policy_or_commit() {
             result: ControlResult::DiscardBranch { .. }
         }
     ));
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn stage_upgrade_rejects_tampering_forged_sig_wrong_key_symlink_and_sv_downgrade() {
-    let root = temp_dir("stage-redteam");
-    let socks = spawn_default_servers(&root);
-
-    // Pre-populate sentinel content in inactive Slot B to prove rejected upgrades NEVER touch it.
-    let slot_b = socks.state_root.join("slots").join("b").join("gen");
-    fs::create_dir_all(slot_b.parent().unwrap()).unwrap();
-    let sentinel = b"original-slot-b-sentinel";
-    fs::write(&slot_b, sentinel).unwrap();
-
-    let good_art = root.join("good-gen2.bin");
-    let good_bytes = b"genuine-upgrade-binary";
-    fs::write(&good_art, good_bytes).unwrap();
-    let good_sha = sha256_bytes(good_bytes);
-    let good_meta = signed_gen("gen-2", 2, 6, good_sha.clone(), &BOOT_SK);
-
-    // 1. Tampered artifact bytes on disk (valid signature for original hash, bytes mutated).
-    let tampered_art = root.join("tampered.bin");
-    fs::write(&tampered_art, b"evil-modified-bytes").unwrap();
-    let resp_tampered = call_unix(
-        &socks.operator,
-        &ControlRequest::StageUpgrade {
-            generation: good_meta.id.clone(),
-            version: good_meta.version,
-            artifact_sha256: good_meta.image_sha256.clone(),
-            security_version: good_meta.security_version,
-            signature_hex: good_meta.signature_hex.clone(),
-            artifact_path: tampered_art.display().to_string(),
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        resp_tampered,
-        ControlResponse::Error {
-            code: ErrorCode::BootError,
-            ..
-        }
-    ));
-
-    // 2. Forged Ed25519 signature (flipped nibble).
-    let resp_forged = call_unix(
-        &socks.operator,
-        &ControlRequest::StageUpgrade {
-            generation: good_meta.id.clone(),
-            version: good_meta.version,
-            artifact_sha256: good_meta.image_sha256.clone(),
-            security_version: good_meta.security_version,
-            signature_hex: flip_first_hex_char(&good_meta.signature_hex),
-            artifact_path: good_art.display().to_string(),
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        resp_forged,
-        ControlResponse::Error {
-            code: ErrorCode::BootError,
-            ..
-        }
-    ));
-
-    // 3. Valid signature from WRONG Ed25519 key.
-    let wrong_key_meta = signed_gen("gen-2", 2, 6, good_sha.clone(), &WRONG_BOOT_SK);
-    let resp_wrong_key = call_unix(
-        &socks.operator,
-        &ControlRequest::StageUpgrade {
-            generation: wrong_key_meta.id,
-            version: wrong_key_meta.version,
-            artifact_sha256: wrong_key_meta.image_sha256,
-            security_version: wrong_key_meta.security_version,
-            signature_hex: wrong_key_meta.signature_hex,
-            artifact_path: good_art.display().to_string(),
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        resp_wrong_key,
-        ControlResponse::Error {
-            code: ErrorCode::BootError,
-            ..
-        }
-    ));
-
-    // 4. Security-version downgrade (genuinely signed with BOOT_SK, sv=4 < min_sv=5).
-    let downgrade_meta = signed_gen("gen-2", 2, 4, good_sha.clone(), &BOOT_SK);
-    let resp_downgrade = call_unix(
-        &socks.operator,
-        &ControlRequest::StageUpgrade {
-            generation: downgrade_meta.id,
-            version: downgrade_meta.version,
-            artifact_sha256: downgrade_meta.image_sha256,
-            security_version: downgrade_meta.security_version,
-            signature_hex: downgrade_meta.signature_hex,
-            artifact_path: good_art.display().to_string(),
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        resp_downgrade,
-        ControlResponse::Error {
-            code: ErrorCode::BootError,
-            ..
-        }
-    ));
-
-    // 5. Version non-monotonic (version=1 <= current_max_version=1).
-    let same_ver_meta = signed_gen("gen-dup", 1, 6, good_sha.clone(), &BOOT_SK);
-    let resp_same_ver = call_unix(
-        &socks.operator,
-        &ControlRequest::StageUpgrade {
-            generation: same_ver_meta.id,
-            version: same_ver_meta.version,
-            artifact_sha256: same_ver_meta.image_sha256,
-            security_version: same_ver_meta.security_version,
-            signature_hex: same_ver_meta.signature_hex,
-            artifact_path: good_art.display().to_string(),
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        resp_same_ver,
-        ControlResponse::Error {
-            code: ErrorCode::BootError,
-            ..
-        }
-    ));
-
-    // 6. Symlink artifact_path rejected.
-    let link_art = root.join("link-gen2.bin");
-    symlink(&good_art, &link_art).unwrap();
-    let resp_symlink = call_unix(
-        &socks.operator,
-        &ControlRequest::StageUpgrade {
-            generation: good_meta.id.clone(),
-            version: good_meta.version,
-            artifact_sha256: good_meta.image_sha256.clone(),
-            security_version: good_meta.security_version,
-            signature_hex: good_meta.signature_hex.clone(),
-            artifact_path: link_art.display().to_string(),
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        resp_symlink,
-        ControlResponse::Error {
-            code: ErrorCode::BootError,
-            ..
-        }
-    ));
-
-    // Confirm NONE of the 6 rejected upgrades overwrote slots/b/gen or staged boot_state.json!
-    assert_eq!(fs::read(&slot_b).unwrap(), sentinel);
-    match call_unix(&socks.operator, &ControlRequest::Status {}).unwrap() {
-        ControlResponse::Ok {
-            result: ControlResult::Status { boot: Some(b), .. },
-        } => {
-            assert_eq!(b.pending_slot, None);
-            assert!(b.gen_b.is_none());
-        }
-        other => panic!("unexpected status: {other:?}"),
-    }
-
-    // 7. Genuine signed upgrade now succeeds and atomically replaces slots/b/gen.
-    let resp_ok = call_unix(
-        &socks.operator,
-        &ControlRequest::StageUpgrade {
-            generation: good_meta.id,
-            version: good_meta.version,
-            artifact_sha256: good_meta.image_sha256,
-            security_version: good_meta.security_version,
-            signature_hex: good_meta.signature_hex,
-            artifact_path: good_art.display().to_string(),
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        resp_ok,
-        ControlResponse::Ok {
-            result: ControlResult::StageUpgrade { .. }
-        }
-    ));
-    assert_eq!(fs::read(&slot_b).unwrap(), good_bytes);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1724,18 +1417,7 @@ fn red_team_planner_forced_untrusted_propagated_taint_branch_ownership_and_rewin
     orphan_state
         .init_volume("legacy", VolumeMode::Branchable)
         .unwrap();
-    let orphan_boot = BootStore::new(orphan_dir.join("boot_state.json"));
-    orphan_boot
-        .init(Slot::A, signed_gen("gen-1", 1, 1, "a".repeat(64), &BOOT_SK))
-        .unwrap();
-    let orphan_server = ControlServer::with_config(
-        orphan_state,
-        orphan_boot,
-        orphan_dir.clone(),
-        verifying_key_from_signing_key(&BOOT_SK),
-        vec![current_euid()],
-        vec![current_euid()],
-    );
+    let orphan_server = ControlServer::new(orphan_state);
     assert_eq!(orphan_server.reconcile_policy().unwrap(), 1);
     match orphan_server.handle_request(ControlRequest::GetHostPolicy {}) {
         ControlResponse::Ok {
@@ -1816,17 +1498,9 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
     let root = temp_dir("planner-hardening");
     let state_root = root.join("state");
     let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
-    let boot = BootStore::new(state_root.join("boot_state.json"));
-    let server = ControlServer::with_config(
-        state,
-        boot,
-        state_root,
-        verifying_key_from_signing_key(&BOOT_SK),
-        vec![current_euid()],
-        vec![current_euid()],
-    )
-    .with_executor(Arc::new(TestExecutor))
-    .with_planner_limits(2, 10, Duration::from_secs(60));
+    let server = ControlServer::new(state)
+        .with_executor(Arc::new(TestExecutor))
+        .with_planner_limits(2, 10, Duration::from_secs(60));
 
     for (name, sens) in [
         ("priv", Sensitivity::Sensitive),
@@ -2267,42 +1941,10 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
 }
 
 #[test]
-fn host_only_disables_ab_boot_and_policy_denied_carries_spec_hash_and_reasons() {
-    let root = temp_dir("host-only-boot");
+fn policy_denied_carries_spec_hash_and_reasons_inline() {
+    let root = temp_dir("policy-denied-inline");
     let state = StateManager::open(&root, DirCopyDriver).unwrap();
-    let uid = current_euid();
-    let server = ControlServer::host_only(state, vec![uid], vec![uid]);
-
-    // Status omits boot in host-only mode.
-    match server.handle_request(ControlRequest::Status {}) {
-        ControlResponse::Ok {
-            result: ControlResult::Status { boot, .. },
-        } => assert!(boot.is_none()),
-        other => panic!("unexpected host-only Status: {other:?}"),
-    }
-
-    // StageUpgrade and ConfirmBoot fail closed with Unauthorized.
-    assert!(matches!(
-        server.handle_request(ControlRequest::ConfirmBoot { slot: Slot::B }),
-        ControlResponse::Error {
-            code: ErrorCode::Unauthorized,
-            ..
-        }
-    ));
-    assert!(matches!(
-        server.handle_request(ControlRequest::StageUpgrade {
-            generation: "gen-2".into(),
-            version: 2,
-            artifact_sha256: "b".repeat(64),
-            security_version: 2,
-            signature_hex: "0".repeat(128),
-            artifact_path: "/nonexistent".into(),
-        }),
-        ControlResponse::Error {
-            code: ErrorCode::Unauthorized,
-            ..
-        }
-    ));
+    let server = ControlServer::new(state);
 
     // Gatekeeper denial returns spec_hash and reasons inline (no follow-up CheckWorkspace needed).
     assert!(matches!(
@@ -2401,7 +2043,7 @@ fn run_workspace_hands_off_child_vmm_pid_and_cleans_up_on_panic() {
     let uid = current_euid();
 
     let state = StateManager::open(root.join("s1"), DirCopyDriver).unwrap();
-    let srv = ControlServer::host_only(state, vec![uid], vec![uid])
+    let srv = ControlServer::with_uids(state, vec![uid], vec![uid])
         .with_executor(Arc::new(PidHookExecutor));
     assert!(matches!(
         srv.handle_request(ControlRequest::InitVolume {
@@ -2435,7 +2077,7 @@ fn run_workspace_hands_off_child_vmm_pid_and_cleans_up_on_panic() {
     }
 
     let state2 = StateManager::open(root.join("s2"), DirCopyDriver).unwrap();
-    let srv2 = ControlServer::host_only(state2, vec![uid], vec![uid])
+    let srv2 = ControlServer::with_uids(state2, vec![uid], vec![uid])
         .with_executor(Arc::new(PanicExecutor));
     assert!(matches!(
         srv2.handle_request(ControlRequest::InitVolume {

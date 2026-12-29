@@ -8,9 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
-use alembic_ab_boot::{
-    BootStore, GenerationMeta, Slot, sha256_bytes, sign_generation, verifying_key_from_signing_key,
-};
 use alembic_control_api::{
     ClientRole, ControlServer, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
     current_euid, serve_unix_listener_for_role,
@@ -20,7 +17,6 @@ use alembicctl::{CliError, execute};
 use serde_json::Value;
 use state_btrfs::{DirCopyDriver, StateManager};
 
-const BOOT_SK: [u8; 32] = [0x17; 32];
 const OVERRIDE_SK: [u8; 32] = [0x53; 32];
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -28,7 +24,6 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 struct TestEnv {
     root: PathBuf,
     operator_sock: PathBuf,
-    state_root: PathBuf,
 }
 
 impl Drop for TestEnv {
@@ -48,34 +43,9 @@ fn spawn_live_server(label: &str, executor: Arc<dyn WorkspaceExecutor>) -> TestE
 
     let state_root = root.join("state");
     let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
-    let boot = BootStore::new(state_root.join("boot_state.json"));
-    let boot_vk = verifying_key_from_signing_key(&BOOT_SK);
-
-    let gen1 = sign_generation(
-        &GenerationMeta {
-            id: "gen-1".into(),
-            image_sha256: "a".repeat(64),
-            version: 1,
-            security_version: 2,
-            signature_hex: String::new(),
-        },
-        &BOOT_SK,
-    )
-    .unwrap();
-    boot.init(Slot::A, gen1).unwrap();
-
     let uid = current_euid();
-    let server = Arc::new(
-        ControlServer::with_config(
-            state,
-            boot,
-            state_root.clone(),
-            boot_vk,
-            vec![uid],
-            vec![uid],
-        )
-        .with_executor(executor),
-    );
+    let server =
+        Arc::new(ControlServer::with_uids(state, vec![uid], vec![uid]).with_executor(executor));
 
     let operator_sock = root.join("control.sock");
     let listener = UnixListener::bind(&operator_sock).unwrap();
@@ -86,7 +56,6 @@ fn spawn_live_server(label: &str, executor: Arc<dyn WorkspaceExecutor>) -> TestE
     TestEnv {
         root,
         operator_sock,
-        state_root,
     }
 }
 
@@ -181,12 +150,10 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
     let env = spawn_live_server("e2e-main", Arc::new(MockExecutor));
 
     let (out, _) = run_cli(&env.operator_sock, &["status"], "").unwrap();
-    assert!(out.contains("Boot: slot=a gen=gen-1 (v1, sv=2) min_sv=2"));
     assert!(out.contains("Volumes (0):"));
 
     let (json_out, _) = run_cli(&env.operator_sock, &["--json", "status"], "").unwrap();
     let status_val: Value = serde_json::from_str(&json_out).expect("valid status JSON");
-    assert_eq!(status_val["boot"]["active_slot"], "a");
     assert_eq!(status_val["volumes"].as_array().unwrap().len(), 0);
 
     let (init_out, _) = run_cli(
@@ -419,8 +386,8 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
 }
 
 #[test]
-fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_confirm() {
-    let env = spawn_live_server("e2e-override-update", Arc::new(MockExecutor));
+fn end_to_end_override_trust_key_sign_and_admitted_run() {
+    let env = spawn_live_server("e2e-override", Arc::new(MockExecutor));
 
     run_cli(
         &env.operator_sock,
@@ -541,58 +508,7 @@ fn end_to_end_override_trust_key_sign_and_admitted_run_plus_update_stage_and_con
     assert_eq!(admitted_val["tainted"], true);
     assert_eq!(admitted_val["diff"][0]["path"], "exfil.txt");
 
-    let gen2_art = env.root.join("gen2.bin");
-    let gen2_bytes = b"#!/bin/sh\necho alembic-gen-2\n";
-    fs::write(&gen2_art, gen2_bytes).unwrap();
-    let gen2_meta = sign_generation(
-        &GenerationMeta {
-            id: "gen-2".into(),
-            image_sha256: sha256_bytes(gen2_bytes),
-            version: 2,
-            security_version: 4,
-            signature_hex: String::new(),
-        },
-        &BOOT_SK,
-    )
-    .unwrap();
-
-    let (stage_json, _) = run_cli(
-        &env.operator_sock,
-        &[
-            "update",
-            "stage",
-            "--generation",
-            &gen2_meta.id,
-            "--version",
-            "2",
-            "--security-version",
-            "4",
-            "--signature-hex",
-            &gen2_meta.signature_hex,
-            "--artifact",
-            &gen2_art.display().to_string(),
-            "--json",
-        ],
-        "",
-    )
-    .unwrap();
-    let stage_val: Value = serde_json::from_str(&stage_json).expect("valid stage JSON");
-    assert_eq!(stage_val["boot"]["active_slot"], "a");
-    assert_eq!(stage_val["boot"]["pending_slot"], "b");
-    assert!(env.state_root.join("slots/b/gen").exists());
-
-    let (confirm_json, _) = run_cli(
-        &env.operator_sock,
-        &["update", "confirm", "--slot", "b", "--json"],
-        "",
-    )
-    .unwrap();
-    let confirm_val: Value = serde_json::from_str(&confirm_json).expect("valid confirm JSON");
-    assert_eq!(confirm_val["boot"]["active_slot"], "b");
-    assert_eq!(confirm_val["boot"]["min_security_version"], 4);
-
     let (final_status, _) = run_cli(&env.operator_sock, &["status"], "").unwrap();
-    assert!(final_status.contains("Boot: slot=b gen=gen-2 (v2, sv=4) min_sv=4"));
     assert!(final_status.contains(pubkey_hex));
 
     let hex_sk_path = env.root.join("operator-override.hex");
@@ -745,18 +661,9 @@ fn server_side_egress_fail_closed_and_cas_conflict_recovery() {
     fs::create_dir_all(&root).unwrap();
     let state_root = root.join("state");
     let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
-    let boot = BootStore::new(state_root.join("boot_state.json"));
     let op_sock = root.join("control.sock");
     let server = Arc::new(
-        ControlServer::with_config(
-            state,
-            boot,
-            state_root,
-            verifying_key_from_signing_key(&BOOT_SK),
-            vec![current_euid()],
-            vec![current_euid()],
-        )
-        .with_executor(Arc::new(RacingExecutor {
+        ControlServer::new(state).with_executor(Arc::new(RacingExecutor {
             sock: op_sock.clone(),
         })),
     );
@@ -831,10 +738,8 @@ fn run_forwards_repeated_secret_flags_and_rejects_empty() {
         })
         .unwrap();
     let op_sock = root.join("control.sock");
-    let server = Arc::new(
-        ControlServer::host_only(state, vec![current_euid()], vec![current_euid()])
-            .with_executor(Arc::new(CaptureSecretsExecutor)),
-    );
+    let server =
+        Arc::new(ControlServer::new(state).with_executor(Arc::new(CaptureSecretsExecutor)));
     let listener = UnixListener::bind(&op_sock).unwrap();
     thread::spawn(move || {
         let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);

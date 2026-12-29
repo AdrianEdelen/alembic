@@ -7,11 +7,9 @@ use std::fmt;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alembic_ab_boot::{BootState, Slot, sha256_file};
 use alembic_control_api::{
     ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, call_unix,
 };
@@ -105,16 +103,6 @@ pub enum Command {
     Discard {
         branch_id: String,
     },
-    UpdateStage {
-        generation: String,
-        version: u64,
-        security_version: u64,
-        signature_hex: String,
-        artifact: PathBuf,
-    },
-    UpdateConfirm {
-        slot: Slot,
-    },
     OverrideSign {
         spec_hash: String,
         egress: EgressClass,
@@ -153,8 +141,6 @@ pub fn usage_text() -> &'static str {
            [--override <grant.json>] [--rootfs <dir>] [--yes|--no] [--declassify] -- <cmd...>\n\
        rewind <volume> <snapshot>\n\
        discard <branch-id>\n\
-       update stage --generation <id> --version <v> --security-version <sv> --signature-hex <hex> --artifact <path>\n\
-       update confirm --slot a|b\n\
        override sign --spec-hash <sha256> --egress none|restricted:<policy>|unrestricted\n\
            --expires-in <secs> --reason <text> --principal <name> --signing-key-file <path> [--out <grant.json>]\n\
        override trust-key (--pubkey-hex <hex> | --signing-key-file <path>)\n"
@@ -311,7 +297,6 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, CliError> {
         "run" => parse_run_cmd(&rest[1..])?,
         "rewind" => parse_rewind_cmd(&rest[1..])?,
         "discard" => parse_discard_cmd(&rest[1..])?,
-        "update" => parse_update_cmd(&rest[1..])?,
         "override" => parse_override_cmd(&rest[1..])?,
         other => {
             return Err(CliError::Usage(format!(
@@ -526,90 +511,6 @@ fn parse_discard_cmd(args: &[String]) -> Result<Command, CliError> {
     })
 }
 
-fn parse_update_cmd(args: &[String]) -> Result<Command, CliError> {
-    if args.is_empty() {
-        return Err(CliError::Usage(
-            "update requires subcommand: 'stage' or 'confirm'".into(),
-        ));
-    }
-    match args[0].as_str() {
-        "stage" => {
-            let mut generation: Option<String> = None;
-            let mut version: Option<u64> = None;
-            let mut security_version: Option<u64> = None;
-            let mut signature_hex: Option<String> = None;
-            let mut artifact: Option<PathBuf> = None;
-            let mut i = 1;
-            while i < args.len() {
-                let a = args[i].as_str();
-                if a == "--generation" || a.starts_with("--generation=") {
-                    generation = Some(take_opt_value(args, &mut i, "--generation")?);
-                } else if a == "--version" || a.starts_with("--version=") {
-                    let raw = take_opt_value(args, &mut i, "--version")?;
-                    version =
-                        Some(raw.parse::<u64>().map_err(|e| {
-                            CliError::Usage(format!("invalid --version '{raw}': {e}"))
-                        })?);
-                } else if a == "--security-version" || a.starts_with("--security-version=") {
-                    let raw = take_opt_value(args, &mut i, "--security-version")?;
-                    security_version = Some(raw.parse::<u64>().map_err(|e| {
-                        CliError::Usage(format!("invalid --security-version '{raw}': {e}"))
-                    })?);
-                } else if a == "--signature-hex" || a.starts_with("--signature-hex=") {
-                    signature_hex = Some(take_opt_value(args, &mut i, "--signature-hex")?);
-                } else if a == "--artifact" || a.starts_with("--artifact=") {
-                    artifact = Some(PathBuf::from(take_opt_value(args, &mut i, "--artifact")?));
-                } else {
-                    return Err(CliError::Usage(format!(
-                        "unknown flag for update stage: {a}"
-                    )));
-                }
-            }
-            Ok(Command::UpdateStage {
-                generation: generation.ok_or_else(|| {
-                    CliError::Usage("update stage requires --generation <id>".into())
-                })?,
-                version: version
-                    .ok_or_else(|| CliError::Usage("update stage requires --version <v>".into()))?,
-                security_version: security_version.ok_or_else(|| {
-                    CliError::Usage("update stage requires --security-version <sv>".into())
-                })?,
-                signature_hex: signature_hex.ok_or_else(|| {
-                    CliError::Usage("update stage requires --signature-hex <hex>".into())
-                })?,
-                artifact: artifact.ok_or_else(|| {
-                    CliError::Usage("update stage requires --artifact <path>".into())
-                })?,
-            })
-        }
-        "confirm" => {
-            let mut slot: Option<Slot> = None;
-            let mut i = 1;
-            while i < args.len() {
-                let a = args[i].as_str();
-                if a == "--slot" || a.starts_with("--slot=") {
-                    let raw = take_opt_value(args, &mut i, "--slot")?;
-                    slot =
-                        Some(Slot::from_str(&raw).map_err(|e| {
-                            CliError::Usage(format!("invalid --slot '{raw}': {e}"))
-                        })?);
-                } else {
-                    return Err(CliError::Usage(format!(
-                        "unknown flag for update confirm: {a}"
-                    )));
-                }
-            }
-            Ok(Command::UpdateConfirm {
-                slot: slot
-                    .ok_or_else(|| CliError::Usage("update confirm requires --slot a|b".into()))?,
-            })
-        }
-        other => Err(CliError::Usage(format!(
-            "unknown update subcommand '{other}' (expected 'stage' or 'confirm')"
-        ))),
-    }
-}
-
 fn parse_override_cmd(args: &[String]) -> Result<Command, CliError> {
     if args.is_empty() {
         return Err(CliError::Usage(
@@ -795,18 +696,16 @@ struct StatusSnapshot {
     volumes: Vec<Volume>,
     snapshots: Vec<Snapshot>,
     branches: Vec<Branch>,
-    boot: Option<BootState>,
     policy: Option<HostPolicy>,
 }
 
 fn fetch_status_and_policy(socket: &Path) -> Result<StatusSnapshot, CliError> {
-    let (volumes, snapshots, branches, boot) = match send_rpc(socket, &ControlRequest::Status {})? {
+    let (volumes, snapshots, branches) = match send_rpc(socket, &ControlRequest::Status {})? {
         ControlResult::Status {
             volumes,
             snapshots,
             branches,
-            boot,
-        } => (volumes, snapshots, branches, boot.map(|b| *b)),
+        } => (volumes, snapshots, branches),
         other => {
             return Err(CliError::Io(format!(
                 "unexpected Status response: {other:?}"
@@ -832,7 +731,6 @@ fn fetch_status_and_policy(socket: &Path) -> Result<StatusSnapshot, CliError> {
         volumes,
         snapshots,
         branches,
-        boot,
         policy,
     })
 }
@@ -850,7 +748,6 @@ struct VolumeView {
 
 #[derive(Debug, Serialize)]
 struct StatusView {
-    boot: Option<BootState>,
     volumes: Vec<VolumeView>,
     branches: Vec<Branch>,
     trusted_override_pubkeys_hex: Vec<String>,
@@ -938,7 +835,6 @@ fn handle_status<W: Write>(global: &GlobalOpts, out: &mut W) -> Result<(), CliEr
         .unwrap_or_default();
 
     let view = StatusView {
-        boot: snap.boot,
         volumes: vol_views,
         branches: snap.branches,
         trusted_override_pubkeys_hex,
@@ -947,35 +843,6 @@ fn handle_status<W: Write>(global: &GlobalOpts, out: &mut W) -> Result<(), CliEr
 
     if global.json {
         return write_json(out, &view);
-    }
-
-    if let Some(b) = &view.boot {
-        let active_gen = b
-            .slot_gen(b.active_slot)
-            .map(|g| format!("{} (v{}, sv={})", g.id, g.version, g.security_version))
-            .unwrap_or_else(|| "<missing>".to_string());
-        writeln!(
-            out,
-            "Boot: slot={} gen={} min_sv={}",
-            b.active_slot, active_gen, b.min_security_version
-        )
-        .map_err(|e| CliError::Io(e.to_string()))?;
-        if let Some(pending) = b.pending_slot {
-            let pgen = b
-                .slot_gen(pending)
-                .map(|g| format!("{} (v{}, sv={})", g.id, g.version, g.security_version))
-                .unwrap_or_else(|| "<missing>".to_string());
-            writeln!(
-                out,
-                "  pending: slot={pending} gen={pgen} tries={}",
-                b.remaining_tries
-            )
-            .map_err(|e| CliError::Io(e.to_string()))?;
-        }
-        if let Some(failed) = b.last_rollback_from {
-            writeln!(out, "  last_rollback_from: slot={failed}")
-                .map_err(|e| CliError::Io(e.to_string()))?;
-        }
     }
 
     writeln!(out, "Volumes ({}):", view.volumes.len()).map_err(|e| CliError::Io(e.to_string()))?;
@@ -1550,98 +1417,6 @@ fn handle_rewind<W: Write>(
     .map_err(|e| CliError::Io(e.to_string()))
 }
 
-fn handle_update_stage<W: Write>(
-    global: &GlobalOpts,
-    out: &mut W,
-    generation: String,
-    version: u64,
-    security_version: u64,
-    signature_hex: String,
-    artifact: PathBuf,
-) -> Result<(), CliError> {
-    // Resolve relative paths against cwd without following leaf symlinks so the server
-    // still rejects symlink artifacts cleanly.
-    let artifact_path = if artifact.is_absolute() {
-        artifact
-    } else {
-        env::current_dir()
-            .map_err(|e| CliError::Io(format!("get current dir: {e}")))?
-            .join(artifact)
-    };
-    let artifact_sha256 = sha256_file(&artifact_path)
-        .map_err(|e| CliError::Io(format!("hash artifact {}: {e}", artifact_path.display())))?;
-
-    let boot = match send_rpc(
-        &global.socket,
-        &ControlRequest::StageUpgrade {
-            generation,
-            version,
-            artifact_sha256,
-            security_version,
-            signature_hex,
-            artifact_path: artifact_path.display().to_string(),
-        },
-    )? {
-        ControlResult::StageUpgrade { boot } => *boot,
-        other => {
-            return Err(CliError::Io(format!(
-                "unexpected StageUpgrade response: {other:?}"
-            )));
-        }
-    };
-
-    if global.json {
-        #[derive(Serialize)]
-        struct StageOut {
-            boot: BootState,
-        }
-        return write_json(out, &StageOut { boot });
-    }
-
-    let pending_slot = boot.pending_slot.map(|s| s.as_str()).unwrap_or("none");
-    let staged_id = boot
-        .pending_slot
-        .and_then(|s| boot.slot_gen(s))
-        .map(|g| g.id.as_str())
-        .unwrap_or("unknown");
-    writeln!(
-        out,
-        "Staged generation '{staged_id}' into slot {pending_slot} (active={}, tries={})",
-        boot.active_slot, boot.remaining_tries
-    )
-    .map_err(|e| CliError::Io(e.to_string()))
-}
-
-fn handle_update_confirm<W: Write>(
-    global: &GlobalOpts,
-    out: &mut W,
-    slot: Slot,
-) -> Result<(), CliError> {
-    let boot = match send_rpc(&global.socket, &ControlRequest::ConfirmBoot { slot })? {
-        ControlResult::ConfirmBoot { boot } => *boot,
-        other => {
-            return Err(CliError::Io(format!(
-                "unexpected ConfirmBoot response: {other:?}"
-            )));
-        }
-    };
-
-    if global.json {
-        #[derive(Serialize)]
-        struct ConfirmOut {
-            boot: BootState,
-        }
-        return write_json(out, &ConfirmOut { boot });
-    }
-
-    writeln!(
-        out,
-        "Confirmed boot slot {} (min_security_version={})",
-        boot.active_slot, boot.min_security_version
-    )
-    .map_err(|e| CliError::Io(e.to_string()))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn handle_override_sign<W: Write>(
     global: &GlobalOpts,
@@ -1831,22 +1606,6 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             handle_rewind(&parsed.global, stdout, volume, snapshot)
         }
         Command::Discard { branch_id } => handle_discard(&parsed.global, stdout, branch_id),
-        Command::UpdateStage {
-            generation,
-            version,
-            security_version,
-            signature_hex,
-            artifact,
-        } => handle_update_stage(
-            &parsed.global,
-            stdout,
-            generation,
-            version,
-            security_version,
-            signature_hex,
-            artifact,
-        ),
-        Command::UpdateConfirm { slot } => handle_update_confirm(&parsed.global, stdout, slot),
         Command::OverrideSign {
             spec_hash,
             egress,

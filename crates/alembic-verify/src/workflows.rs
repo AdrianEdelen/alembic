@@ -147,7 +147,7 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
 
     let uid = current_euid();
     let server = Arc::new(
-        ControlServer::host_only(state, vec![uid], vec![uid]).with_executor(Arc::new(executor)),
+        ControlServer::with_uids(state, vec![uid], vec![uid]).with_executor(Arc::new(executor)),
     );
     server.reconcile_policy()?;
 
