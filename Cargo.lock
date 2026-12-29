@@ -175,6 +175,7 @@ dependencies = [
  "alembic-egress-proxy",
  "alembic-gatekeeper",
  "alembic-ingress-proxy",
+ "alembic-mcp",
  "alembic-oci-fetcher",
  "alembic-secret-broker",
  "alembic-vmm",

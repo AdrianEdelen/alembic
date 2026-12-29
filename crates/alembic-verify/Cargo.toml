@@ -33,6 +33,7 @@ alembic-control-api = { path = "../control-api" }
 alembic-egress-proxy = { path = "../egress-proxy", features = ["test-hooks"] }
 alembic-gatekeeper = { path = "../gatekeeper" }
 alembic-ingress-proxy = { path = "../ingress-proxy" }
+alembic-mcp = { path = "../alembic-mcp" }
 alembic-oci-fetcher = { path = "../oci-fetcher", features = ["test-hooks"] }
 alembic-secret-broker = { path = "../secret-broker" }
 alembic-vmm = { path = "../vmm" }

@@ -587,3 +587,310 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
 
     Ok(())
 }
+
+/// Scenario 6 — End-to-end workstation workflow:
+/// host project import -> online Public HTTPS dep hydration -> offline agent task via
+/// `alembic-mcp` on `planner.sock` -> unified diff + planner taint proof -> operator diff,
+/// discard, tainted commit, and explicit declassified commit.
+pub fn run_workstation_dogfooding<D: CoWDriver + Send + 'static>(
+    root: &Path,
+    driver: D,
+    assets: &RuntimeAssets,
+) -> Result<(), String> {
+    if root.exists() {
+        let _ = fs::remove_dir_all(root);
+    }
+    fs::create_dir_all(root).map_err(|e| format!("create wf6 root: {e}"))?;
+
+    let (tls_port, ca_pem) = spawn_tls_api_server("api.allowed.test");
+    let state_root = root.join("state");
+    let state = StateManager::open(&state_root, driver).map_err(|e| e.to_string())?;
+
+    let mut executor = VmmWorkspaceExecutor::new(assets.clone(), root.join("runtime"));
+    executor.egress_policies.insert(
+        "api-fetch".into(),
+        EgressPolicy {
+            policy_id: "api-fetch".into(),
+            allowed_targets: vec![AllowedTarget {
+                host: "api.allowed.test".into(),
+                port: tls_port,
+                allow_connect: true,
+            }],
+        },
+    );
+    executor.extra_ca_pem = Some(ca_pem);
+    executor.dns_resolver = Some(Arc::new(|_h: &str, _p: u16| {
+        Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    }));
+    executor.allow_private_ips_for_test = true;
+
+    let uid = current_euid();
+    let server = Arc::new(
+        ControlServer::with_uids(state, vec![uid], vec![uid]).with_executor(Arc::new(executor)),
+    );
+    let op_sock = root.join("control.sock");
+    let pl_sock = root.join("planner.sock");
+    let op_listener = bind_role_socket(&op_sock, true).map_err(|e| e.to_string())?;
+    let pl_listener = bind_role_socket(&pl_sock, true).map_err(|e| e.to_string())?;
+
+    let op_srv = Arc::clone(&server);
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(op_listener, op_srv, ClientRole::Operator);
+    });
+    let pl_srv = Arc::clone(&server);
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(pl_listener, pl_srv, ClientRole::Planner);
+    });
+
+    // Host project directory imported into sensitive+trusted `ws-repo`.
+    let host_repo = root.join("host-repo");
+    fs::create_dir_all(&host_repo).map_err(|e| e.to_string())?;
+    fs::write(host_repo.join("app.py"), "def greet():\n    return 'old'\n")
+        .map_err(|e| e.to_string())?;
+    fs::write(host_repo.join("README.md"), "# Sample App\n").map_err(|e| e.to_string())?;
+
+    run_ctl(
+        &op_sock,
+        &[
+            "--json",
+            "volumes",
+            "init",
+            "ws-repo",
+            "--mode",
+            "branchable",
+            "--sensitivity",
+            "sensitive",
+            "--integrity",
+            "trusted",
+        ],
+    )?;
+    run_ctl(
+        &op_sock,
+        &[
+            "--json",
+            "volumes",
+            "import",
+            "ws-repo",
+            host_repo.to_str().unwrap(),
+        ],
+    )?;
+
+    // Phase 1: online Public dep hydration over local HTTPS through egress-proxy.
+    run_ctl(
+        &op_sock,
+        &[
+            "--json",
+            "volumes",
+            "init",
+            "ws-deps",
+            "--mode",
+            "branchable",
+            "--sensitivity",
+            "public",
+            "--integrity",
+            "untrusted",
+        ],
+    )?;
+    let dep_cmd = format!(
+        "set -e; \
+         RESP=$(/bin/busybox printf 'GET https://api.allowed.test:{tls_port}/dep HTTP/1.1\\r\\nHost: api.allowed.test:{tls_port}\\r\\nConnection: close\\r\\n\\r\\n' | /bin/busybox nc 127.0.0.1 3128); \
+         echo $RESP | /bin/busybox grep -q 'issue-42:fix-null-check'; \
+         echo 'issue-42:fix-null-check' > /var/lib/app/dep.txt"
+    );
+    let dep_run = run_ctl(
+        &op_sock,
+        &[
+            "--json",
+            "run",
+            "--volume",
+            "ws-deps",
+            "--egress",
+            "restricted:api-fetch",
+            "--yes",
+            "--",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            &dep_cmd,
+        ],
+    )?;
+    if dep_run["outcome"] != "committed" {
+        return Err(format!("wf6 dep hydrate did not commit: {dep_run}"));
+    }
+
+    // Phase 2: offline agent task via `alembic-mcp` on `planner.sock`.
+    let mcp_cmds = [
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "run_sandboxed",
+                "arguments": {
+                    "volume": "ws-repo",
+                    "branch_id": "wf6-agent",
+                    "egress": "none",
+                    "command": [
+                        "/bin/busybox", "sh", "-c",
+                        "sed -i 's/old/new/' /var/lib/app/app.py && echo patched-by-mcp"
+                    ]
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "diff_branch",
+                "arguments": { "branch_id": "wf6-agent" }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "run_sandboxed",
+                "arguments": {
+                    "volume": "ws-deps",
+                    "branch_id": "wf6-exfil",
+                    "egress": "restricted:api-fetch",
+                    "command": ["/bin/busybox", "echo", "should-fail"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "run_sandboxed",
+                "arguments": {
+                    "volume": "ws-repo",
+                    "branch_id": "wf6-throwaway",
+                    "egress": "none",
+                    "command": ["/bin/busybox", "sh", "-c", "echo trash > /var/lib/app/trash.txt"]
+                }
+            }
+        }),
+    ];
+    let mut mcp_in = String::new();
+    for c in &mcp_cmds {
+        mcp_in.push_str(&c.to_string());
+        mcp_in.push('\n');
+    }
+    let mut mcp_out = Vec::new();
+    alembic_mcp::serve_stdio(&pl_sock, Cursor::new(mcp_in), &mut mcp_out)
+        .map_err(|e| format!("wf6 alembic-mcp stdio error: {e}"))?;
+    let mcp_lines: Vec<Value> = String::from_utf8(mcp_out)
+        .map_err(|e| e.to_string())?
+        .lines()
+        .map(|l| serde_json::from_str(l).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    if mcp_lines.len() != 4 {
+        return Err(format!("wf6 expected 4 MCP responses, got {mcp_lines:?}"));
+    }
+    if mcp_lines[0]["result"]["isError"] != false
+        || mcp_lines[1]["result"]["isError"] != false
+        || !mcp_lines[1]["result"]["structuredContent"]["patch"]
+            .as_str()
+            .unwrap_or("")
+            .contains("+    return 'new'")
+    {
+        return Err(format!("wf6 MCP patch/diff failed: {:?}", &mcp_lines[0..2]));
+    }
+    if mcp_lines[2]["result"]["isError"] != true
+        || !mcp_lines[2]["result"]["structuredContent"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tainted")
+    {
+        return Err(format!(
+            "wf6 MCP planner session taint check failed: {}",
+            mcp_lines[2]
+        ));
+    }
+    if mcp_lines[3]["result"]["isError"] != false {
+        return Err(format!("wf6 MCP throwaway branch failed: {}", mcp_lines[3]));
+    }
+
+    // Phase 3: Operator inspects unified diff, discards throwaway branch, checks tainted commit,
+    // then re-labels trusted and verifies explicit declassify preserves Trusted integrity.
+    let op_diff = run_ctl(&op_sock, &["--json", "diff", "wf6-agent"])?;
+    if !op_diff["patch"]
+        .as_str()
+        .unwrap_or("")
+        .contains("-    return 'old'")
+    {
+        return Err(format!(
+            "wf6 operator diff missing expected hunk: {op_diff}"
+        ));
+    }
+    run_ctl(&op_sock, &["--json", "discard", "wf6-throwaway"])?;
+
+    match call_unix(
+        &op_sock,
+        &ControlRequest::CommitBranch {
+            volume: "ws-repo".into(),
+            branch_id: "wf6-agent".into(),
+            declassify: false,
+        },
+    )
+    .map_err(|e| e.to_string())?
+    {
+        ControlResponse::Ok {
+            result: ControlResult::CommitBranch { tainted: true, .. },
+        } => {}
+        other => return Err(format!("wf6 expected tainted commit, got {other:?}")),
+    }
+
+    let status_tainted = run_ctl(&op_sock, &["--json", "status"])?;
+    let repo_int_after_taint = status_tainted["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "ws-repo")
+        .unwrap()["integrity"]
+        .as_str()
+        .unwrap();
+    if repo_int_after_taint != "untrusted" {
+        return Err(format!(
+            "wf6 expected ws-repo untrusted after tainted commit, got {repo_int_after_taint}"
+        ));
+    }
+
+    // Operator restores Trusted label, runs an untrusted task, and commits with declassify=true.
+    run_ctl(
+        &op_sock,
+        &[
+            "--json",
+            "label",
+            "ws-repo",
+            "--sensitivity",
+            "sensitive",
+            "--integrity",
+            "trusted",
+        ],
+    )?;
+    let declass_run = run_ctl(
+        &op_sock,
+        &[
+            "--json",
+            "run",
+            "--volume",
+            "ws-repo",
+            "--yes",
+            "--declassify",
+            "--",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            "echo reviewed >> /var/lib/app/README.md",
+        ],
+    )?;
+    if declass_run["tainted"].as_bool() != Some(false)
+        || declass_run["declassified"].as_bool() != Some(true)
+    {
+        return Err(format!(
+            "wf6 expected clean declassified commit, got {declass_run}"
+        ));
+    }
+
+    println!(
+        "[PASS] Workflow 6 (dogfooding): host repo import -> online Public HTTPS dep hydrate -> offline alembic-mcp patch/diff + taint block -> operator diff/discard/tainted-commit/declassify."
+    );
+    Ok(())
+}
