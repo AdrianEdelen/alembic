@@ -155,7 +155,9 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
             .filter(|&b| b > 0)
     });
     state.set_branch_quota(quota_bytes);
-    let report = state.cleanup_uncommitted().map_err(|e| e.to_string())?;
+    let report = state
+        .cleanup_dead_uncommitted()
+        .map_err(|e| e.to_string())?;
     if !report.dropped_branches.is_empty()
         || !report.released_leases.is_empty()
         || !report.removed_orphans.is_empty()

@@ -1103,9 +1103,21 @@ impl<D: CoWDriver> StateManager<D> {
         self.persist()
     }
 
-    /// Boot-time recovery: drops leaked uncommitted branches, orphan dirs, and stale leases
+    /// Cold-boot recovery: drops all uncommitted branches, orphan dirs, and stale leases
     /// while leaving every volume's `HEAD` and retained conflict snapshots intact.
+    /// Matches `proofs/StateMachine.lean`'s `cleanupUncommitted` transition 1:1.
     pub fn cleanup_uncommitted(&mut self) -> Result<CleanupReport> {
+        self.cleanup_uncommitted_inner(false)
+    }
+
+    /// Restart-safe recovery for live hosts (`systemd Restart=on-failure`): identical to
+    /// [`cleanup_uncommitted`] except branches held by a live `attached_pid` (and their
+    /// volumes' leases) are preserved.
+    pub fn cleanup_dead_uncommitted(&mut self) -> Result<CleanupReport> {
+        self.cleanup_uncommitted_inner(true)
+    }
+
+    fn cleanup_uncommitted_inner(&mut self, preserve_live_pids: bool) -> Result<CleanupReport> {
         let _lock = CatalogLock::acquire(&self.root)?;
         self.reload()?;
 
@@ -1124,7 +1136,8 @@ impl<D: CoWDriver> StateManager<D> {
             std::collections::BTreeSet::new();
         let branches: Vec<Branch> = self.catalog.branches.values().cloned().collect();
         for branch in branches {
-            if let Some(pid) = branch.attached_pid
+            if preserve_live_pids
+                && let Some(pid) = branch.attached_pid
                 && is_pid_alive(pid)
             {
                 live_branches.insert(branch.id.clone());
@@ -1581,10 +1594,15 @@ mod tests {
         mgr.branch_rw("work", "work-s0", "live-br").unwrap();
         mgr.attach_branch("live-br", std::process::id()).unwrap();
 
-        // cleanup_uncommitted must NOT delete a branch held by a live PID.
-        let report = mgr.cleanup_uncommitted().unwrap();
+        // cleanup_dead_uncommitted must NOT delete a branch held by a live PID.
+        let report = mgr.cleanup_dead_uncommitted().unwrap();
         assert!(report.dropped_branches.is_empty());
         assert!(mgr.branch_path("live-br").exists());
+
+        // Cold-boot cleanup_uncommitted matches StateMachine.lean and drops all branches.
+        let cold_report = mgr.cleanup_uncommitted().unwrap();
+        assert_eq!(cold_report.dropped_branches, vec!["live-br"]);
+        assert!(!mgr.branch_path("live-br").exists());
 
         // Missing state.json with populated snapshots/ must fail closed instead of wiping data.
         fs::remove_file(root.join("state.json")).unwrap();
