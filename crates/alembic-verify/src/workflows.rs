@@ -122,6 +122,9 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
         },
     );
     executor.extra_ca_pem = Some(ca_pem);
+    executor
+        .allowed_rootfs
+        .insert("sqlite".into(), assets.sqlite_rootfs.clone());
     executor.dns_resolver = Some(Arc::new(|_h: &str, _p: u16| {
         Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
     }));
@@ -619,6 +622,9 @@ pub fn run_workstation_dogfooding<D: CoWDriver + Send + 'static>(
         },
     );
     executor.extra_ca_pem = Some(ca_pem);
+    executor
+        .allowed_rootfs
+        .insert("sqlite".into(), assets.sqlite_rootfs.clone());
     executor.dns_resolver = Some(Arc::new(|_h: &str, _p: u16| {
         Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
     }));
@@ -727,6 +733,7 @@ pub fn run_workstation_dogfooding<D: CoWDriver + Send + 'static>(
                 "arguments": {
                     "volume": "ws-repo",
                     "branch_id": "wf6-agent",
+                    "intent": "commit",
                     "egress": "none",
                     "command": [
                         "/bin/busybox", "sh", "-c",
@@ -761,6 +768,7 @@ pub fn run_workstation_dogfooding<D: CoWDriver + Send + 'static>(
                 "arguments": {
                     "volume": "ws-repo",
                     "branch_id": "wf6-throwaway",
+                    "intent": "commit",
                     "egress": "none",
                     "command": ["/bin/busybox", "sh", "-c", "echo trash > /var/lib/app/trash.txt"]
                 }

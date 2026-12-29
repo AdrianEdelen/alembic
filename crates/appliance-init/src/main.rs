@@ -370,6 +370,7 @@ fn spawn_alembicd(
             CONTROL_SOCK,
             "--planner-sock",
             PLANNER_SOCK,
+            "--dev-same-uid-planner",
         ])
         .envs(env_vars.iter().map(|(k, v)| (*k, v.as_str())))
         .spawn()

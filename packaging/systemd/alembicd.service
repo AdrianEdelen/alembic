@@ -6,19 +6,27 @@ ConditionPathExists=/dev/kvm
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/alembicd --root /var/lib/alembic --config /etc/alembic/alembicd.json
+ExecStart=/usr/bin/alembicd --root /var/lib/alembic --driver auto --config /etc/alembic/alembicd.json
 Group=alembic-planner
 SupplementaryGroups=kvm
 Delegate=yes
+DelegateControllers=cpu memory pids
 StateDirectory=alembic
 StateDirectoryMode=0700
 RuntimeDirectory=alembic
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0711
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL CAP_SYS_CHROOT
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/vhost-vsock rw
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_VSOCK
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+LockPersonality=yes
 PrivateTmp=yes
-ReadWritePaths=/var/lib/alembic /run/alembic /dev/shm
+ReadWritePaths=/var/lib/alembic /run/alembic
 Restart=on-failure
 RestartSec=2s
 KillMode=mixed
@@ -26,3 +34,4 @@ TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target
+

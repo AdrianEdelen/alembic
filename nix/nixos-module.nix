@@ -10,10 +10,15 @@ let
   jsonFormat = pkgs.formats.json { };
 
   rawConfig = {
-    planner_uid = cfg.plannerUid;
     cgroup_strict = cfg.cgroupStrict;
     egress_policies = cfg.egressPolicies;
     allowed_rootfs = cfg.allowedRootfs;
+  }
+  // lib.optionalAttrs (cfg.plannerUid != null) {
+    planner_uid = cfg.plannerUid;
+  }
+  // lib.optionalAttrs (cfg.plannerUid == null) {
+    planner_user = cfg.plannerUser;
   }
   // lib.optionalAttrs (cfg.branchQuotaBytes != null) {
     branch_quota_bytes = cfg.branchQuotaBytes;
@@ -75,9 +80,9 @@ in
     };
 
     plannerUid = lib.mkOption {
-      type = lib.types.int;
-      default = 984;
-      description = "Static numeric UID for the untrusted planner account.";
+      type = lib.types.nullOr lib.types.int;
+      default = null;
+      description = "Optional static numeric UID for the untrusted planner account (null lets NixOS allocate one).";
     };
 
     cgroupStrict = lib.mkOption {
@@ -146,9 +151,11 @@ in
     users.groups.${cfg.plannerGroup} = { };
     users.users.${cfg.plannerUser} = {
       isSystemUser = true;
-      uid = cfg.plannerUid;
       group = cfg.plannerGroup;
       description = "Alembic untrusted planner";
+    }
+    // lib.optionalAttrs (cfg.plannerUid != null) {
+      uid = cfg.plannerUid;
     };
 
     systemd.services.alembicd = {
@@ -162,23 +169,52 @@ in
         Group = cfg.plannerGroup;
         SupplementaryGroups = [ "kvm" ];
         Delegate = true;
-        StateDirectory = "alembic";
+        DelegateControllers = [
+          "cpu"
+          "memory"
+          "pids"
+        ];
         StateDirectoryMode = "0700";
         RuntimeDirectory = "alembic";
-        RuntimeDirectoryMode = "0750";
+        RuntimeDirectoryMode = "0711";
+        CapabilityBoundingSet = [
+          "CAP_SYS_ADMIN"
+          "CAP_CHOWN"
+          "CAP_DAC_OVERRIDE"
+          "CAP_FOWNER"
+          "CAP_SETUID"
+          "CAP_SETGID"
+          "CAP_KILL"
+          "CAP_SYS_CHROOT"
+        ];
+        DeviceAllow = [
+          "/dev/kvm rw"
+          "/dev/vhost-vsock rw"
+        ];
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_INET"
+          "AF_INET6"
+          "AF_VSOCK"
+        ];
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = "read-only";
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        LockPersonality = true;
         PrivateTmp = true;
         ReadWritePaths = [
           cfg.stateDir
           "/run/alembic"
-          "/dev/shm"
         ];
         Restart = "on-failure";
         RestartSec = "2s";
         KillMode = "mixed";
         TimeoutStopSec = 15;
+      }
+      // lib.optionalAttrs (lib.hasPrefix "/var/lib/" cfg.stateDir) {
+        StateDirectory = lib.removePrefix "/var/lib/" cfg.stateDir;
       };
     };
   };

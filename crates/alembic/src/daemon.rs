@@ -177,11 +177,33 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub planner_uid: Option<u32>,
     #[serde(default)]
+    pub planner_user: Option<String>,
+    #[serde(default)]
     pub branch_quota_bytes: Option<u64>,
     #[serde(default)]
     pub cgroup_strict: Option<bool>,
     #[serde(default)]
     pub assets: RuntimeAssetsConfig,
+}
+
+/// Resolve a Unix username to its numeric UID from `/etc/passwd` (pure safe Rust).
+pub fn resolve_planner_uid_from_passwd(user: &str) -> Result<u32, String> {
+    let content = fs::read_to_string("/etc/passwd")
+        .map_err(|e| format!("read /etc/passwd for planner_user '{user}': {e}"))?;
+    for line in content.lines() {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else { continue };
+        if name == user {
+            let _pw = fields.next();
+            let Some(uid_str) = fields.next() else {
+                return Err(format!("malformed /etc/passwd entry for '{user}'"));
+            };
+            return uid_str
+                .parse::<u32>()
+                .map_err(|e| format!("invalid UID '{uid_str}' for planner_user '{user}': {e}"));
+        }
+    }
+    Err(format!("planner_user '{user}' not found in /etc/passwd"))
 }
 
 impl DaemonConfig {
@@ -287,8 +309,8 @@ impl VmmWorkspaceExecutor {
                 return Ok(img.rootfs_dir);
             }
         }
-        if self.allowed_rootfs.is_empty() {
-            return Ok(req_path.to_path_buf());
+        if req_path == self.assets.workspace_rootfs {
+            return Ok(self.assets.workspace_rootfs.clone());
         }
         if self.allowed_rootfs.values().any(|v| v == req_path) {
             return Ok(req_path.to_path_buf());
@@ -321,6 +343,12 @@ impl VmmWorkspaceExecutor {
                     ));
                 }
                 let policy = if !req.egress_allow.is_empty() {
+                    if req.workspace.integrity == Integrity::Trusted {
+                        return Err(
+                            "inline egress_allow is forbidden for Trusted workspaces (declare a policy in alembicd.json)"
+                                .to_string(),
+                        );
+                    }
                     let mut allowed_targets = Vec::with_capacity(req.egress_allow.len());
                     for t in &req.egress_allow {
                         let host = normalize_domain_host(&t.host).ok_or_else(|| {
@@ -749,11 +777,22 @@ pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport
         }
         Ok(DriverKind::Dir) => DoctorCheck {
             name: "storage_driver".into(),
-            status: DoctorStatus::Warn,
-            detail: format!(
-                "dir fallback at {} (no Btrfs CoW or squota isolation)",
-                root.display()
-            ),
+            status: if cfg.branch_quota_bytes.is_some() {
+                DoctorStatus::Fail
+            } else {
+                DoctorStatus::Warn
+            },
+            detail: if cfg.branch_quota_bytes.is_some() {
+                format!(
+                    "dir fallback at {} cannot enforce configured branch_quota_bytes",
+                    root.display()
+                )
+            } else {
+                format!(
+                    "dir fallback at {} (no Btrfs CoW or squota isolation)",
+                    root.display()
+                )
+            },
         },
         Err(err) => DoctorCheck {
             name: "storage_driver".into(),
@@ -763,12 +802,50 @@ pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport
     };
     checks.push(storage_check);
 
-    // 7. secrets RAM root
+    // 7. workspace rootfs & /dev/vhost-vsock
+    let ws_ok = fs::metadata(&assets.workspace_rootfs).is_ok_and(|m| m.is_dir());
+    checks.push(DoctorCheck {
+        name: "workspace_rootfs".into(),
+        status: if ws_ok {
+            DoctorStatus::Ok
+        } else {
+            DoctorStatus::Warn
+        },
+        detail: format!(
+            "{} ({})",
+            assets.workspace_rootfs.display(),
+            if ws_ok { "present" } else { "missing" }
+        ),
+    });
+    let vsock_ok = Path::new("/dev/vhost-vsock").exists();
+    checks.push(DoctorCheck {
+        name: "vhost_vsock".into(),
+        status: if vsock_ok {
+            DoctorStatus::Ok
+        } else {
+            DoctorStatus::Warn
+        },
+        detail: if vsock_ok {
+            "/dev/vhost-vsock present".into()
+        } else {
+            "/dev/vhost-vsock missing (vsock egress/services unavailable)".into()
+        },
+    });
+
+    // 8. secrets RAM root (check existing parent if dir hasn't been created yet)
     let ram_root = cfg
         .secrets_ram_root
         .clone()
-        .unwrap_or_else(|| PathBuf::from("/dev/shm"));
-    let ram_ok = is_ram_backed_mount(&ram_root);
+        .unwrap_or_else(|| PathBuf::from("/run/alembic/secrets-ram"));
+    let ram_probe = if ram_root.exists() {
+        ram_root.as_path()
+    } else {
+        ram_root
+            .parent()
+            .filter(|p| p.exists())
+            .unwrap_or(Path::new("/run"))
+    };
+    let ram_ok = is_ram_backed_mount(ram_probe);
     checks.push(DoctorCheck {
         name: "secrets_ram_root".into(),
         status: if ram_ok {
@@ -786,6 +863,46 @@ pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport
             }
         ),
     });
+
+    if let (Some(vp), Some(kp)) = (&cfg.secrets_vault, &cfg.secrets_key_file) {
+        let kp_ok = fs::OpenOptions::new().read(true).open(kp).is_ok();
+        let vp_state = if vp.exists() {
+            "present"
+        } else {
+            "will initialize"
+        };
+        checks.push(DoctorCheck {
+            name: "secrets_vault".into(),
+            status: if kp_ok {
+                DoctorStatus::Ok
+            } else {
+                DoctorStatus::Fail
+            },
+            detail: format!("vault={} ({vp_state}), key_readable={kp_ok}", vp.display()),
+        });
+    }
+    if let Some(ca) = &cfg.extra_ca_cert {
+        let ca_ok = fs::read(ca)
+            .ok()
+            .is_some_and(|pem| build_tls_client_config(Some(&pem)).is_ok());
+        checks.push(DoctorCheck {
+            name: "extra_ca_cert".into(),
+            status: if ca_ok {
+                DoctorStatus::Ok
+            } else {
+                DoctorStatus::Fail
+            },
+            detail: format!(
+                "{} ({})",
+                ca.display(),
+                if ca_ok {
+                    "valid PEM"
+                } else {
+                    "invalid/unreadable"
+                }
+            ),
+        });
+    }
 
     let ok = checks.iter().all(|c| c.status != DoctorStatus::Fail);
     DoctorReport { ok, checks }
@@ -820,6 +937,8 @@ pub struct DaemonImageManager {
     pub cache: OciCacheStore,
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
     pub extra_egress_targets: Vec<AllowedTarget>,
+    pub extra_ca_pem: Option<Vec<u8>>,
+    pub branch_quota_bytes: Option<u64>,
     #[cfg(feature = "test-hooks")]
     pub allow_private_ips_for_test: bool,
 }
@@ -840,6 +959,8 @@ impl DaemonImageManager {
             cache,
             dns_resolver: None,
             extra_egress_targets: Vec::new(),
+            extra_ca_pem: None,
+            branch_quota_bytes: None,
             #[cfg(feature = "test-hooks")]
             allow_private_ips_for_test: false,
         }
@@ -852,6 +973,7 @@ impl DaemonImageManager {
         image_ref: &str,
     ) -> Result<PulledImageInfo, String> {
         let mut state = StateManager::open(&self.state_root, driver).map_err(|e| e.to_string())?;
+        state.set_branch_quota(self.branch_quota_bytes);
         let status = state.status().map_err(|e| e.to_string())?;
         if !status
             .volumes
@@ -891,6 +1013,7 @@ impl DaemonImageManager {
             #[cfg(feature = "test-hooks")]
             allow_private_ips_for_test: self.allow_private_ips_for_test,
             extra_egress_targets: self.extra_egress_targets.clone(),
+            extra_ca_pem: self.extra_ca_pem.clone(),
             ..FetcherBoxHost::default()
         };
         let runner = VmmFetcherRunner {
@@ -1106,9 +1229,11 @@ mod tests {
             exec.resolve_rootfs(None).unwrap(),
             PathBuf::from("/opt/default-ws")
         );
-        assert_eq!(
-            exec.resolve_rootfs(Some(Path::new("/tmp/custom"))).unwrap(),
-            PathBuf::from("/tmp/custom")
+        // Empty allowed_rootfs now fails closed on arbitrary host paths.
+        assert!(
+            exec.resolve_rootfs(Some(Path::new("/tmp/custom")))
+                .unwrap_err()
+                .contains("fail closed")
         );
 
         exec.allowed_rootfs

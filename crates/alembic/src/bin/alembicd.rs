@@ -13,7 +13,8 @@ use std::thread;
 use alembic::RuntimeAssets;
 use alembic::daemon::{
     DaemonConfig, DaemonImageManager, DaemonSecretManager, DriverKind, VmmWorkspaceExecutor,
-    bind_role_socket, detect_driver, format_doctor_report, run_doctor,
+    bind_role_socket, detect_driver, format_doctor_report, resolve_planner_uid_from_passwd,
+    run_doctor,
 };
 use alembic_control_api::{
     ClientRole, ControlServer, current_euid, install_shutdown_handler, serve_unix_listener_while,
@@ -21,13 +22,15 @@ use alembic_control_api::{
 use alembic_egress_proxy::build_tls_client_config;
 use alembic_gatekeeper::SecretSpec;
 use alembic_oci_fetcher::OciCacheStore;
-use alembic_secret_broker::{SecretVault, decode_key_bytes, is_ram_backed_mount};
+use alembic_secret_broker::{
+    SecretVault, decode_key_bytes, is_ram_backed_mount, sweep_stale_ram_dirs,
+};
 use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager};
 
 const DEFAULT_ROOT: &str = "/var/lib/alembic";
 const DEFAULT_OPERATOR_SOCK: &str = "/run/alembic/control.sock";
 const DEFAULT_PLANNER_SOCK: &str = "/run/alembic/planner.sock";
-const DEFAULT_SECRETS_RAM_ROOT: &str = "/dev/shm";
+const DEFAULT_SECRETS_RAM_ROOT: &str = "/run/alembic/secrets-ram";
 
 fn env_path(key: &str, default: &str) -> PathBuf {
     env::var_os(key)
@@ -41,6 +44,8 @@ struct DaemonOpts {
     operator_sock: PathBuf,
     planner_sock: PathBuf,
     planner_uid: Option<u32>,
+    planner_user: Option<String>,
+    dev_same_uid_planner: bool,
     extra_ca_cert: Option<PathBuf>,
     config_path: Option<PathBuf>,
     doctor: bool,
@@ -58,6 +63,8 @@ fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
         operator_sock: env_path("ALEMBIC_CONTROL_SOCK", DEFAULT_OPERATOR_SOCK),
         planner_sock: env_path("ALEMBIC_PLANNER_SOCK", DEFAULT_PLANNER_SOCK),
         planner_uid: None,
+        planner_user: None,
+        dev_same_uid_planner: false,
         extra_ca_cert: env::var_os("ALEMBIC_EXTRA_CA_CERT").map(PathBuf::from),
         config_path: env::var_os("ALEMBIC_CONFIG").map(PathBuf::from),
         doctor,
@@ -95,6 +102,14 @@ fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
                 );
                 i += 2;
             }
+            "--planner-user" if i + 1 < rest.len() => {
+                opts.planner_user = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--dev-same-uid-planner" => {
+                opts.dev_same_uid_planner = true;
+                i += 1;
+            }
             "--extra-ca-cert" if i + 1 < rest.len() => {
                 opts.extra_ca_cert = Some(PathBuf::from(&rest[i + 1]));
                 i += 2;
@@ -115,7 +130,8 @@ fn print_usage() {
          Usage:\n\
          \x20 alembicd [--root <dir>] [--driver auto|btrfs|dir] [--config <json>]\n\
          \x20          [--operator-sock <path>] [--planner-sock <path>]\n\
-         \x20          [--planner-uid <uid>] [--extra-ca-cert <pem>]\n\
+         \x20          [--planner-uid <uid> | --planner-user <name> | --dev-same-uid-planner]\n\
+         \x20          [--extra-ca-cert <pem>]\n\
          \x20 alembicd doctor [--root <dir>] [--driver auto|btrfs|dir] [--config <json>] [--json]"
     );
 }
@@ -164,7 +180,10 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         executor.egress_policies.insert(pol.policy_id.clone(), pol);
     }
     executor.allowed_rootfs = cfg.allowed_rootfs;
-    executor.cgroup_strict = cfg.cgroup_strict.unwrap_or(false);
+    executor.cgroup_strict = cfg.cgroup_strict.unwrap_or(true);
+
+    // Sweep stale per-run dirs left behind by a prior SIGKILL/crash.
+    let _ = sweep_stale_ram_dirs(&opts.root.join("runtime"), "run-");
 
     let mut secret_manager: Option<Arc<DaemonSecretManager>> = None;
     if let (Some(vault_path), Some(key_path)) = (&cfg.secrets_vault, &cfg.secrets_key_file) {
@@ -172,10 +191,30 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
             .secrets_ram_root
             .clone()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_SECRETS_RAM_ROOT));
+        if !ram_root.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&ram_root)
+                .map_err(|e| format!("create secrets_ram_root {}: {e}", ram_root.display()))?;
+        }
         if !is_ram_backed_mount(&ram_root) {
             return Err(format!(
                 "secrets_ram_root {} is not a verified tmpfs/ramfs mount",
                 ram_root.display()
+            ));
+        }
+        let swept = sweep_stale_ram_dirs(&ram_root, "alembic-sec-");
+        if swept > 0 {
+            eprintln!("alembicd: swept {swept} stale secret RAM dir(s) from prior crash");
+        }
+        let existing_policy = state.policy().map_err(|e| e.to_string())?;
+        if !vault_path.exists() && !existing_policy.secrets.is_empty() {
+            return Err(format!(
+                "secrets_vault {} is missing while host policy declares {} secret(s); refusing to clear policy",
+                vault_path.display(),
+                existing_policy.secrets.len()
             ));
         }
         let key_bytes = fs::read(key_path)
@@ -205,24 +244,44 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         executor.secret_vault = Some((shared_vault, ram_root));
     }
 
-    let extra_ca_cert = opts.extra_ca_cert.or(cfg.extra_ca_cert);
-    if let Some(ca_path) = &extra_ca_cert {
+    let extra_ca_pem = if let Some(ca_path) = &opts.extra_ca_cert.or(cfg.extra_ca_cert) {
         let pem = fs::read(ca_path)
             .map_err(|e| format!("read --extra-ca-cert {}: {e}", ca_path.display()))?;
         build_tls_client_config(Some(&pem))
             .map_err(|e| format!("invalid --extra-ca-cert {}: {e}", ca_path.display()))?;
-        executor.extra_ca_pem = Some(pem);
-    }
+        executor.extra_ca_pem = Some(pem.clone());
+        Some(pem)
+    } else {
+        None
+    };
 
-    let image_manager = Arc::new(DaemonImageManager::new(
+    let mut image_manager_inner = DaemonImageManager::new(
         opts.root.clone(),
         opts.root.join("runtime"),
         driver_kind,
         assets,
         oci_cache,
-    ));
+    );
+    image_manager_inner.branch_quota_bytes = quota_bytes;
+    image_manager_inner.extra_ca_pem = extra_ca_pem;
+    let image_manager = Arc::new(image_manager_inner);
+
     let op_uid = current_euid();
-    let planner_uid = opts.planner_uid.or(cfg.planner_uid).unwrap_or(op_uid);
+    let planner_uid = if let Some(uid) = opts.planner_uid.or(cfg.planner_uid) {
+        uid
+    } else if let Some(ref user) = opts.planner_user.or(cfg.planner_user) {
+        resolve_planner_uid_from_passwd(user)?
+    } else if opts.dev_same_uid_planner {
+        eprintln!(
+            "alembicd: warning: --dev-same-uid-planner active; planner.sock shares operator UID {op_uid}"
+        );
+        op_uid
+    } else {
+        return Err(
+            "planner identity required: pass --planner-uid <uid>, --planner-user <name>, set planner_uid/planner_user in config, or pass --dev-same-uid-planner for local dev"
+                .into(),
+        );
+    };
     let mut ctl = ControlServer::with_uids(state, vec![op_uid], vec![planner_uid])
         .with_executor(Arc::new(executor))
         .with_image_manager(image_manager);

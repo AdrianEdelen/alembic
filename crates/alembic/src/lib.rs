@@ -518,9 +518,10 @@ fn map_branch_intent(intent: MountIntent) -> Result<BranchIntent> {
 }
 
 pub fn current_epoch_s() -> u64 {
+    // Fail closed on clock read errors so expired OverrideGrants are never treated as valid.
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or(u64::MAX, |d| d.as_secs())
 }
 
 fn volume_modes_match(gate: GateVolumeMode, live: StateVolumeMode) -> bool {
