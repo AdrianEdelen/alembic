@@ -706,6 +706,24 @@ impl<D: CoWDriver> StateManager<D> {
         self.seal_ro_locked(branch_id, new_snap_id)
     }
 
+    /// Seals `branch_id` into an immutable, retained RO snapshot (`new_snap_id`) and removes the
+    /// branch record without advancing the volume's `HEAD` (used for content-addressed RO caches
+    /// so multiple independent layer chains survive `cleanup_uncommitted` without CAS collisions).
+    pub fn seal_branch_retained(&mut self, branch_id: &str, new_snap_id: &str) -> Result<PathBuf> {
+        validate_id(branch_id)?;
+        validate_id(new_snap_id)?;
+        let _lock = CatalogLock::acquire(&self.root)?;
+        self.reload()?;
+        let dst = self.seal_ro_locked(branch_id, new_snap_id)?;
+        if let Some(snap) = self.catalog.snapshots.get_mut(new_snap_id) {
+            snap.retained_conflict = true;
+            snap.tainted = true;
+        }
+        self.catalog.branches.remove(branch_id);
+        self.persist()?;
+        Ok(dst)
+    }
+
     fn seal_ro_locked(&mut self, branch_id: &str, new_snap_id: &str) -> Result<PathBuf> {
         let branch = self.branch(branch_id)?.clone();
         if let Some(pid) = branch.attached_pid {

@@ -8,7 +8,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use alembic_egress_proxy::build_tls_client_config;
@@ -26,10 +27,21 @@ const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(not(target_arch = "aarch64"))]
 const O_NOFOLLOW: i32 = 0o400000;
 
-const ACCEPT_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+const ACCEPT_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_META_BODY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const BLOCKED_ENV_KEYS: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_DEBUG",
+    "GCONV_PATH",
+    "IFS",
+    "BASH_ENV",
+    "ENV",
+];
+const PROXY_ENV_KEYS: &[&str] = &["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"];
 
 const GUEST_MOUNTPOINTS: &[&str] = &[
     "proc",
@@ -68,13 +80,13 @@ impl ImageRef {
             )));
         }
 
-        let (explicit_https, without_scheme, default_port) =
+        let (explicit_https, explicit_http, without_scheme, default_port) =
             if let Some(after) = trimmed.strip_prefix("https://") {
-                (true, after, 443u16)
+                (true, false, after, 443u16)
             } else if let Some(after) = trimmed.strip_prefix("http://") {
-                (false, after, 80u16)
+                (false, true, after, 80u16)
             } else {
-                (false, trimmed, 80u16)
+                (false, false, trimmed, 443u16)
             };
 
         let Some((registry_part, repo_and_ref)) = without_scheme.split_once('/') else {
@@ -84,7 +96,7 @@ impl ImageRef {
         };
 
         let (registry_host, registry_port) = parse_host_port(registry_part, default_port)?;
-        let use_https = explicit_https || registry_port == 443;
+        let use_https = explicit_https || (!explicit_http && registry_port == 443);
         if registry_host.is_empty() {
             return Err(OciError::InvalidRef(format!(
                 "empty registry host in image ref {raw:?}"
@@ -166,6 +178,26 @@ pub struct OciManifest {
     pub layers: Vec<OciDescriptor>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OciPlatform {
+    #[serde(default)]
+    os: String,
+    #[serde(default)]
+    architecture: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OciIndexEntry {
+    digest: String,
+    #[serde(default)]
+    platform: Option<OciPlatform>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OciIndex {
+    manifests: Vec<OciIndexEntry>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OciContainerConfig {
     #[serde(
@@ -217,6 +249,12 @@ pub struct FetchOptions {
     pub argv_override: Option<Vec<String>>,
     /// Optional additional trusted CA bundle (PEM) for deterministic offline HTTPS tests.
     pub extra_ca_pem: Option<Vec<u8>>,
+    /// Fetch and verify manifest + config only, writing `<out_dir>/resolved-manifest.json`.
+    pub resolve_only: bool,
+    /// First layer index (inclusive) to unpack. When `> 0`, `<out_dir>/rootfs` must already exist.
+    pub layer_start: usize,
+    /// Optional exclusive end layer index (defaults to all layers).
+    pub layer_end: Option<usize>,
     pub timeout: Duration,
     pub limits: TarLimits,
 }
@@ -228,6 +266,9 @@ impl Default for FetchOptions {
             allow_direct: false,
             argv_override: None,
             extra_ca_pem: None,
+            resolve_only: false,
+            layer_start: 0,
+            layer_end: None,
             timeout: DEFAULT_HTTP_TIMEOUT,
             limits: TarLimits::default(),
         }
@@ -283,20 +324,26 @@ pub fn fetch_oci_image(
     let image_ref = ImageRef::parse(image_ref_str)?;
     let transport = HttpTransport::from_options(&image_ref, options)?;
 
-    // 1. Fetch and parse OCI image manifest.
+    // 1. Fetch and parse OCI image manifest (resolving multi-arch index/manifest-list if returned).
     let manifest_path = format!("/v2/{}/manifests/{}", image_ref.repo, image_ref.reference);
-    let manifest_bytes =
+    let raw_manifest_bytes =
         transport.get(&manifest_path, Some(ACCEPT_MANIFEST), MAX_META_BODY_BYTES)?;
-    let manifest_sha256 = sha256_bytes(&manifest_bytes);
+    let raw_manifest_sha256 = sha256_bytes(&raw_manifest_bytes);
     if let Some(expected_digest) = image_ref.reference.strip_prefix("sha256:")
-        && manifest_sha256 != expected_digest
+        && raw_manifest_sha256 != expected_digest
     {
         return Err(OciError::DigestMismatch {
             artifact: format!("manifest {}", image_ref.raw),
             expected: format!("sha256:{expected_digest}"),
-            actual: format!("sha256:{manifest_sha256}"),
+            actual: format!("sha256:{raw_manifest_sha256}"),
         });
     }
+    let (manifest_bytes, manifest_sha256) = resolve_single_manifest(
+        &transport,
+        &image_ref.repo,
+        raw_manifest_bytes,
+        raw_manifest_sha256,
+    )?;
     let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)?;
     if manifest.layers.is_empty() {
         return Err(OciError::InvalidConfig(
@@ -313,36 +360,91 @@ pub fn fetch_oci_image(
 
     let container_cfg = image_config.config.unwrap_or_default();
     let argv = resolve_oci_argv(&container_cfg, options.argv_override.as_deref())?;
-    let env = container_cfg.env.unwrap_or_default();
+    let env = sanitize_oci_env(container_cfg.env.unwrap_or_default())?;
     let working_dir = container_cfg.working_dir.filter(|w| !w.trim().is_empty());
+    if let Some(wd) = working_dir.as_deref() {
+        validate_oci_working_dir(wd)?;
+    }
 
-    // 3. Prepare clean `<out_dir>/rootfs` directory (wipe stale files from any prior fetch).
+    let all_layer_digests: Vec<String> = manifest
+        .layers
+        .iter()
+        .map(|l| validate_digest_format(&l.digest).map(str::to_string))
+        .collect::<Result<Vec<_>, _>>()?;
+
     fs::create_dir_all(out_dir)?;
     let rootfs_dir = out_dir.join("rootfs");
-    match fs::symlink_metadata(&rootfs_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(OciError::Tar(format!(
-                    "output rootfs path {} is not a real directory",
-                    rootfs_dir.display()
-                )));
-            }
-            fs::remove_dir_all(&rootfs_dir)?;
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(OciError::Io(e)),
+
+    if options.resolve_only {
+        let meta = OciImageMeta {
+            image_ref: image_ref.raw,
+            manifest_sha256,
+            config_digest: config_digest.to_string(),
+            layer_digests: all_layer_digests,
+            argv,
+            env,
+            working_dir,
+        };
+        let meta_path = out_dir.join("resolved-manifest.json");
+        let mut meta_json = serde_json::to_vec_pretty(&meta)?;
+        meta_json.push(b'\n');
+        write_regular_file_no_follow(&meta_path, &meta_json, 0o644)?;
+        return Ok(FetchResult {
+            rootfs_dir,
+            meta_path,
+            meta,
+            stats: UnpackStats::default(),
+        });
     }
-    fs::create_dir(&rootfs_dir)?;
 
-    // 4. Fetch, verify SHA-256, and safely unpack each layer in order.
+    let total_layers = manifest.layers.len();
+    let layer_start = options.layer_start;
+    let layer_end = options.layer_end.unwrap_or(total_layers).min(total_layers);
+    if layer_start > layer_end || layer_start >= total_layers {
+        return Err(OciError::InvalidConfig(format!(
+            "invalid layer range {layer_start}..{layer_end} for {total_layers} layers"
+        )));
+    }
+
+    // 3. Prepare `<out_dir>/rootfs` directory (wipe stale files only when starting at layer 0).
+    if layer_start == 0 {
+        match fs::symlink_metadata(&rootfs_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(OciError::Tar(format!(
+                        "output rootfs path {} is not a real directory",
+                        rootfs_dir.display()
+                    )));
+                }
+                fs::remove_dir_all(&rootfs_dir)?;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(OciError::Io(e)),
+        }
+        fs::create_dir(&rootfs_dir)?;
+    } else {
+        let meta = fs::symlink_metadata(&rootfs_dir).map_err(|e| {
+            OciError::InvalidConfig(format!(
+                "layer_start={layer_start} requires existing rootfs dir {}: {e}",
+                rootfs_dir.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(OciError::Tar(format!(
+                "existing rootfs path {} is not a real directory",
+                rootfs_dir.display()
+            )));
+        }
+    }
+
+    // 4. Fetch, verify SHA-256, and safely unpack each requested layer in order.
     let mut cumulative_stats = UnpackStats::default();
-    let mut layer_digests = Vec::with_capacity(manifest.layers.len());
-
-    for (idx, layer) in manifest.layers.iter().enumerate() {
+    for (idx, layer) in manifest.layers[layer_start..layer_end].iter().enumerate() {
+        let abs_idx = layer_start + idx;
         let digest = validate_digest_format(&layer.digest)?;
         let blob_path = format!("/v2/{}/blobs/{digest}", image_ref.repo);
         let blob_bytes = transport.get(&blob_path, None, options.limits.max_bytes)?;
-        verify_sha256_digest(&format!("layer[{idx}]"), digest, &blob_bytes)?;
+        verify_sha256_digest(&format!("layer[{abs_idx}]"), digest, &blob_bytes)?;
 
         let remaining_files = options
             .limits
@@ -368,22 +470,23 @@ pub fn fetch_oci_image(
             unpack_oci_tar_with_limits(io::Cursor::new(&blob_bytes), &rootfs_dir, layer_limits)?
         };
         cumulative_stats.merge(&layer_stats);
-        layer_digests.push(digest.to_string());
     }
 
-    // 5. Prepare unpacked rootfs for `alembic-guest-shim` (zero modifications to app binaries).
-    prepare_guest_shim_rootfs(&rootfs_dir, &argv)?;
-
-    // 6. Write `<out_dir>/oci-meta.json`.
+    // 5. Prepare unpacked rootfs for `alembic-guest-shim` on the final layer.
     let meta = OciImageMeta {
         image_ref: image_ref.raw,
         manifest_sha256,
         config_digest: config_digest.to_string(),
-        layer_digests,
+        layer_digests: all_layer_digests,
         argv,
         env,
         working_dir,
     };
+    if layer_end >= total_layers {
+        prepare_guest_shim_rootfs(&rootfs_dir, &meta)?;
+    }
+
+    // 6. Write `<out_dir>/oci-meta.json`.
     let meta_path = out_dir.join("oci-meta.json");
     let mut meta_json = serde_json::to_vec_pretty(&meta)?;
     meta_json.push(b'\n');
@@ -466,18 +569,129 @@ fn resolve_oci_argv(
     Ok(argv)
 }
 
-fn prepare_guest_shim_rootfs(rootfs_dir: &Path, argv: &[String]) -> Result<(), OciError> {
+fn target_oci_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+fn resolve_single_manifest(
+    transport: &HttpTransport,
+    repo: &str,
+    raw_bytes: Vec<u8>,
+    raw_sha256: String,
+) -> Result<(Vec<u8>, String), OciError> {
+    let val: serde_json::Value = serde_json::from_slice(&raw_bytes)?;
+    if val.get("manifests").is_none() {
+        return Ok((raw_bytes, raw_sha256));
+    }
+    let index: OciIndex = serde_json::from_value(val)?;
+    let want_arch = target_oci_arch();
+    let entry = index
+        .manifests
+        .iter()
+        .find(|m| {
+            m.platform
+                .as_ref()
+                .is_some_and(|p| p.os == "linux" && p.architecture == want_arch)
+        })
+        .ok_or_else(|| {
+            OciError::InvalidConfig(format!("OCI image index has no linux/{want_arch} manifest"))
+        })?;
+    let digest = validate_digest_format(&entry.digest)?;
+    let path = format!("/v2/{repo}/manifests/{digest}");
+    let child_bytes = transport.get(&path, Some(ACCEPT_MANIFEST), MAX_META_BODY_BYTES)?;
+    verify_sha256_digest("selected platform manifest", digest, &child_bytes)?;
+    let child_sha256 = sha256_bytes(&child_bytes);
+    Ok((child_bytes, child_sha256))
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn sanitize_oci_env(entries: Vec<String>) -> Result<Vec<String>, OciError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.contains(['\0', '\r', '\n']) {
+            return Err(OciError::InvalidConfig(format!(
+                "OCI env entry contains control characters: {entry:?}"
+            )));
+        }
+        let Some((key, _)) = entry.split_once('=') else {
+            return Err(OciError::InvalidConfig(format!(
+                "OCI env entry missing '=': {entry:?}"
+            )));
+        };
+        if !is_valid_env_key(key) {
+            return Err(OciError::InvalidConfig(format!(
+                "invalid OCI env key {key:?}"
+            )));
+        }
+        if BLOCKED_ENV_KEYS.contains(&key) {
+            return Err(OciError::InvalidConfig(format!(
+                "blocked dangerous OCI env key {key:?}"
+            )));
+        }
+        if PROXY_ENV_KEYS.contains(&key) {
+            continue;
+        }
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+fn validate_oci_working_dir(wd: &str) -> Result<(), OciError> {
+    if wd.is_empty()
+        || !wd.starts_with('/')
+        || wd.bytes().any(|b| b == 0 || b.is_ascii_control())
+        || Path::new(wd)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(OciError::InvalidConfig(format!(
+            "invalid OCI WorkingDir {wd:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct GuestShimOciMeta<'a> {
+    argv: &'a [String],
+    env: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_dir: Option<&'a str>,
+}
+
+fn prepare_guest_shim_rootfs(rootfs_dir: &Path, meta: &OciImageMeta) -> Result<(), OciError> {
     for rel in GUEST_MOUNTPOINTS {
         ensure_safe_dir_chain(rootfs_dir, rel)?;
     }
 
     let mut argv_content = String::new();
-    for arg in argv {
+    for arg in &meta.argv {
         argv_content.push_str(arg);
         argv_content.push('\n');
     }
     let etc_alembic = ensure_safe_dir_chain(rootfs_dir, "etc/alembic")?;
     write_regular_file_no_follow(&etc_alembic.join("argv"), argv_content.as_bytes(), 0o644)?;
+
+    let shim_meta = GuestShimOciMeta {
+        argv: &meta.argv,
+        env: &meta.env,
+        working_dir: meta.working_dir.as_deref(),
+    };
+    let mut shim_json = serde_json::to_vec_pretty(&shim_meta)?;
+    shim_json.push(b'\n');
+    write_regular_file_no_follow(&etc_alembic.join("oci-meta.json"), &shim_json, 0o644)?;
 
     let etc_dir = ensure_safe_dir_chain(rootfs_dir, "etc")?;
     let passwd_path = etc_dir.join("passwd");
@@ -553,52 +767,55 @@ fn unpack_gzip_tar_layer(
 
 // --- Audited HTTP/1.1 + HTTPS Transport (`httparse` + `http` + `rustls`) ---
 
+struct RequestTarget {
+    host: String,
+    port: u16,
+    use_https: bool,
+    path: String,
+}
+
+impl RequestTarget {
+    fn authority(&self) -> String {
+        let default_port = if self.use_https { 443 } else { 80 };
+        if self.port == default_port {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
 struct HttpTransport {
-    connect_host: String,
-    connect_port: u16,
+    proxy: Option<(String, u16)>,
     target_host: String,
     target_port: u16,
-    target_authority: String,
-    use_proxy_form: bool,
     use_https: bool,
     extra_ca_pem: Option<Vec<u8>>,
     timeout: Duration,
+    bearer_token: Mutex<Option<String>>,
 }
 
 impl HttpTransport {
     fn from_options(image_ref: &ImageRef, options: &FetchOptions) -> Result<Self, OciError> {
-        let target_authority = image_ref.authority();
-        if let Some(proxy_raw) = &options.proxy_url {
-            let (proxy_host, proxy_port) = parse_proxy_url(proxy_raw)?;
-            Ok(Self {
-                connect_host: proxy_host,
-                connect_port: proxy_port,
-                target_host: image_ref.registry_host.clone(),
-                target_port: image_ref.registry_port,
-                target_authority,
-                use_proxy_form: true,
-                use_https: image_ref.use_https,
-                extra_ca_pem: options.extra_ca_pem.clone(),
-                timeout: options.timeout,
-            })
+        let proxy = if let Some(proxy_raw) = &options.proxy_url {
+            Some(parse_proxy_url(proxy_raw)?)
         } else if options.allow_direct {
-            Ok(Self {
-                connect_host: image_ref.registry_host.clone(),
-                connect_port: image_ref.registry_port,
-                target_host: image_ref.registry_host.clone(),
-                target_port: image_ref.registry_port,
-                target_authority,
-                use_proxy_form: false,
-                use_https: image_ref.use_https,
-                extra_ca_pem: options.extra_ca_pem.clone(),
-                timeout: options.timeout,
-            })
+            None
         } else {
-            Err(OciError::InvalidConfig(
+            return Err(OciError::InvalidConfig(
                 "HTTP_PROXY is not set and direct registry access is disabled (fail closed)"
                     .to_string(),
-            ))
-        }
+            ));
+        };
+        Ok(Self {
+            proxy,
+            target_host: image_ref.registry_host.clone(),
+            target_port: image_ref.registry_port,
+            use_https: image_ref.use_https,
+            extra_ca_pem: options.extra_ca_pem.clone(),
+            timeout: options.timeout,
+            bearer_token: Mutex::new(None),
+        })
     }
 
     fn get(
@@ -607,47 +824,180 @@ impl HttpTransport {
         accept: Option<&str>,
         max_body_bytes: u64,
     ) -> Result<Vec<u8>, OciError> {
-        let mut stream = TcpStream::connect((self.connect_host.as_str(), self.connect_port))
-            .map_err(|e| OciError::Http {
+        let initial = RequestTarget {
+            host: self.target_host.clone(),
+            port: self.target_port,
+            use_https: self.use_https,
+            path: path.to_string(),
+        };
+        let token = self.bearer_token.lock().ok().and_then(|g| g.clone());
+        match self.get_with_redirects(initial, accept, token.as_deref(), max_body_bytes) {
+            Ok(body) => Ok(body),
+            Err(HttpFetchErr::Challenge(www_auth)) => {
+                let fetched_token = self.fetch_bearer_token(&www_auth)?;
+                if let Ok(mut g) = self.bearer_token.lock() {
+                    *g = Some(fetched_token.clone());
+                }
+                let retry = RequestTarget {
+                    host: self.target_host.clone(),
+                    port: self.target_port,
+                    use_https: self.use_https,
+                    path: path.to_string(),
+                };
+                self.get_with_redirects(retry, accept, Some(&fetched_token), max_body_bytes)
+                    .map_err(HttpFetchErr::into_oci_err)
+            }
+            Err(other) => Err(other.into_oci_err()),
+        }
+    }
+
+    fn fetch_bearer_token(&self, www_auth: &str) -> Result<String, OciError> {
+        let (realm, service, scope) = parse_bearer_challenge(www_auth)?;
+        let mut target = parse_absolute_url(&realm)?;
+        let mut query_parts = Vec::new();
+        if let Some(svc) = service {
+            query_parts.push(format!("service={}", percent_encode_query(&svc)));
+        }
+        if let Some(sc) = scope {
+            query_parts.push(format!("scope={}", percent_encode_query(&sc)));
+        }
+        if !query_parts.is_empty() {
+            let sep = if target.path.contains('?') { '&' } else { '?' };
+            target.path.push(sep);
+            target.path.push_str(&query_parts.join("&"));
+        }
+        let body = self
+            .get_with_redirects(target, Some("application/json"), None, MAX_META_BODY_BYTES)
+            .map_err(HttpFetchErr::into_oci_err)?;
+        let val: serde_json::Value = serde_json::from_slice(&body)?;
+        val.get("token")
+            .or_else(|| val.get("access_token"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && !s.bytes().any(|b| b.is_ascii_control()))
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| OciError::Http {
+                status: 401,
+                message: "Bearer token response missing valid token".to_string(),
+            })
+    }
+
+    fn get_with_redirects(
+        &self,
+        mut target: RequestTarget,
+        accept: Option<&str>,
+        bearer: Option<&str>,
+        max_body_bytes: u64,
+    ) -> Result<Vec<u8>, HttpFetchErr> {
+        let mut auth = bearer.map(ToOwned::to_owned);
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            let outcome = self.send_once(&target, accept, auth.as_deref(), max_body_bytes)?;
+            match outcome {
+                SingleResp::Ok(body) => return Ok(body),
+                SingleResp::Redirect(loc) => {
+                    if hop == MAX_REDIRECT_HOPS {
+                        return Err(HttpFetchErr::Other(OciError::Http {
+                            status: 302,
+                            message: format!("exceeded {MAX_REDIRECT_HOPS} redirects"),
+                        }));
+                    }
+                    let next = resolve_redirect(&target, &loc).map_err(HttpFetchErr::Other)?;
+                    if next.host != target.host || next.port != target.port {
+                        auth = None;
+                    }
+                    target = next;
+                }
+                SingleResp::Unauthorized(www_auth) => {
+                    return if auth.is_none()
+                        && let Some(chal) = www_auth
+                        && chal.to_ascii_lowercase().starts_with("bearer ")
+                    {
+                        Err(HttpFetchErr::Challenge(chal))
+                    } else {
+                        Err(HttpFetchErr::Other(OciError::Http {
+                            status: 401,
+                            message: "401 Unauthorized".to_string(),
+                        }))
+                    };
+                }
+            }
+        }
+        Err(HttpFetchErr::Other(OciError::Http {
+            status: 302,
+            message: "redirect loop".to_string(),
+        }))
+    }
+
+    fn send_once(
+        &self,
+        target: &RequestTarget,
+        accept: Option<&str>,
+        bearer: Option<&str>,
+        max_body_bytes: u64,
+    ) -> Result<SingleResp, HttpFetchErr> {
+        let (conn_host, conn_port, use_proxy_form) = match &self.proxy {
+            Some((ph, pp)) => (ph.as_str(), *pp, true),
+            None => (target.host.as_str(), target.port, false),
+        };
+        let mut stream = TcpStream::connect((conn_host, conn_port)).map_err(|e| {
+            HttpFetchErr::Other(OciError::Http {
                 status: 0,
-                message: format!("connect {}:{}: {e}", self.connect_host, self.connect_port),
-            })?;
+                message: format!("connect {conn_host}:{conn_port}: {e}"),
+            })
+        })?;
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
 
-        if self.use_https {
-            if self.use_proxy_form {
+        if target.use_https {
+            if use_proxy_form {
                 let connect_req = format!(
                     "CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n\r\n",
-                    self.target_host, self.target_port, self.target_host, self.target_port
+                    target.host, target.port, target.host, target.port
                 );
-                stream.write_all(connect_req.as_bytes())?;
-                stream.flush()?;
-                let (head, _) = read_response_head(&mut stream)?;
-                let (status, status_line, _, _) = parse_response_head(&head)?;
-                if status != StatusCode::OK {
-                    return Err(OciError::Http {
-                        status: status.as_u16(),
-                        message: format!("proxy CONNECT failed: {status_line}"),
-                    });
+                stream
+                    .write_all(connect_req.as_bytes())
+                    .map_err(|e| HttpFetchErr::Other(OciError::Io(e)))?;
+                stream
+                    .flush()
+                    .map_err(|e| HttpFetchErr::Other(OciError::Io(e)))?;
+                let (head, _) = read_response_head(&mut stream).map_err(HttpFetchErr::Other)?;
+                let parsed = parse_response_head(&head).map_err(HttpFetchErr::Other)?;
+                if parsed.status != StatusCode::OK {
+                    return Err(HttpFetchErr::Other(OciError::Http {
+                        status: parsed.status.as_u16(),
+                        message: format!("proxy CONNECT failed: {}", parsed.status_line),
+                    }));
                 }
             }
-            let tls_cfg = build_tls_client_config(self.extra_ca_pem.as_deref())?;
-            let server_name = ServerName::try_from(self.target_host.clone()).map_err(|_| {
-                OciError::InvalidRef(format!("invalid TLS SNI {:?}", self.target_host))
+            let tls_cfg = build_tls_client_config(self.extra_ca_pem.as_deref())
+                .map_err(|e| HttpFetchErr::Other(OciError::Io(e)))?;
+            let server_name = ServerName::try_from(target.host.clone()).map_err(|_| {
+                HttpFetchErr::Other(OciError::InvalidRef(format!(
+                    "invalid TLS SNI {:?}",
+                    target.host
+                )))
             })?;
-            let conn = ClientConnection::new(tls_cfg, server_name).map_err(|e| OciError::Http {
-                status: 0,
-                message: format!("TLS init failed: {e}"),
+            let conn = ClientConnection::new(tls_cfg, server_name).map_err(|e| {
+                HttpFetchErr::Other(OciError::Http {
+                    status: 0,
+                    message: format!("TLS init failed: {e}"),
+                })
             })?;
             let mut tls_stream = StreamOwned::new(conn, stream);
-            self.send_get(&mut tls_stream, path, accept, false, max_body_bytes)
+            self.send_get(
+                &mut tls_stream,
+                target,
+                accept,
+                bearer,
+                false,
+                max_body_bytes,
+            )
         } else {
             self.send_get(
                 &mut stream,
-                path,
+                target,
                 accept,
-                self.use_proxy_form,
+                bearer,
+                use_proxy_form,
                 max_body_bytes,
             )
         }
@@ -656,31 +1006,173 @@ impl HttpTransport {
     fn send_get<S: Read + Write>(
         &self,
         stream: &mut S,
-        path: &str,
+        target: &RequestTarget,
         accept: Option<&str>,
+        bearer: Option<&str>,
         absolute_form: bool,
         max_body_bytes: u64,
-    ) -> Result<Vec<u8>, OciError> {
+    ) -> Result<SingleResp, HttpFetchErr> {
+        let authority = target.authority();
         let request_target = if absolute_form {
-            format!("http://{}{path}", self.target_authority)
+            format!("http://{authority}{}", target.path)
         } else {
-            path.to_string()
+            target.path.clone()
         };
 
-        let mut req = format!(
-            "GET {request_target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-            self.target_authority
-        );
+        let mut req =
+            format!("GET {request_target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
         if let Some(acc) = accept {
             req.push_str(&format!("Accept: {acc}\r\n"));
         }
+        if let Some(tok) = bearer {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
         req.push_str("\r\n");
 
-        stream.write_all(req.as_bytes())?;
-        stream.flush()?;
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| HttpFetchErr::Other(OciError::Io(e)))?;
+        stream
+            .flush()
+            .map_err(|e| HttpFetchErr::Other(OciError::Io(e)))?;
 
         read_http_response(stream, max_body_bytes)
     }
+}
+
+enum SingleResp {
+    Ok(Vec<u8>),
+    Redirect(String),
+    Unauthorized(Option<String>),
+}
+
+enum HttpFetchErr {
+    Challenge(String),
+    Other(OciError),
+}
+
+impl HttpFetchErr {
+    fn into_oci_err(self) -> OciError {
+        match self {
+            Self::Challenge(_) => OciError::Http {
+                status: 401,
+                message: "unexpected unretried Bearer challenge".to_string(),
+            },
+            Self::Other(e) => e,
+        }
+    }
+}
+
+struct ParsedHead {
+    status: StatusCode,
+    status_line: String,
+    content_length: Option<u64>,
+    is_chunked: bool,
+    location: Option<String>,
+    www_authenticate: Option<String>,
+}
+
+fn parse_absolute_url(url: &str) -> Result<RequestTarget, OciError> {
+    let (use_https, rest, default_port) = if let Some(after) = url.strip_prefix("https://") {
+        (true, after, 443u16)
+    } else if let Some(after) = url.strip_prefix("http://") {
+        (false, after, 80u16)
+    } else {
+        return Err(OciError::InvalidRef(format!(
+            "unsupported URL scheme in {url:?}"
+        )));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = parse_host_port(authority, default_port)?;
+    Ok(RequestTarget {
+        host,
+        port,
+        use_https,
+        path: path.to_string(),
+    })
+}
+
+fn resolve_redirect(base: &RequestTarget, location: &str) -> Result<RequestTarget, OciError> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        parse_absolute_url(location)
+    } else if location.starts_with('/') {
+        Ok(RequestTarget {
+            host: base.host.clone(),
+            port: base.port,
+            use_https: base.use_https,
+            path: location.to_string(),
+        })
+    } else {
+        Err(OciError::Http {
+            status: 302,
+            message: format!("unsupported redirect Location {location:?}"),
+        })
+    }
+}
+
+fn parse_bearer_challenge(
+    header: &str,
+) -> Result<(String, Option<String>, Option<String>), OciError> {
+    let rest = header.trim().get(7..).ok_or_else(|| OciError::Http {
+        status: 401,
+        message: "malformed Bearer WWW-Authenticate header".to_string(),
+    })?;
+    let mut realm = None;
+    let mut service = None;
+    let mut scope = None;
+    let mut s = rest;
+    while !s.is_empty() {
+        s = s.trim_start_matches([',', ' ', '\t']);
+        if s.is_empty() {
+            break;
+        }
+        let Some((k, after_eq)) = s.split_once('=') else {
+            break;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let (val, remainder) = if let Some(quoted) = after_eq.strip_prefix('"') {
+            let Some((inner, tail)) = quoted.split_once('"') else {
+                return Err(OciError::Http {
+                    status: 401,
+                    message: "unterminated quote in Bearer challenge".to_string(),
+                });
+            };
+            (inner, tail)
+        } else {
+            match after_eq.find(',') {
+                Some(i) => (&after_eq[..i], &after_eq[i + 1..]),
+                None => (after_eq, ""),
+            }
+        };
+        match key.as_str() {
+            "realm" => realm = Some(val.to_string()),
+            "service" => service = Some(val.to_string()),
+            "scope" => scope = Some(val.to_string()),
+            _ => {}
+        }
+        s = remainder;
+    }
+    let realm = realm.ok_or_else(|| OciError::Http {
+        status: 401,
+        message: "Bearer challenge missing realm".to_string(),
+    })?;
+    Ok((realm, service, scope))
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 fn parse_proxy_url(raw: &str) -> Result<(String, u16), OciError> {
@@ -755,7 +1247,7 @@ fn read_response_head<R: Read>(reader: &mut R) -> Result<(Vec<u8>, Vec<u8>), Oci
     }
 }
 
-fn parse_response_head(head: &[u8]) -> Result<(StatusCode, String, Option<u64>, bool), OciError> {
+fn parse_response_head(head: &[u8]) -> Result<ParsedHead, OciError> {
     alembic_http1::reject_bare_lf_or_nul(head).map_err(|(_, msg)| OciError::Http {
         status: 0,
         message: msg.to_string(),
@@ -800,6 +1292,8 @@ fn parse_response_head(head: &[u8]) -> Result<(StatusCode, String, Option<u64>, 
 
     let mut content_length: Option<u64> = None;
     let mut is_chunked = false;
+    let mut location: Option<String> = None;
+    let mut www_authenticate: Option<String> = None;
     for h in resp.headers {
         let val = std::str::from_utf8(h.value)
             .map_err(|_| OciError::Http {
@@ -827,6 +1321,10 @@ fn parse_response_head(head: &[u8]) -> Result<(StatusCode, String, Option<u64>, 
                 });
             }
             is_chunked = true;
+        } else if h.name.eq_ignore_ascii_case("location") {
+            location = Some(val.to_string());
+        } else if h.name.eq_ignore_ascii_case("www-authenticate") {
+            www_authenticate = Some(val.to_string());
         }
     }
     if is_chunked && content_length.is_some() {
@@ -835,42 +1333,64 @@ fn parse_response_head(head: &[u8]) -> Result<(StatusCode, String, Option<u64>, 
             message: "conflicting Content-Length and Transfer-Encoding headers".to_string(),
         });
     }
-    Ok((status, status_line, content_length, is_chunked))
+    Ok(ParsedHead {
+        status,
+        status_line,
+        content_length,
+        is_chunked,
+        location,
+        www_authenticate,
+    })
 }
 
-fn read_http_response<R: Read>(reader: &mut R, max_body_bytes: u64) -> Result<Vec<u8>, OciError> {
-    let (head, leftover) = read_response_head(reader)?;
-    let (status_code, status_line, content_length, is_chunked) = parse_response_head(&head)?;
-    let status = status_code.as_u16();
+fn read_http_response<R: Read>(
+    reader: &mut R,
+    max_body_bytes: u64,
+) -> Result<SingleResp, HttpFetchErr> {
+    let (head, leftover) = read_response_head(reader).map_err(HttpFetchErr::Other)?;
+    let parsed = parse_response_head(&head).map_err(HttpFetchErr::Other)?;
+    let status = parsed.status.as_u16();
 
+    if matches!(status, 301 | 302 | 303 | 307 | 308)
+        && let Some(loc) = parsed.location
+    {
+        return Ok(SingleResp::Redirect(loc));
+    }
+    if status == 401 {
+        return Ok(SingleResp::Unauthorized(parsed.www_authenticate));
+    }
     if status != 200 {
         let preview = String::from_utf8_lossy(&leftover[..leftover.len().min(256)]).into_owned();
-        return Err(OciError::Http {
+        return Err(HttpFetchErr::Other(OciError::Http {
             status,
             message: if preview.is_empty() {
-                status_line.to_string()
+                parsed.status_line
             } else {
-                format!("{status_line}: {}", preview.trim())
+                format!("{}: {}", parsed.status_line, preview.trim())
             },
-        });
+        }));
     }
 
     let mut combined = io::Cursor::new(leftover).chain(reader);
-    if is_chunked {
+    if parsed.is_chunked {
         read_chunked_body(&mut combined, max_body_bytes)
-    } else if let Some(cl) = content_length {
+            .map(SingleResp::Ok)
+            .map_err(HttpFetchErr::Other)
+    } else if let Some(cl) = parsed.content_length {
         if cl > max_body_bytes {
-            return Err(OciError::Http {
+            return Err(HttpFetchErr::Other(OciError::Http {
                 status,
                 message: format!("response Content-Length {cl} exceeds limit {max_body_bytes}"),
-            });
+            }));
         }
         let mut body = vec![0u8; cl as usize];
-        combined.read_exact(&mut body).map_err(|e| OciError::Http {
-            status,
-            message: format!("truncated HTTP response body: {e}"),
+        combined.read_exact(&mut body).map_err(|e| {
+            HttpFetchErr::Other(OciError::Http {
+                status,
+                message: format!("truncated HTTP response body: {e}"),
+            })
         })?;
-        Ok(body)
+        Ok(SingleResp::Ok(body))
     } else {
         let mut body = Vec::new();
         let mut buf = [0u8; 8192];
@@ -879,18 +1399,18 @@ fn read_http_response<R: Read>(reader: &mut R, max_body_bytes: u64) -> Result<Ve
                 Ok(0) => break,
                 Ok(n) => {
                     if body.len() as u64 + n as u64 > max_body_bytes {
-                        return Err(OciError::Http {
+                        return Err(HttpFetchErr::Other(OciError::Http {
                             status,
                             message: format!("HTTP response body exceeds limit {max_body_bytes}"),
-                        });
+                        }));
                     }
                     body.extend_from_slice(&buf[..n]);
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(OciError::Io(e)),
+                Err(e) => return Err(HttpFetchErr::Other(OciError::Io(e))),
             }
         }
-        Ok(body)
+        Ok(SingleResp::Ok(body))
     }
 }
 

@@ -1142,10 +1142,9 @@ fn fetch_https_gzipped_oci_image_via_egress_proxy_connect_tunnel() {
     let opts = FetchOptions {
         proxy_url: Some(format!("http://{proxy_addr}")),
         allow_direct: false,
-        argv_override: None,
         extra_ca_pem: Some(ca_pem),
         timeout: std::time::Duration::from_secs(5),
-        limits: TarLimits::default(),
+        ..FetchOptions::default()
     };
     let fetched = fetch_oci_image(
         &format!("https://registry.example:{reg_port}/org/app:latest"),
@@ -1158,4 +1157,388 @@ fn fetch_https_gzipped_oci_image_via_egress_proxy_connect_tunnel() {
         fs::read_to_string(fetched.rootfs_dir.join("bin/hello")).unwrap(),
         "#!/bin/sh\necho gzip-https-ok\n"
     );
+}
+
+#[test]
+fn multi_arch_index_bearer_auth_and_blob_redirect_write_rootfs_oci_meta() {
+    use alembic_egress_proxy::{
+        AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer,
+    };
+    let reg = TestRegistry::start().unwrap();
+    reg.enable_bearer_auth("auth.example", "tok-123");
+    reg.enable_blob_redirect("cdn.example");
+
+    let layer = write_ustar_archive(&[
+        TarEntry {
+            path: "bin".into(),
+            mode: 0o755,
+            kind: TarEntryKind::Dir,
+        },
+        TarEntry {
+            path: "bin/app".into(),
+            mode: 0o755,
+            kind: TarEntryKind::File(b"#!/bin/sh\necho hi\n".to_vec()),
+        },
+    ])
+    .unwrap();
+    let cfg = OciImageConfig {
+        config: Some(OciContainerConfig {
+            entrypoint: Some(vec!["/bin/app".into()]),
+            cmd: Some(vec!["--flag".into()]),
+            env: Some(vec![
+                "PATH=/usr/local/bin:/bin".into(),
+                "CUSTOM=ok".into(),
+                "HTTP_PROXY=http://evil.invalid".into(),
+            ]),
+            working_dir: Some("/opt/work".into()),
+        }),
+    };
+    let published = reg
+        .publish_image(
+            "org/multi",
+            "linux-amd64",
+            &cfg,
+            &[(OCI_LAYER_TAR_MEDIA_TYPE, layer)],
+        )
+        .unwrap();
+    let oci_arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    reg.publish_index(
+        "org/multi",
+        "latest",
+        &published.manifest_sha256,
+        "linux",
+        oci_arch,
+    )
+    .unwrap();
+
+    // Proxy allowlisting registry + auth + CDN hosts (matches real Docker Hub/GHCR flow).
+    let mut proxy_cfg = ProxyConfig::new(EgressPolicy {
+        policy_id: "oci-multi".into(),
+        allowed_targets: vec![
+            AllowedTarget {
+                host: "registry.example".into(),
+                port: reg.port(),
+                allow_connect: false,
+            },
+            AllowedTarget {
+                host: "auth.example".into(),
+                port: reg.port(),
+                allow_connect: false,
+            },
+            AllowedTarget {
+                host: "cdn.example".into(),
+                port: reg.port(),
+                allow_connect: false,
+            },
+        ],
+    });
+    proxy_cfg.allow_private_ips_for_test = true;
+    let resolver: Arc<dyn DnsResolver> =
+        Arc::new(|_h: &str, _p: u16| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_srv = Arc::new(ProxyServer::new(proxy_cfg, resolver));
+    thread::spawn(move || {
+        let _ = alembic_egress_proxy::serve_tcp(proxy_listener, proxy_srv);
+    });
+
+    let out = TempDir::new("oci-multi-auth");
+    let opts = FetchOptions {
+        proxy_url: Some(format!("http://{proxy_addr}")),
+        allow_direct: false,
+        timeout: std::time::Duration::from_secs(5),
+        ..FetchOptions::default()
+    };
+    let res = fetch_oci_image(
+        &reg.image_ref("registry.example", "org/multi", "latest"),
+        out.path(),
+        &opts,
+    )
+    .expect("index + bearer + redirect fetch must succeed");
+    assert_eq!(res.meta.manifest_sha256, published.manifest_sha256);
+    assert_eq!(res.meta.working_dir.as_deref(), Some("/opt/work"));
+    assert!(res.meta.env.iter().all(|e| !e.starts_with("HTTP_PROXY=")));
+
+    let rootfs_meta_raw = fs::read_to_string(res.rootfs_dir.join("etc/alembic/oci-meta.json"))
+        .expect("rootfs etc/alembic/oci-meta.json must exist");
+    let rootfs_meta: serde_json::Value = serde_json::from_str(&rootfs_meta_raw).unwrap();
+    assert_eq!(rootfs_meta["working_dir"], "/opt/work");
+    assert_eq!(rootfs_meta["argv"][0], "/bin/app");
+    assert!(
+        rootfs_meta["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "CUSTOM=ok")
+    );
+
+    // Malicious env/working_dir rejected at pull time before committing.
+    let bad_cfg = OciImageConfig {
+        config: Some(OciContainerConfig {
+            entrypoint: Some(vec!["/bin/app".into()]),
+            cmd: None,
+            env: Some(vec!["LD_PRELOAD=/evil.so".into()]),
+            working_dir: None,
+        }),
+    };
+    let l2 = write_ustar_archive(&[TarEntry {
+        path: "bin/app".into(),
+        mode: 0o755,
+        kind: TarEntryKind::File(b"x".to_vec()),
+    }])
+    .unwrap();
+    reg.publish_image(
+        "org/evil",
+        "v1",
+        &bad_cfg,
+        &[(OCI_LAYER_TAR_MEDIA_TYPE, l2)],
+    )
+    .unwrap();
+    let bad_out = TempDir::new("oci-evil-meta");
+    assert!(
+        fetch_oci_image(
+            &reg.image_ref("registry.example", "org/evil", "v1"),
+            bad_out.path(),
+            &opts,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
+    use alembic_egress_proxy::{
+        AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer,
+    };
+    use alembic_oci_fetcher::{FetcherBoxHost, FetcherBoxRunner, OciCacheStore, OciError};
+    use alembic_vmm::{EgressVsockBridge, EphemeralResult};
+
+    struct LocalDirectRunner {
+        proxy_port: u16,
+    }
+    impl FetcherBoxRunner for LocalDirectRunner {
+        fn prepare_run_dir(&self) -> Result<std::path::PathBuf, OciError> {
+            let dir = std::env::temp_dir().join(format!(
+                "oci-cache-run-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir)?;
+            Ok(dir)
+        }
+        fn run_fetcher_box(
+            &self,
+            _run_dir: &Path,
+            _state_branch_dir: &Path,
+            _egress_bridge: &EgressVsockBridge,
+            _image_ref: &str,
+            _timeout: std::time::Duration,
+        ) -> Result<EphemeralResult, OciError> {
+            Err(OciError::InvalidConfig("unused".into()))
+        }
+        fn run_fetcher_box_with_args(
+            &self,
+            _run_dir: &Path,
+            state_branch_dir: &Path,
+            _egress_bridge: &EgressVsockBridge,
+            image_ref: &str,
+            extra_args: &[String],
+            _timeout: std::time::Duration,
+        ) -> Result<EphemeralResult, OciError> {
+            let mut opts = FetchOptions {
+                proxy_url: Some(format!("http://127.0.0.1:{}", self.proxy_port)),
+                allow_direct: false,
+                timeout: std::time::Duration::from_secs(5),
+                ..FetchOptions::default()
+            };
+            let mut i = 0;
+            while i < extra_args.len() {
+                match extra_args[i].as_str() {
+                    "--resolve-only" => {
+                        opts.resolve_only = true;
+                        i += 1;
+                    }
+                    "--layer-start" => {
+                        opts.layer_start = extra_args[i + 1].parse().unwrap();
+                        i += 2;
+                    }
+                    "--layer-end" => {
+                        opts.layer_end = Some(extra_args[i + 1].parse().unwrap());
+                        i += 2;
+                    }
+                    other => panic!("unexpected extra arg {other}"),
+                }
+            }
+            fetch_oci_image(image_ref, state_branch_dir, &opts)?;
+            Ok(EphemeralResult {
+                exit_code: 0,
+                serial_log: String::new(),
+            })
+        }
+    }
+
+    let reg = TestRegistry::start().unwrap();
+    let base_layer = write_ustar_archive(&[TarEntry {
+        path: "base.txt".into(),
+        mode: 0o644,
+        kind: TarEntryKind::File(b"shared-base\n".to_vec()),
+    }])
+    .unwrap();
+    let layer_a = write_ustar_archive(&[TarEntry {
+        path: "a.txt".into(),
+        mode: 0o644,
+        kind: TarEntryKind::File(b"img-a\n".to_vec()),
+    }])
+    .unwrap();
+    let layer_b = write_ustar_archive(&[TarEntry {
+        path: "b.txt".into(),
+        mode: 0o644,
+        kind: TarEntryKind::File(b"img-b\n".to_vec()),
+    }])
+    .unwrap();
+    let cfg_a = OciImageConfig {
+        config: Some(OciContainerConfig {
+            entrypoint: Some(vec!["/bin/sh".into()]),
+            cmd: None,
+            env: Some(vec!["IMG=a".into()]),
+            working_dir: None,
+        }),
+    };
+    let cfg_b = OciImageConfig {
+        config: Some(OciContainerConfig {
+            entrypoint: Some(vec!["/bin/sh".into()]),
+            cmd: None,
+            env: Some(vec!["IMG=b".into()]),
+            working_dir: None,
+        }),
+    };
+    let pub_a = reg
+        .publish_image(
+            "org/app",
+            "a",
+            &cfg_a,
+            &[
+                (OCI_LAYER_TAR_MEDIA_TYPE, base_layer.clone()),
+                (OCI_LAYER_TAR_MEDIA_TYPE, layer_a),
+            ],
+        )
+        .unwrap();
+    let pub_b = reg
+        .publish_image(
+            "org/app",
+            "b",
+            &cfg_b,
+            &[
+                (OCI_LAYER_TAR_MEDIA_TYPE, base_layer),
+                (OCI_LAYER_TAR_MEDIA_TYPE, layer_b),
+            ],
+        )
+        .unwrap();
+    let l0_digest = &pub_a.layer_digests[0];
+    assert_eq!(l0_digest, &pub_b.layer_digests[0]);
+
+    let mut proxy_cfg = ProxyConfig::new(EgressPolicy {
+        policy_id: "oci-cache-test".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "registry.example".into(),
+            port: reg.port(),
+            allow_connect: false,
+        }],
+    });
+    proxy_cfg.allow_private_ips_for_test = true;
+    let resolver: Arc<dyn DnsResolver> =
+        Arc::new(|_h: &str, _p: u16| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_srv = Arc::new(ProxyServer::new(proxy_cfg, resolver));
+    thread::spawn(move || {
+        let _ = alembic_egress_proxy::serve_tcp(proxy_listener, proxy_srv);
+    });
+
+    let root = TempDir::new("oci-layer-cache");
+    let mut state = StateManager::open(root.path().join("state"), DirCopyDriver).unwrap();
+    state
+        .init_volume("oci-cache", StateVolumeMode::Branchable)
+        .unwrap();
+    let mut policy = HostPolicy::default();
+    policy
+        .upsert_volume(VolumeSpec {
+            id: "oci-cache".into(),
+            mode: GateVolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Untrusted,
+        })
+        .unwrap();
+    let cache = OciCacheStore::new(root.path().join("oci/cache.json"));
+    let host = FetcherBoxHost::default();
+    let runner = LocalDirectRunner { proxy_port };
+
+    // Pull image A: cold miss, fetches L0 once and La once.
+    let res_a = host
+        .pull_cached_oci_via_microvm(
+            &policy,
+            &mut state,
+            &cache,
+            &runner,
+            "app-a",
+            &reg.image_ref("registry.example", "org/app", "a"),
+            "oci-cache",
+            "oci-registry",
+        )
+        .unwrap();
+    assert_eq!(res_a.cached_layers_reused, 0);
+    assert_eq!(reg.blob_fetch_count(l0_digest), 1);
+    assert!(res_a.image.rootfs_dir.join("base.txt").is_file());
+    assert!(res_a.image.rootfs_dir.join("a.txt").is_file());
+
+    // Pull image B sharing L0: MUST reuse L0 snapshot with ZERO refetch of L0!
+    let res_b = host
+        .pull_cached_oci_via_microvm(
+            &policy,
+            &mut state,
+            &cache,
+            &runner,
+            "app-b",
+            &reg.image_ref("registry.example", "org/app", "b"),
+            "oci-cache",
+            "oci-registry",
+        )
+        .unwrap();
+    assert_eq!(res_b.cached_layers_reused, 1);
+    assert_eq!(
+        reg.blob_fetch_count(l0_digest),
+        1,
+        "L0 must not be refetched"
+    );
+    assert!(res_b.image.rootfs_dir.join("base.txt").is_file());
+    assert!(res_b.image.rootfs_dir.join("b.txt").is_file());
+    assert!(!res_b.image.rootfs_dir.join("a.txt").exists());
+
+    // Pulling image B again is a full cache hit (0 extra fetches).
+    let res_b2 = host
+        .pull_cached_oci_via_microvm(
+            &policy,
+            &mut state,
+            &cache,
+            &runner,
+            "app-b-alias",
+            &reg.image_ref("registry.example", "org/app", "b"),
+            "oci-cache",
+            "oci-registry",
+        )
+        .unwrap();
+    assert_eq!(res_b2.cached_layers_reused, 2);
+    assert_eq!(reg.blob_fetch_count(l0_digest), 1);
+
+    // Survives cleanup_uncommitted() (daemon restart).
+    state.cleanup_uncommitted().unwrap();
+    assert!(res_a.image.rootfs_dir.join("base.txt").is_file());
+    assert!(res_b.image.rootfs_dir.join("b.txt").is_file());
 }

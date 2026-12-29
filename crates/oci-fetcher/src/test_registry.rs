@@ -15,6 +15,7 @@ use crate::registry::{OciDescriptor, OciImageConfig, OciManifest};
 use crate::{OciError, sha256_bytes};
 
 pub const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+pub const OCI_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
 pub const OCI_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
 pub const OCI_LAYER_TAR_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar";
 pub const OCI_LAYER_GZIP_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
@@ -23,6 +24,9 @@ pub const OCI_LAYER_GZIP_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.
 struct RegistryStore {
     manifests: BTreeMap<(String, String), (String, Vec<u8>)>,
     blobs: BTreeMap<(String, String), Vec<u8>>,
+    required_bearer: Option<(String, String)>, // (realm_url, expected_token)
+    blob_redirect_host: Option<String>,
+    blob_requests: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +186,57 @@ impl TestRegistry {
             );
         }
     }
+
+    /// Enable Bearer token auth challenge (`401`) pointing at `/token` on `host`.
+    pub fn enable_bearer_auth(&self, host: &str, token: &str) {
+        let realm = format!("http://{host}:{}/token", self.addr.port());
+        if let Ok(mut guard) = self.store.write() {
+            guard.required_bearer = Some((realm, token.to_string()));
+        }
+    }
+
+    /// Redirect `/v2/<repo>/blobs/<digest>` to `http://<redirect_host>:<port>/cdn/<repo>/blobs/<digest>`.
+    pub fn enable_blob_redirect(&self, redirect_host: &str) {
+        if let Ok(mut guard) = self.store.write() {
+            guard.blob_redirect_host = Some(format!("http://{redirect_host}:{}", self.addr.port()));
+        }
+    }
+
+    /// Return how many times blob `digest` was actually served (after any redirect).
+    pub fn blob_fetch_count(&self, digest: &str) -> usize {
+        self.store
+            .read()
+            .ok()
+            .and_then(|g| g.blob_requests.get(digest).copied())
+            .unwrap_or(0)
+    }
+
+    /// Publish a multi-arch OCI image index referencing an existing child manifest digest.
+    pub fn publish_index(
+        &self,
+        repo: &str,
+        tag: &str,
+        child_manifest_sha256: &str,
+        os: &str,
+        arch: &str,
+    ) -> Result<String, OciError> {
+        let index_json = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX_MEDIA_TYPE,
+            "manifests": [
+                {
+                    "mediaType": OCI_MANIFEST_MEDIA_TYPE,
+                    "digest": format!("sha256:{child_manifest_sha256}"),
+                    "size": 0,
+                    "platform": { "os": os, "architecture": arch }
+                }
+            ]
+        });
+        let bytes = serde_json::to_vec(&index_json)?;
+        let index_sha = sha256_bytes(&bytes);
+        self.publish_raw_manifest(repo, tag, OCI_INDEX_MEDIA_TYPE, bytes);
+        Ok(index_sha)
+    }
 }
 
 impl Drop for TestRegistry {
@@ -226,6 +281,53 @@ fn handle_connection(stream: &mut TcpStream, store: &Arc<RwLock<RegistryStore>>)
     }
 
     let path = extract_path(raw_target);
+    let auth_header = req_str.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("authorization")
+            .then(|| v.trim())
+    });
+
+    if path == "/token" {
+        let token = store
+            .read()
+            .ok()
+            .and_then(|g| g.required_bearer.as_ref().map(|(_, t)| t.clone()))
+            .unwrap_or_else(|| "test-token".to_string());
+        let body = format!("{{\"token\":\"{token}\"}}");
+        return write_response(
+            stream,
+            200,
+            "OK",
+            "application/json",
+            body.as_bytes(),
+            method == "HEAD",
+        );
+    }
+
+    if let Some(cdn_rest) = path.strip_prefix("/cdn/")
+        && let Some((repo, digest)) = cdn_rest.rsplit_once("/blobs/")
+    {
+        let body_opt = store.write().ok().and_then(|mut guard| {
+            let body = guard
+                .blobs
+                .get(&(repo.to_string(), digest.to_string()))
+                .cloned()?;
+            *guard.blob_requests.entry(digest.to_string()).or_insert(0) += 1;
+            Some(body)
+        });
+        if let Some(body) = body_opt {
+            return write_response(
+                stream,
+                200,
+                "OK",
+                "application/octet-stream",
+                &body,
+                method == "HEAD",
+            );
+        }
+    }
+
     if path == "/v2/" {
         return write_response(
             stream,
@@ -248,7 +350,7 @@ fn handle_connection(stream: &mut TcpStream, store: &Arc<RwLock<RegistryStore>>)
         );
     };
 
-    let guard = match store.read() {
+    let mut guard = match store.write() {
         Ok(g) => g,
         Err(_) => {
             return write_response(
@@ -262,6 +364,17 @@ fn handle_connection(stream: &mut TcpStream, store: &Arc<RwLock<RegistryStore>>)
         }
     };
 
+    if let Some((realm, expected)) = &guard.required_bearer {
+        let want = format!("Bearer {expected}");
+        if auth_header != Some(want.as_str()) {
+            let header = format!(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{realm}\",service=\"test\",scope=\"repository:pull\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(header.as_bytes())?;
+            return stream.flush();
+        }
+    }
+
     if let Some((repo, reference)) = rest.rsplit_once("/manifests/") {
         if let Some((media_type, body)) = guard
             .manifests
@@ -270,14 +383,30 @@ fn handle_connection(stream: &mut TcpStream, store: &Arc<RwLock<RegistryStore>>)
             return write_response(stream, 200, "OK", media_type, body, method == "HEAD");
         }
     } else if let Some((repo, digest)) = rest.rsplit_once("/blobs/")
-        && let Some(body) = guard.blobs.get(&(repo.to_string(), digest.to_string()))
+        && guard
+            .blobs
+            .contains_key(&(repo.to_string(), digest.to_string()))
     {
+        if let Some(redirect_base) = guard.blob_redirect_host.clone() {
+            let loc = format!("{redirect_base}/cdn/{repo}/blobs/{digest}");
+            let header = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(header.as_bytes())?;
+            return stream.flush();
+        }
+        let body = guard
+            .blobs
+            .get(&(repo.to_string(), digest.to_string()))
+            .cloned()
+            .unwrap();
+        *guard.blob_requests.entry(digest.to_string()).or_insert(0) += 1;
         return write_response(
             stream,
             200,
             "OK",
             "application/octet-stream",
-            body,
+            &body,
             method == "HEAD",
         );
     }

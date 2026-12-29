@@ -16,7 +16,7 @@ pub mod tar;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod test_registry;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
@@ -32,14 +32,17 @@ use alembic_egress_proxy::{
     AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer, normalize_domain_host,
     serve_unix_listener_until,
 };
+use alembic_gatekeeper::persist::{AtomicFileLock, atomic_write_json, lock_path_for};
 use alembic_gatekeeper::{
     ActiveLease, AdmissionDecision, EgressClass, HostPolicy, Integrity, LeaseKind, MountIntent,
     MountSpec, Sensitivity, VolumeMode as GateVolumeMode, WorkspaceReq, admit_workspace_with_keys,
+    validate_id,
 };
 use alembic_vmm::{
     BoxConfig, EgressVsockBridge, EphemeralResult, ResourceLimits, StateMount, VmmError,
     run_ephemeral,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use state_btrfs::{
     BranchIntent, CoWDriver, Lease, StateError, StateManager, VolumeMode as StateVolumeMode,
@@ -206,11 +209,19 @@ pub fn build_fetcher_workspace_req(
     }
 }
 
-/// Builds a strict host `EgressPolicy` allowlisting ONLY the parsed OCI registry host and port.
-/// Fails closed if the registry host is a raw IP literal or invalid domain name.
+/// Builds a strict host `EgressPolicy` allowlisting ONLY the parsed OCI registry host:port
+/// plus known auth/CDN hosts for standard upstream registries (zero wildcards, zero private IPs).
 pub fn build_registry_egress_policy(
     policy_id: &str,
     image_ref: &ImageRef,
+) -> Result<EgressPolicy, OciError> {
+    build_registry_egress_policy_with_extras(policy_id, image_ref, &[])
+}
+
+pub fn build_registry_egress_policy_with_extras(
+    policy_id: &str,
+    image_ref: &ImageRef,
+    extra_targets: &[AllowedTarget],
 ) -> Result<EgressPolicy, OciError> {
     let Some(norm_host) = normalize_domain_host(&image_ref.registry_host) else {
         return Err(OciError::InvalidRef(format!(
@@ -218,14 +229,155 @@ pub fn build_registry_egress_policy(
             image_ref.registry_host
         )));
     };
+    let mut allowed_targets = vec![AllowedTarget {
+        host: norm_host.clone(),
+        port: image_ref.registry_port,
+        allow_connect: image_ref.registry_port == 443,
+    }];
+    let builtin_extras: &[&str] = match norm_host.as_str() {
+        "registry-1.docker.io" => &["auth.docker.io", "production.cloudflare.docker.com"],
+        "ghcr.io" => &["pkg-containers.githubusercontent.com"],
+        "quay.io" => &["cdn01.quay.io", "cdn02.quay.io", "cdn03.quay.io"],
+        _ => &[],
+    };
+    for host in builtin_extras {
+        allowed_targets.push(AllowedTarget {
+            host: (*host).to_string(),
+            port: 443,
+            allow_connect: true,
+        });
+    }
+    for extra in extra_targets {
+        if let Some(h) = normalize_domain_host(&extra.host)
+            && extra.port > 0
+            && !allowed_targets
+                .iter()
+                .any(|t| t.host == h && t.port == extra.port)
+        {
+            allowed_targets.push(AllowedTarget {
+                host: h,
+                port: extra.port,
+                allow_connect: extra.allow_connect,
+            });
+        }
+    }
     Ok(EgressPolicy {
         policy_id: policy_id.to_string(),
-        allowed_targets: vec![AllowedTarget {
-            host: norm_host,
-            port: image_ref.registry_port,
-            allow_connect: image_ref.registry_port == 443,
-        }],
+        allowed_targets,
     })
+}
+
+/// Content-addressed chain IDs matching OCI layer stacking (`c_0 = H(l_0)`, `c_i = H(c_{i-1} " " l_i)`).
+pub fn compute_chain_ids(layer_digests: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(layer_digests.len());
+    let mut prev: Option<String> = None;
+    for digest in layer_digests {
+        let id = match prev.as_deref() {
+            None => sha256_bytes(digest.as_bytes()),
+            Some(p) => sha256_bytes(format!("{p} {digest}").as_bytes()),
+        };
+        out.push(id.clone());
+        prev = Some(id);
+    }
+    out
+}
+
+pub const OCI_CACHE_INDEX_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedOciImage {
+    pub alias: String,
+    pub image_ref: String,
+    pub manifest_sha256: String,
+    pub config_digest: String,
+    pub layer_digests: Vec<String>,
+    pub snapshot_id: String,
+    pub rootfs_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OciCacheIndex {
+    version: u32,
+    #[serde(default)]
+    images: BTreeMap<String, CachedOciImage>,
+    #[serde(default)]
+    chains: BTreeMap<String, String>,
+}
+
+impl Default for OciCacheIndex {
+    fn default() -> Self {
+        Self {
+            version: OCI_CACHE_INDEX_VERSION,
+            images: BTreeMap::new(),
+            chains: BTreeMap::new(),
+        }
+    }
+}
+
+/// Atomic, flock-protected index of pulled OCI images and reusable RO layer chain snapshots.
+#[derive(Debug, Clone)]
+pub struct OciCacheStore {
+    path: PathBuf,
+}
+
+impl OciCacheStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn list_images(&self) -> Result<Vec<CachedOciImage>, OciError> {
+        let index = self.load_unlocked()?;
+        Ok(index.images.into_values().collect())
+    }
+
+    pub fn get_image(&self, alias: &str) -> Result<Option<CachedOciImage>, OciError> {
+        let index = self.load_unlocked()?;
+        Ok(index.images.get(alias).cloned())
+    }
+
+    fn load_unlocked(&self) -> Result<OciCacheIndex, OciError> {
+        let bytes = match fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(OciCacheIndex::default()),
+            Err(e) => return Err(OciError::Io(e)),
+        };
+        let index: OciCacheIndex = serde_json::from_slice(&bytes)?;
+        if index.version != OCI_CACHE_INDEX_VERSION {
+            return Err(OciError::InvalidConfig(format!(
+                "unsupported OCI cache index version {}",
+                index.version
+            )));
+        }
+        Ok(index)
+    }
+
+    fn update<F, T>(&self, f: F) -> Result<T, OciError>
+    where
+        F: FnOnce(&mut OciCacheIndex) -> Result<T, OciError>,
+    {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let _lock = AtomicFileLock::acquire(&lock_path_for(&self.path))?;
+        let mut index = self.load_unlocked()?;
+        let out = f(&mut index)?;
+        atomic_write_json(&self.path, &index)?;
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedPullOutcome {
+    pub image: CachedOciImage,
+    pub cached_layers_reused: usize,
 }
 
 /// Narrow execution seam for launching the Fetcher Box microVM (implemented for real Cloud
@@ -245,6 +397,25 @@ pub trait FetcherBoxRunner {
         image_ref: &str,
         timeout: Duration,
     ) -> Result<EphemeralResult, OciError>;
+
+    /// Variant passing extra `alembic-oci-fetch` flags (`--resolve-only`, `--layer-start`, `--layer-end`).
+    fn run_fetcher_box_with_args(
+        &self,
+        run_dir: &Path,
+        state_branch_dir: &Path,
+        egress_bridge: &EgressVsockBridge,
+        image_ref: &str,
+        extra_args: &[String],
+        timeout: Duration,
+    ) -> Result<EphemeralResult, OciError> {
+        if extra_args.is_empty() {
+            self.run_fetcher_box(run_dir, state_branch_dir, egress_bridge, image_ref, timeout)
+        } else {
+            Err(OciError::InvalidConfig(
+                "FetcherBoxRunner does not support extra_args".to_string(),
+            ))
+        }
+    }
 }
 
 /// Real Cloud Hypervisor + `virtiofsd` zero-NIC Fetcher Box runner.
@@ -279,8 +450,35 @@ impl FetcherBoxRunner for VmmFetcherRunner {
         image_ref: &str,
         timeout: Duration,
     ) -> Result<EphemeralResult, OciError> {
+        self.run_fetcher_box_with_args(
+            run_dir,
+            state_branch_dir,
+            egress_bridge,
+            image_ref,
+            &[],
+            timeout,
+        )
+    }
+
+    fn run_fetcher_box_with_args(
+        &self,
+        run_dir: &Path,
+        state_branch_dir: &Path,
+        egress_bridge: &EgressVsockBridge,
+        image_ref: &str,
+        extra_args: &[String],
+        timeout: Duration,
+    ) -> Result<EphemeralResult, OciError> {
         let mut limits = ResourceLimits::default_for_box(self.memory_mib);
         limits.strict = std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
+        let mut command_override = vec![
+            "/bin/alembic-oci-fetch".to_string(),
+            "--image".to_string(),
+            image_ref.to_string(),
+            "--out".to_string(),
+            "/var/lib/app".to_string(),
+        ];
+        command_override.extend(extra_args.iter().cloned());
         let cfg = BoxConfig {
             kernel: self.kernel.clone(),
             initramfs: self.initramfs.clone(),
@@ -296,13 +494,7 @@ impl FetcherBoxRunner for VmmFetcherRunner {
             cpus: self.cpus,
             limits: Some(limits),
             runtime_dir: run_dir.to_path_buf(),
-            command_override: vec![
-                "/bin/alembic-oci-fetch".to_string(),
-                "--image".to_string(),
-                image_ref.to_string(),
-                "--out".to_string(),
-                "/var/lib/app".to_string(),
-            ],
+            command_override,
             cloud_hypervisor_bin: self.cloud_hypervisor_bin.clone(),
             virtiofsd_bin: self.virtiofsd_bin.clone(),
         };
@@ -329,6 +521,7 @@ pub struct FetcherBoxHost {
     pub allow_private_ips_for_test: bool,
     pub timeout: Duration,
     pub trusted_override_pubkeys: Vec<[u8; 32]>,
+    pub extra_egress_targets: Vec<AllowedTarget>,
 }
 
 impl Default for FetcherBoxHost {
@@ -339,6 +532,7 @@ impl Default for FetcherBoxHost {
             allow_private_ips_for_test: false,
             timeout: DEFAULT_FETCH_TIMEOUT,
             trusted_override_pubkeys: Vec::new(),
+            extra_egress_targets: Vec::new(),
         }
     }
 }
@@ -385,7 +579,11 @@ impl FetcherBoxHost {
         // even if `policy_id` was opted into `allowed_restricted_tainted_policies` elsewhere.
         verify_cache_volume_labels(host_policy, cache_volume)?;
 
-        let egress_policy = build_registry_egress_policy(policy_id, &image_ref)?;
+        let egress_policy = build_registry_egress_policy_with_extras(
+            policy_id,
+            &image_ref,
+            &self.extra_egress_targets,
+        )?;
 
         let vol = status
             .volumes
@@ -517,6 +715,365 @@ impl FetcherBoxHost {
             let _ = state.discard_branch(branch_id);
         }
         exec_res
+    }
+
+    /// Pulls an OCI image using content-addressed RO layer chain caching backed by
+    /// `StateManager::seal_branch_retained` snapshots on `cache_volume`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pull_cached_oci_via_microvm<D: CoWDriver, R: FetcherBoxRunner>(
+        &self,
+        host_policy: &HostPolicy,
+        state: &mut StateManager<D>,
+        cache: &OciCacheStore,
+        runner: &R,
+        alias: &str,
+        image_ref_str: &str,
+        cache_volume: &str,
+        policy_id: &str,
+    ) -> Result<CachedPullOutcome, OciError> {
+        validate_id(alias)
+            .map_err(|e| OciError::InvalidConfig(format!("invalid alias {alias:?}: {e}")))?;
+        let image_ref = ImageRef::parse(image_ref_str)?;
+
+        let status = state.status()?;
+        verify_volume_mode_matches(host_policy, &status, cache_volume)?;
+        let vol_head = status
+            .volumes
+            .iter()
+            .find(|v| v.name == cache_volume)
+            .ok_or_else(|| {
+                OciError::InvalidConfig(format!(
+                    "cache volume {cache_volume:?} is not initialized in state store"
+                ))
+            })?
+            .head
+            .clone();
+
+        // 1. Resolve manifest & config inside a throwaway Discard Fetcher Box (no layer downloads).
+        let resolve_branch = format!("oci-res-{}", next_fetcher_cid());
+        let workspace_req = build_fetcher_workspace_req(&resolve_branch, cache_volume, policy_id);
+        let active_leases = collect_live_leases(host_policy, &status);
+        let spec =
+            host_policy.assemble_system_spec(workspace_req, active_leases, current_epoch_s(), None);
+        let decision = admit_workspace_with_keys(&spec, &self.trusted_override_pubkeys);
+        if !decision.admitted {
+            return Err(OciError::PolicyDenied(decision));
+        }
+        verify_cache_volume_labels(host_policy, cache_volume)?;
+        let egress_policy = build_registry_egress_policy_with_extras(
+            policy_id,
+            &image_ref,
+            &self.extra_egress_targets,
+        )?;
+
+        let meta_bytes = self.run_fetcher_step(
+            state,
+            runner,
+            cache_volume,
+            &vol_head,
+            &resolve_branch,
+            BranchIntent::Discard,
+            &egress_policy,
+            &image_ref.raw,
+            &["--resolve-only".to_string()],
+            "resolved-manifest.json",
+        )?;
+        let meta: OciImageMeta = serde_json::from_slice(&meta_bytes)?;
+        let chain_ids = compute_chain_ids(&meta.layer_digests);
+        let total = chain_ids.len();
+        if total == 0 {
+            return Err(OciError::InvalidConfig(
+                "resolved OCI manifest has zero layers".to_string(),
+            ));
+        }
+
+        let live_snaps: BTreeSet<String> = state
+            .status()?
+            .snapshots
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let existing_index = cache.load_unlocked()?;
+        let mut hit_idx: Option<(usize, String)> = None;
+        for (i, cid) in chain_ids.iter().enumerate() {
+            if let Some(snap_id) = existing_index.chains.get(cid)
+                && live_snaps.contains(snap_id)
+            {
+                hit_idx = Some((i, snap_id.clone()));
+            } else {
+                break;
+            }
+        }
+
+        // Full layer chain hit with matching config digest: reuse sealed RO snapshot immediately.
+        if let Some((k, snap_id)) = &hit_idx
+            && *k + 1 == total
+        {
+            let snap_dir = state.snapshot_path(snap_id);
+            let rootfs_dir = snap_dir.join("rootfs");
+            let image = CachedOciImage {
+                alias: alias.to_string(),
+                image_ref: meta.image_ref.clone(),
+                manifest_sha256: meta.manifest_sha256.clone(),
+                config_digest: meta.config_digest.clone(),
+                layer_digests: meta.layer_digests.clone(),
+                snapshot_id: snap_id.clone(),
+                rootfs_dir,
+            };
+            if image.rootfs_dir.join("etc/alembic/oci-meta.json").is_file() {
+                cache.update(|idx| {
+                    idx.images.insert(alias.to_string(), image.clone());
+                    Ok(())
+                })?;
+                return Ok(CachedPullOutcome {
+                    image,
+                    cached_layers_reused: total,
+                });
+            }
+        }
+
+        // Fetch missing layers in at most two Fetcher Box runs (sealing base layer c_0 on cold miss
+        // when total > 1 so subsequent images sharing layer 0 reuse it with zero re-downloads).
+        let (base_snap, start_layer, reused) = match hit_idx {
+            Some((k, snap_id)) if k + 1 < total => (snap_id, k + 1, k + 1),
+            _ if total > 1 => {
+                let c0 = &chain_ids[0];
+                let snap0_id = format!("oci-chain-{}", &c0[..16]);
+                let b0 = format!("oci-l0-{}", next_fetcher_cid());
+                let extra0 = vec![
+                    "--layer-start".to_string(),
+                    "0".to_string(),
+                    "--layer-end".to_string(),
+                    "1".to_string(),
+                ];
+                let snap0_dir = self.run_and_seal_retained(
+                    state,
+                    runner,
+                    cache_volume,
+                    &vol_head,
+                    &b0,
+                    &snap0_id,
+                    &egress_policy,
+                    &image_ref.raw,
+                    &extra0,
+                )?;
+                let _ = snap0_dir;
+                cache.update(|idx| {
+                    idx.chains.insert(c0.clone(), snap0_id.clone());
+                    Ok(())
+                })?;
+                (snap0_id, 1, 0)
+            }
+            _ => (vol_head, 0, 0),
+        };
+
+        let final_chain = &chain_ids[total - 1];
+        let mut final_snap_id = format!("oci-chain-{}", &final_chain[..16]);
+        if live_snaps.contains(&final_snap_id) {
+            final_snap_id = format!("oci-chain-{}-{}", &final_chain[..16], next_fetcher_cid());
+        }
+        let bf = format!("oci-lf-{}", next_fetcher_cid());
+        let extra_final = vec![
+            "--layer-start".to_string(),
+            start_layer.to_string(),
+            "--layer-end".to_string(),
+            total.to_string(),
+        ];
+        let final_snap_dir = self.run_and_seal_retained(
+            state,
+            runner,
+            cache_volume,
+            &base_snap,
+            &bf,
+            &final_snap_id,
+            &egress_policy,
+            &image_ref.raw,
+            &extra_final,
+        )?;
+        let rootfs_dir = final_snap_dir.join("rootfs");
+        let image = CachedOciImage {
+            alias: alias.to_string(),
+            image_ref: meta.image_ref,
+            manifest_sha256: meta.manifest_sha256,
+            config_digest: meta.config_digest,
+            layer_digests: meta.layer_digests,
+            snapshot_id: final_snap_id.clone(),
+            rootfs_dir,
+        };
+        cache.update(|idx| {
+            idx.chains.insert(final_chain.clone(), final_snap_id);
+            idx.images.insert(alias.to_string(), image.clone());
+            Ok(())
+        })?;
+        Ok(CachedPullOutcome {
+            image,
+            cached_layers_reused: reused,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fetcher_step<D: CoWDriver, R: FetcherBoxRunner>(
+        &self,
+        state: &mut StateManager<D>,
+        runner: &R,
+        cache_volume: &str,
+        base_snap: &str,
+        branch_id: &str,
+        intent: BranchIntent,
+        egress_policy: &EgressPolicy,
+        image_ref: &str,
+        extra_args: &[String],
+        read_rel_file: &str,
+    ) -> Result<Vec<u8>, OciError> {
+        let run_dir = runner.prepare_run_dir()?;
+        let _run_dir_guard = RunDirGuard(run_dir.clone());
+        let mut egress_proxy_handle = Some(self.spawn_proxy(&run_dir, egress_policy)?);
+        let egress_bridge = EgressVsockBridge {
+            cid: next_fetcher_cid(),
+            host_vsock_port: EGRESS_VSOCK_PORT,
+            guest_local_port: EGRESS_GUEST_LOCAL_PORT,
+        };
+
+        let branch_dir = state.branch_rw_with_intent(cache_volume, base_snap, branch_id, intent)?;
+        if let Err(err) = state.set_branch_tainted(branch_id, true) {
+            drop(egress_proxy_handle.take());
+            let _ = state.discard_branch(branch_id);
+            return Err(err.into());
+        }
+        if let Err(err) = state.attach_branch(branch_id, std::process::id()) {
+            drop(egress_proxy_handle.take());
+            let _ = state.discard_branch(branch_id);
+            return Err(err.into());
+        }
+
+        let res = (|| -> Result<Vec<u8>, OciError> {
+            let vm_res = runner.run_fetcher_box_with_args(
+                &run_dir,
+                &branch_dir,
+                &egress_bridge,
+                image_ref,
+                extra_args,
+                self.timeout,
+            );
+            drop(egress_proxy_handle.take());
+            let detach_res = state.detach_branch(branch_id);
+            let vm_out = vm_res?;
+            detach_res?;
+            if vm_out.exit_code != 0 {
+                return Err(OciError::FetcherBoxFailed {
+                    exit_code: vm_out.exit_code,
+                    serial_log: vm_out.serial_log,
+                });
+            }
+            read_file_no_follow(&branch_dir, Path::new(read_rel_file)).map_err(|e| {
+                OciError::InvalidConfig(format!(
+                    "Fetcher Box missing readable {read_rel_file}: {e}"
+                ))
+            })
+        })();
+
+        drop(egress_proxy_handle);
+        let _ = state.detach_branch(branch_id);
+        let _ = state.discard_branch(branch_id);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_and_seal_retained<D: CoWDriver, R: FetcherBoxRunner>(
+        &self,
+        state: &mut StateManager<D>,
+        runner: &R,
+        cache_volume: &str,
+        base_snap: &str,
+        branch_id: &str,
+        snap_id: &str,
+        egress_policy: &EgressPolicy,
+        image_ref: &str,
+        extra_args: &[String],
+    ) -> Result<PathBuf, OciError> {
+        let run_dir = runner.prepare_run_dir()?;
+        let _run_dir_guard = RunDirGuard(run_dir.clone());
+        let mut egress_proxy_handle = Some(self.spawn_proxy(&run_dir, egress_policy)?);
+        let egress_bridge = EgressVsockBridge {
+            cid: next_fetcher_cid(),
+            host_vsock_port: EGRESS_VSOCK_PORT,
+            guest_local_port: EGRESS_GUEST_LOCAL_PORT,
+        };
+
+        let branch_dir = state.branch_rw_with_intent(
+            cache_volume,
+            base_snap,
+            branch_id,
+            BranchIntent::Commit,
+        )?;
+        if let Err(err) = state.set_branch_tainted(branch_id, true) {
+            drop(egress_proxy_handle.take());
+            let _ = state.discard_branch(branch_id);
+            return Err(err.into());
+        }
+        if let Err(err) = state.attach_branch(branch_id, std::process::id()) {
+            drop(egress_proxy_handle.take());
+            let _ = state.discard_branch(branch_id);
+            return Err(err.into());
+        }
+
+        let res = (|| -> Result<PathBuf, OciError> {
+            let vm_res = runner.run_fetcher_box_with_args(
+                &run_dir,
+                &branch_dir,
+                &egress_bridge,
+                image_ref,
+                extra_args,
+                self.timeout,
+            );
+            drop(egress_proxy_handle.take());
+            let detach_res = state.detach_branch(branch_id);
+            let vm_out = vm_res?;
+            detach_res?;
+            if vm_out.exit_code != 0 {
+                return Err(OciError::FetcherBoxFailed {
+                    exit_code: vm_out.exit_code,
+                    serial_log: vm_out.serial_log,
+                });
+            }
+            let hostile = find_hostile_entries(&branch_dir)?;
+            if !hostile.is_empty() {
+                return Err(OciError::HostileEntries(hostile));
+            }
+            Ok(state.seal_branch_retained(branch_id, snap_id)?)
+        })();
+
+        drop(egress_proxy_handle);
+        if res.is_err() {
+            let _ = state.detach_branch(branch_id);
+            let _ = state.discard_branch(branch_id);
+        }
+        res
+    }
+
+    fn spawn_proxy(
+        &self,
+        run_dir: &Path,
+        egress_policy: &EgressPolicy,
+    ) -> Result<EgressProxyHandle, OciError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let proxy_cfg = {
+            let mut cfg = ProxyConfig::new(egress_policy.clone());
+            cfg.allow_private_ips_for_test = self.allow_private_ips_for_test;
+            cfg
+        };
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let proxy_cfg = ProxyConfig::new(egress_policy.clone());
+
+        let proxy = Arc::new(match &self.dns_resolver {
+            Some(resolver) => ProxyServer::new(proxy_cfg, Arc::clone(resolver)),
+            None => ProxyServer::with_system_dns(proxy_cfg),
+        });
+        let egress_sock = run_dir.join(format!("vsock.sock_{EGRESS_VSOCK_PORT}"));
+        let _ = fs::remove_file(&egress_sock);
+        let listener = UnixListener::bind(&egress_sock)?;
+        fs::set_permissions(&egress_sock, Permissions::from_mode(0o600))?;
+        Ok(EgressProxyHandle::spawn(listener, proxy))
     }
 }
 

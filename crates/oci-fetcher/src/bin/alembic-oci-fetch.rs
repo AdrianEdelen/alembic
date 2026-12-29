@@ -30,6 +30,9 @@ fn run() -> Result<(), String> {
     let mut image: Option<String> = None;
     let mut out_dir = PathBuf::from(DEFAULT_OUT_DIR);
     let mut allow_direct = false;
+    let mut resolve_only = false;
+    let mut layer_start: usize = 0;
+    let mut layer_end: Option<usize> = None;
     let mut argv_override: Vec<String> = Vec::new();
 
     let mut args = std::env::args().skip(1);
@@ -50,6 +53,26 @@ fn run() -> Result<(), String> {
             "--direct" => {
                 allow_direct = true;
             }
+            "--resolve-only" => {
+                resolve_only = true;
+            }
+            "--layer-start" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --layer-start".to_string())?;
+                layer_start = val
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --layer-start {val:?}: {e}"))?;
+            }
+            "--layer-end" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --layer-end".to_string())?;
+                layer_end = Some(
+                    val.parse::<usize>()
+                        .map_err(|e| format!("invalid --layer-end {val:?}: {e}"))?,
+                );
+            }
             "--argv" => {
                 let val = args
                     .next()
@@ -58,7 +81,7 @@ fn run() -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: alembic-oci-fetch --image <registry/repo:tag> [--out <dir>] [--direct] [--argv <arg>...]"
+                    "Usage: alembic-oci-fetch --image <registry/repo:tag> [--out <dir>] [--direct] [--resolve-only] [--layer-start <n>] [--layer-end <n>] [--argv <arg>...]"
                 );
                 return Ok(());
             }
@@ -73,6 +96,9 @@ fn run() -> Result<(), String> {
 
     let mut options = FetchOptions::from_env();
     options.allow_direct = allow_direct;
+    options.resolve_only = resolve_only;
+    options.layer_start = layer_start;
+    options.layer_end = layer_end;
     if !argv_override.is_empty() {
         options.argv_override = Some(argv_override);
     }
