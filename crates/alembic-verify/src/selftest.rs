@@ -101,6 +101,7 @@ fn rpc_ok(socket_path: &Path, req: &ControlRequest) -> Result<ControlResult, Str
         ControlResponse::Error { code, message, .. } => {
             Err(format!("control-api error ({code:?}): {message}"))
         }
+        ControlResponse::Chunk { .. } => Err("unexpected streaming Chunk response".into()),
     }
 }
 

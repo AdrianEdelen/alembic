@@ -1556,6 +1556,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
                 }],
                 command: vec!["ok".into()],
                 timeout_secs: Some(5),
+                stream: false,
             },
         ),
         ControlResponse::Error {
@@ -1583,6 +1584,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
                 egress_allow: vec![],
                 command: vec!["ok".into()],
                 timeout_secs: Some(5),
+                stream: false,
             },
         ),
         ControlResponse::Error {
@@ -1608,6 +1610,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
         egress_allow: vec![],
         command: vec!["ok".into()],
         timeout_secs: Some(5),
+        stream: false,
     }) {
         ControlResponse::Ok {
             result: ControlResult::RunWorkspace {
@@ -1636,6 +1639,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
             egress_allow: vec![],
             command: vec!["fail".into()],
             timeout_secs: Some(5),
+            stream: false,
         }),
         ControlResponse::Error {
             code: ErrorCode::Internal,
@@ -1659,6 +1663,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
             egress_allow: vec![],
             command: vec!["egress-fail".into()],
             timeout_secs: Some(5),
+            stream: false,
         }),
         ControlResponse::Error {
             code: ErrorCode::PolicyDenied,
@@ -1747,6 +1752,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
                 egress_allow: vec![],
                 command: vec!["ok".into()],
                 timeout_secs: Some(5),
+                stream: false,
             },
         ),
         ControlResponse::Ok { .. }
@@ -1850,6 +1856,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
                 egress_allow: vec![],
                 command: vec!["ok".into()],
                 timeout_secs: Some(5),
+                stream: false,
             },
         ),
         ControlResponse::Error {
@@ -1929,6 +1936,7 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
                 egress_allow: vec![],
                 command: vec!["ok".into()],
                 timeout_secs: Some(5),
+                stream: false,
             },
         ),
         ControlResponse::Error {
@@ -2069,6 +2077,7 @@ fn run_workspace_hands_off_child_vmm_pid_and_cleans_up_on_panic() {
         egress_allow: vec![],
         command: vec!["ok".into()],
         timeout_secs: Some(5),
+        stream: false,
     }) {
         ControlResponse::Ok {
             result: ControlResult::RunWorkspace { exit_code: 0, .. },
@@ -2104,6 +2113,7 @@ fn run_workspace_hands_off_child_vmm_pid_and_cleans_up_on_panic() {
             egress_allow: vec![],
             command: vec!["boom".into()],
             timeout_secs: Some(5),
+            stream: false,
         }),
         ControlResponse::Error {
             code: ErrorCode::Internal,
@@ -2120,6 +2130,292 @@ fn run_workspace_hands_off_child_vmm_pid_and_cleans_up_on_panic() {
         ),
         other => panic!("unexpected Status after panic: {other:?}"),
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn import_diff_patch_secrets_and_streaming_work_end_to_end() {
+    use alembic_control_api::{
+        SecretManager, SecretSummary, WorkspaceExecOutcome, WorkspaceExecRequest,
+        WorkspaceExecutor, call_unix_streaming,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    struct MemSecrets(Mutex<BTreeMap<String, (String, Vec<u8>)>>);
+    impl SecretManager for MemSecrets {
+        fn list(&self) -> Result<Vec<SecretSummary>, String> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, (consumer_id, _))| SecretSummary {
+                    id: id.clone(),
+                    consumer_id: consumer_id.clone(),
+                })
+                .collect())
+        }
+        fn set(&self, id: &str, consumer_id: &str, value: &[u8]) -> Result<SecretSummary, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(id.into(), (consumer_id.into(), value.to_vec()));
+            Ok(SecretSummary {
+                id: id.into(),
+                consumer_id: consumer_id.into(),
+            })
+        }
+        fn remove(&self, id: &str) -> Result<bool, String> {
+            Ok(self.0.lock().unwrap().remove(id).is_some())
+        }
+    }
+
+    struct StreamExec;
+    impl WorkspaceExecutor for StreamExec {
+        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+            self.execute_streaming(req, &|_| {}, &|_| {})
+        }
+        fn execute_streaming(
+            &self,
+            req: &WorkspaceExecRequest,
+            _on_vmm_pid: &dyn Fn(u32),
+            on_chunk: &dyn Fn(&str),
+        ) -> Result<WorkspaceExecOutcome, String> {
+            on_chunk("chunk-1\n");
+            on_chunk("chunk-2\n");
+            fs::write(req.branch_path.join("note.txt"), "a\nb\nc\n").unwrap();
+            Ok(WorkspaceExecOutcome {
+                exit_code: 0,
+                output: "chunk-1\nchunk-2\n".into(),
+            })
+        }
+    }
+
+    let root = temp_dir("m3-api");
+    let seed = root.join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    fs::write(seed.join("note.txt"), "a\nB\nc\n").unwrap();
+    let bad_seed = root.join("bad-seed");
+    fs::create_dir_all(&bad_seed).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", bad_seed.join("esc")).unwrap();
+
+    let state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    let uid = current_euid();
+    let server = Arc::new(
+        ControlServer::with_uids(state, vec![uid], vec![uid])
+            .with_executor(Arc::new(StreamExec))
+            .with_secret_manager(Arc::new(MemSecrets(Mutex::new(BTreeMap::new())))),
+    );
+
+    let op_sock = root.join("op.sock");
+    let op_listener = UnixListener::bind(&op_sock).unwrap();
+    let op_srv = Arc::clone(&server);
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(op_listener, op_srv, ClientRole::Operator);
+    });
+
+    assert!(matches!(
+        server.handle_request(ControlRequest::InitVolume {
+            name: "sens".into(),
+            mode: VolumeMode::Branchable,
+            sensitivity: Sensitivity::Sensitive,
+            integrity: Integrity::Trusted,
+        }),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        server.handle_request_as(
+            ClientRole::Planner,
+            ControlRequest::ImportVolume {
+                volume: "sens".into(),
+                host_dir: seed.display().to_string(),
+            }
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert!(matches!(
+        server.handle_request(ControlRequest::ImportVolume {
+            volume: "sens".into(),
+            host_dir: bad_seed.display().to_string(),
+        }),
+        ControlResponse::Error {
+            code: ErrorCode::StateError,
+            ..
+        }
+    ));
+    assert!(matches!(
+        server.handle_request(ControlRequest::ImportVolume {
+            volume: "sens".into(),
+            host_dir: seed.display().to_string(),
+        }),
+        ControlResponse::Ok {
+            result: ControlResult::ImportVolume { .. }
+        }
+    ));
+
+    assert!(matches!(
+        server.handle_request_as(
+            ClientRole::Planner,
+            ControlRequest::SecretSet {
+                id: "tok".into(),
+                consumer_id: "ws-1".into(),
+                value_hex: "6162".into(),
+            }
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert!(matches!(
+        server.handle_request(ControlRequest::SecretSet {
+            id: "tok".into(),
+            consumer_id: "ws-1".into(),
+            value_hex: "616263".into(),
+        }),
+        ControlResponse::Ok {
+            result: ControlResult::SecretSet { .. }
+        }
+    ));
+    match server.handle_request(ControlRequest::GetHostPolicy {}) {
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { policy },
+        } => assert!(policy.secrets.iter().any(|s| s.id == "tok")),
+        other => panic!("unexpected GetHostPolicy: {other:?}"),
+    }
+    assert!(matches!(
+        server.handle_request(ControlRequest::SecretList {}),
+        ControlResponse::Ok {
+            result: ControlResult::SecretList { secrets }
+        } if secrets.len() == 1 && secrets[0].id == "tok"
+    ));
+    assert!(matches!(
+        server.handle_request(ControlRequest::SecretRemove { id: "tok".into() }),
+        ControlResponse::Ok {
+            result: ControlResult::SecretRemove { removed: true, .. }
+        }
+    ));
+    match server.handle_request(ControlRequest::GetHostPolicy {}) {
+        ControlResponse::Ok {
+            result: ControlResult::HostPolicy { policy },
+        } => assert!(policy.secrets.is_empty()),
+        other => panic!("unexpected GetHostPolicy: {other:?}"),
+    }
+
+    let mut chunks = Vec::new();
+    let resp = call_unix_streaming(
+        &op_sock,
+        &ControlRequest::RunWorkspace {
+            volume: "sens".into(),
+            branch_id: "b-stream".into(),
+            intent: BranchIntent::Commit,
+            workspace: workspace_for_branch(
+                "sens",
+                "b-stream",
+                MountIntent::BranchCommit,
+                EgressClass::None,
+            ),
+            override_grant: None,
+            rootfs: None,
+            egress_allow: vec![],
+            command: vec!["go".into()],
+            timeout_secs: Some(5),
+            stream: true,
+        },
+        |c| chunks.push(c.to_string()),
+    )
+    .unwrap();
+    assert_eq!(chunks, vec!["chunk-1\n", "chunk-2\n"]);
+    assert!(matches!(
+        resp,
+        ControlResponse::Ok {
+            result: ControlResult::RunWorkspace { exit_code: 0, .. }
+        }
+    ));
+
+    match server.handle_request(ControlRequest::DiffBranchPatch {
+        branch_id: "b-stream".into(),
+    }) {
+        ControlResponse::Ok {
+            result:
+                ControlResult::DiffBranchPatch {
+                    patch, truncated, ..
+                },
+        } => {
+            assert!(!truncated);
+            assert!(patch.contains("-B"));
+            assert!(patch.contains("+b"));
+        }
+        other => panic!("unexpected DiffBranchPatch: {other:?}"),
+    }
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            7001,
+            ControlRequest::DiffBranchPatch {
+                branch_id: "b-stream".into(),
+            }
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            7001,
+            ControlRequest::BranchVolume {
+                volume: "sens".into(),
+                branch_id: "b-pl-sens".into(),
+                intent: BranchIntent::Commit,
+                workspace: workspace_for_branch(
+                    "sens",
+                    "b-pl-sens",
+                    MountIntent::BranchCommit,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+            }
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            7001,
+            ControlRequest::DiffBranchPatch {
+                branch_id: "b-pl-sens".into(),
+            }
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(
+            ClientRole::Planner,
+            7001,
+            ControlRequest::CheckWorkspace {
+                workspace: WorkspaceReq {
+                    id: "ws-exfil".into(),
+                    integrity: Integrity::Untrusted,
+                    egress: EgressClass::Unrestricted,
+                    mounts: vec![],
+                    secrets: vec![],
+                },
+                override_grant: None,
+            }
+        ),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+            ..
+        } if message.contains("tainted")
+    ));
 
     let _ = fs::remove_dir_all(&root);
 }

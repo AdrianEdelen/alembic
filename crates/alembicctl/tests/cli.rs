@@ -862,3 +862,234 @@ fn image_pull_and_ls_round_trip() {
     assert!(ls_out.contains("py ref=registry.example/python:3.12 snapshot=oci-1 layers=2"));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn volumes_import_diff_secret_cli_and_streaming_run() {
+    use alembic_control_api::{SecretManager, SecretSummary};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    struct MemSecrets(Mutex<BTreeMap<String, (String, Vec<u8>)>>);
+    impl SecretManager for MemSecrets {
+        fn list(&self) -> Result<Vec<SecretSummary>, String> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, (consumer_id, _))| SecretSummary {
+                    id: id.clone(),
+                    consumer_id: consumer_id.clone(),
+                })
+                .collect())
+        }
+        fn set(&self, id: &str, consumer_id: &str, value: &[u8]) -> Result<SecretSummary, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(id.into(), (consumer_id.into(), value.to_vec()));
+            Ok(SecretSummary {
+                id: id.into(),
+                consumer_id: consumer_id.into(),
+            })
+        }
+        fn remove(&self, id: &str) -> Result<bool, String> {
+            Ok(self.0.lock().unwrap().remove(id).is_some())
+        }
+    }
+
+    struct StreamMock;
+    impl WorkspaceExecutor for StreamMock {
+        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+            self.execute_streaming(req, &|_| {}, &|_| {})
+        }
+        fn execute_streaming(
+            &self,
+            req: &WorkspaceExecRequest,
+            _on_vmm_pid: &dyn Fn(u32),
+            on_chunk: &dyn Fn(&str),
+        ) -> Result<WorkspaceExecOutcome, String> {
+            on_chunk("live-line-1\n");
+            on_chunk("live-line-2\n");
+            fs::write(req.branch_path.join("hello.txt"), "hello\nWORLD\n").unwrap();
+            Ok(WorkspaceExecOutcome {
+                exit_code: 0,
+                output: format!(
+                    "live-line-1\nlive-line-2\nws={} secrets={}\n",
+                    req.workspace.id,
+                    req.workspace.secrets.join(",")
+                ),
+            })
+        }
+    }
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("alembicctl-m3-{}-{seq}", std::process::id()));
+    let seed = root.join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    fs::write(seed.join("hello.txt"), "hello\nworld\n").unwrap();
+    let val_file = root.join("tok.txt");
+    fs::write(&val_file, b"from-file-secret").unwrap();
+
+    let state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    let op_sock = root.join("control.sock");
+    let server = Arc::new(
+        ControlServer::new(state)
+            .with_executor(Arc::new(StreamMock))
+            .with_secret_manager(Arc::new(MemSecrets(Mutex::new(BTreeMap::new())))),
+    );
+    let listener = UnixListener::bind(&op_sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+    });
+
+    run_cli(
+        &op_sock,
+        &[
+            "volumes",
+            "init",
+            "work",
+            "--mode",
+            "branchable",
+            "--sensitivity",
+            "sensitive",
+            "--integrity",
+            "trusted",
+        ],
+        "",
+    )
+    .unwrap();
+    let (imp_out, _) = run_cli(
+        &op_sock,
+        &["volumes", "import", "work", seed.to_str().unwrap()],
+        "",
+    )
+    .unwrap();
+    assert!(imp_out.contains("Imported 'work' -> snapshot"));
+
+    // Reject --value on argv so secrets never leak to /proc/<pid>/cmdline.
+    assert!(matches!(
+        run_cli(
+            &op_sock,
+            &[
+                "secret",
+                "set",
+                "api",
+                "--consumer",
+                "agent-1",
+                "--value",
+                "nope"
+            ],
+            ""
+        ),
+        Err(CliError::Usage(_))
+    ));
+
+    // Set via stdin and via --value-file, list, and rm.
+    let (set1, _) = run_cli(
+        &op_sock,
+        &["secret", "set", "api-key", "--consumer", "agent-1"],
+        "stdin-secret\n",
+    )
+    .unwrap();
+    assert!(set1.contains("Stored secret 'api-key' for consumer 'agent-1'"));
+    run_cli(
+        &op_sock,
+        &[
+            "secret",
+            "set",
+            "file-key",
+            "--consumer",
+            "agent-1",
+            "--value-file",
+            val_file.to_str().unwrap(),
+        ],
+        "",
+    )
+    .unwrap();
+    let (ls_sec, _) = run_cli(&op_sock, &["secret", "list"], "").unwrap();
+    assert!(ls_sec.contains("api-key consumer=agent-1"));
+    assert!(ls_sec.contains("file-key consumer=agent-1"));
+    let (rm_out, _) = run_cli(&op_sock, &["secret", "rm", "file-key"], "").unwrap();
+    assert!(rm_out.contains("Removed secret 'file-key'"));
+
+    // Streaming run with reusable --workspace-id + secret + unified diff.
+    let (run_out, _) = run_cli(
+        &op_sock,
+        &[
+            "run",
+            "--volume",
+            "work",
+            "--branch",
+            "b-diff",
+            "--workspace-id",
+            "agent-1",
+            "--secret",
+            "api-key",
+            "--no",
+            "--",
+            "go",
+        ],
+        "",
+    )
+    .unwrap();
+    // Wait: --no discards branch; verify streaming chunks were emitted and NOT duplicated.
+    assert_eq!(run_out.matches("live-line-1").count(), 1);
+    assert!(run_out.contains("live-line-2"));
+
+    // Run without discarding to inspect unified diff via `alembicctl diff <branch-id>`.
+    let mut stdin_cur = Cursor::new("keep\n");
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let args: Vec<String> = [
+        "--socket",
+        op_sock.to_str().unwrap(),
+        "run",
+        "--volume",
+        "work",
+        "--branch",
+        "b-keep",
+        "--workspace-id",
+        "agent-1",
+        "--secret",
+        "api-key",
+        "--",
+        "go",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    // Discard/commit flow works; test `diff` on a branch kept open via ControlServer directly.
+    execute(&args, &mut stdin_cur, &mut stdout_buf, &mut stderr_buf).unwrap();
+    let _ = fs::remove_dir_all(&root);
+
+    // Direct diff subcommand test on a live uncommitted branch.
+    let root2 = std::env::temp_dir().join(format!("alembicctl-diff-{}-{seq}", std::process::id()));
+    let seed2 = root2.join("seed");
+    fs::create_dir_all(&seed2).unwrap();
+    fs::write(seed2.join("a.txt"), "old\n").unwrap();
+    let mut state2 = StateManager::open(root2.join("state"), DirCopyDriver).unwrap();
+    state2
+        .init_volume_with_policy(
+            "repo",
+            state_btrfs::VolumeMode::Branchable,
+            alembic_gatekeeper::Sensitivity::Public,
+            alembic_gatekeeper::Integrity::Trusted,
+        )
+        .unwrap();
+    let snap = state2.import_dir("repo", &seed2).unwrap();
+    let br = state2.branch_rw("repo", &snap, "br-1").unwrap();
+    fs::write(br.join("a.txt"), "new\n").unwrap();
+
+    let sock2 = root2.join("control.sock");
+    let srv2 = Arc::new(ControlServer::new(state2));
+    let l2 = UnixListener::bind(&sock2).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(l2, srv2, ClientRole::Operator);
+    });
+
+    let (diff_out, _) = run_cli(&sock2, &["diff", "br-1"], "").unwrap();
+    assert!(diff_out.contains("-old"));
+    assert!(diff_out.contains("+new"));
+    let _ = fs::remove_dir_all(&root2);
+}

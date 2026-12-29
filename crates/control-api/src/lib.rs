@@ -5,10 +5,11 @@ pub mod peer_cred;
 pub use peer_cred::{PeerCred, current_euid, install_shutdown_handler, peer_cred};
 pub use server::{
     ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, EgressTarget,
-    ErrorCode, ImageManager, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PulledImageInfo,
-    WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor, bind_unix_socket, call_unix,
-    call_unix_with_timeout, handle_unix_stream, handle_unix_stream_for_role, serve_unix_listener,
-    serve_unix_listener_for_role, serve_unix_listener_until, serve_unix_listener_while,
+    ErrorCode, ImageManager, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PulledImageInfo, SecretManager,
+    SecretSummary, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor, bind_unix_socket,
+    call_unix, call_unix_streaming, call_unix_with_timeout, handle_unix_stream,
+    handle_unix_stream_for_role, serve_unix_listener, serve_unix_listener_for_role,
+    serve_unix_listener_until, serve_unix_listener_while,
 };
 
 #[forbid(unsafe_code)]
@@ -35,6 +36,7 @@ mod server {
         Branch, BranchIntent, CoWDriver, DiffEntry, Lease, Snapshot, StateError, StateManager,
         StatusReport, Volume, VolumeMode,
     };
+    use zeroize::Zeroizing;
 
     use crate::peer_cred;
 
@@ -42,6 +44,7 @@ mod server {
     pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
     /// Hard cap on a single response frame read by `call_unix` (4 MiB).
     pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_SECRET_BYTES: usize = 64 * 1024;
     const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_CONCURRENT_CLIENTS: usize = 32;
     const DEFAULT_RUN_TIMEOUT_SECS: u64 = 60;
@@ -92,6 +95,31 @@ mod server {
         ) -> Result<WorkspaceExecOutcome, String> {
             self.execute(req)
         }
+
+        /// Variant that incrementally forwards guest output chunks while the microVM runs.
+        fn execute_streaming(
+            &self,
+            req: &WorkspaceExecRequest,
+            on_vmm_pid: &dyn Fn(u32),
+            _on_chunk: &dyn Fn(&str),
+        ) -> Result<WorkspaceExecOutcome, String> {
+            self.execute_with_pid_hook(req, on_vmm_pid)
+        }
+    }
+
+    /// Summary of a stored secret entry (never contains plaintext).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SecretSummary {
+        pub id: String,
+        pub consumer_id: String,
+    }
+
+    /// Pluggable server-side encrypted secret vault manager.
+    pub trait SecretManager: Send + Sync {
+        fn list(&self) -> Result<Vec<SecretSummary>, String>;
+        fn set(&self, id: &str, consumer_id: &str, value: &[u8]) -> Result<SecretSummary, String>;
+        fn remove(&self, id: &str) -> Result<bool, String>;
     }
 
     /// Summary of a pulled, cached OCI rootfs image.
@@ -186,10 +214,28 @@ mod server {
             command: Vec<String>,
             #[serde(default, skip_serializing_if = "Option::is_none")]
             timeout_secs: Option<u64>,
+            #[serde(default)]
+            stream: bool,
+        },
+        ImportVolume {
+            volume: String,
+            host_dir: String,
         },
         DiffBranch {
             volume: String,
             branch_id: String,
+        },
+        DiffBranchPatch {
+            branch_id: String,
+        },
+        SecretList {},
+        SecretSet {
+            id: String,
+            consumer_id: String,
+            value_hex: String,
+        },
+        SecretRemove {
+            id: String,
         },
         CommitBranch {
             volume: String,
@@ -229,6 +275,7 @@ mod server {
                         | Self::BranchVolume { .. }
                         | Self::RunWorkspace { .. }
                         | Self::DiffBranch { .. }
+                        | Self::DiffBranchPatch { .. }
                         | Self::DiscardBranch { .. }
                         | Self::ImageList {}
                 ),
@@ -283,6 +330,27 @@ mod server {
             branch_id: String,
             entries: Vec<DiffEntry>,
         },
+        DiffBranchPatch {
+            volume: String,
+            branch_id: String,
+            entries: Vec<DiffEntry>,
+            patch: String,
+            truncated: bool,
+        },
+        ImportVolume {
+            volume: String,
+            snapshot: String,
+        },
+        SecretList {
+            secrets: Vec<SecretSummary>,
+        },
+        SecretSet {
+            secret: SecretSummary,
+        },
+        SecretRemove {
+            id: String,
+            removed: bool,
+        },
         CommitBranch {
             volume: String,
             branch_id: String,
@@ -313,6 +381,9 @@ mod server {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
     pub enum ControlResponse {
+        Chunk {
+            data: String,
+        },
         Ok {
             result: ControlResult,
         },
@@ -388,6 +459,7 @@ mod server {
         planner_uids: Vec<u32>,
         executor: Option<Arc<dyn WorkspaceExecutor>>,
         image_manager: Option<Arc<dyn ImageManager>>,
+        secret_manager: Option<Arc<dyn SecretManager>>,
         planner_limits: PlannerLimits,
     }
 
@@ -413,6 +485,7 @@ mod server {
                 planner_uids,
                 executor: None,
                 image_manager: None,
+                secret_manager: None,
                 planner_limits: PlannerLimits::default(),
             }
         }
@@ -426,6 +499,12 @@ mod server {
         /// Attach a server-side `ImageManager` for `ImagePull` and `ImageList`.
         pub fn with_image_manager(mut self, manager: Arc<dyn ImageManager>) -> Self {
             self.image_manager = Some(manager);
+            self
+        }
+
+        /// Attach a server-side `SecretManager` for `SecretList`, `SecretSet`, and `SecretRemove`.
+        pub fn with_secret_manager(mut self, manager: Arc<dyn SecretManager>) -> Self {
+            self.secret_manager = Some(manager);
             self
         }
 
@@ -490,6 +569,17 @@ mod server {
             peer_pid: u32,
             raw: &[u8],
         ) -> ControlResponse {
+            self.handle_raw_line_as_peer_streaming(role, peer_pid, raw, &|_| {})
+        }
+
+        /// Variant of [`handle_raw_line_as_peer`] forwarding live chunks when `stream: true`.
+        pub fn handle_raw_line_as_peer_streaming(
+            &self,
+            role: ClientRole,
+            peer_pid: u32,
+            raw: &[u8],
+            on_chunk: &dyn Fn(&str),
+        ) -> ControlResponse {
             if raw.len() > MAX_REQUEST_BYTES {
                 return ControlResponse::err(
                     ErrorCode::RequestTooLarge,
@@ -505,7 +595,7 @@ mod server {
                     );
                 }
             };
-            self.handle_request_as_peer(role, peer_pid, req)
+            self.handle_request_as_peer_streaming(role, peer_pid, req, on_chunk)
         }
 
         /// Execute a validated `ControlRequest` as `ClientRole::Operator`.
@@ -525,6 +615,17 @@ mod server {
             role: ClientRole,
             peer_uid: u32,
             req: ControlRequest,
+        ) -> ControlResponse {
+            self.handle_request_as_peer_streaming(role, peer_uid, req, &|_| {})
+        }
+
+        /// Variant of [`handle_request_as_peer`] forwarding live output chunks when `stream: true`.
+        pub fn handle_request_as_peer_streaming(
+            &self,
+            role: ClientRole,
+            peer_uid: u32,
+            req: ControlRequest,
+            on_chunk: &dyn Fn(&str),
         ) -> ControlResponse {
             if !req.is_allowed_for(role) {
                 return ControlResponse::err(
@@ -573,8 +674,10 @@ mod server {
                 egress_allow,
                 command,
                 timeout_secs,
+                stream,
             } = req
             {
+                let sink: &dyn Fn(&str) = if stream { on_chunk } else { &|_| {} };
                 return handle_run_workspace(
                     &self.backend,
                     self.executor.as_deref(),
@@ -592,6 +695,7 @@ mod server {
                         command,
                         timeout_secs,
                     },
+                    sink,
                 );
             }
 
@@ -610,6 +714,114 @@ mod server {
                 ControlRequest::RunWorkspace { .. }
                 | ControlRequest::ImagePull { .. }
                 | ControlRequest::ImageList {} => unreachable!(),
+                ControlRequest::SecretList {} => {
+                    let Some(mgr) = self.secret_manager.as_deref() else {
+                        return ControlResponse::err(
+                            ErrorCode::Internal,
+                            "server has no SecretManager configured",
+                        );
+                    };
+                    match mgr.list() {
+                        Ok(secrets) => ControlResponse::ok(ControlResult::SecretList { secrets }),
+                        Err(msg) => ControlResponse::err(ErrorCode::Internal, msg),
+                    }
+                }
+                ControlRequest::SecretSet {
+                    id,
+                    consumer_id,
+                    value_hex,
+                } => {
+                    let Some(mgr) = self.secret_manager.as_deref() else {
+                        return ControlResponse::err(
+                            ErrorCode::Internal,
+                            "server has no SecretManager configured",
+                        );
+                    };
+                    if let Err(detail) = validate_id(&id) {
+                        return map_policy_err(HostPolicyError::InvalidId {
+                            kind: "secret",
+                            detail,
+                        });
+                    }
+                    if let Err(detail) = validate_id(&consumer_id) {
+                        return map_policy_err(HostPolicyError::InvalidId {
+                            kind: "secret_consumer",
+                            detail,
+                        });
+                    }
+                    let value = match decode_hex_secret(&value_hex) {
+                        Ok(v) => v,
+                        Err(msg) => return ControlResponse::err(ErrorCode::InvalidJson, msg),
+                    };
+                    let secret = match mgr.set(&id, &consumer_id, &value) {
+                        Ok(s) => s,
+                        Err(msg) => return ControlResponse::err(ErrorCode::Internal, msg),
+                    };
+                    if let Err(e) = guard
+                        .state
+                        .update_policy(|p| p.upsert_secret(SecretSpec { id }))
+                    {
+                        return map_state_err(e);
+                    }
+                    ControlResponse::ok(ControlResult::SecretSet { secret })
+                }
+                ControlRequest::SecretRemove { id } => {
+                    let Some(mgr) = self.secret_manager.as_deref() else {
+                        return ControlResponse::err(
+                            ErrorCode::Internal,
+                            "server has no SecretManager configured",
+                        );
+                    };
+                    if let Err(detail) = validate_id(&id) {
+                        return map_policy_err(HostPolicyError::InvalidId {
+                            kind: "secret",
+                            detail,
+                        });
+                    }
+                    let removed = match mgr.remove(&id) {
+                        Ok(r) => r,
+                        Err(msg) => return ControlResponse::err(ErrorCode::Internal, msg),
+                    };
+                    if let Err(e) = guard.state.update_policy(|p| {
+                        p.secrets.retain(|s| s.id != id);
+                        Ok(())
+                    }) {
+                        return map_state_err(e);
+                    }
+                    ControlResponse::ok(ControlResult::SecretRemove { id, removed })
+                }
+                ControlRequest::ImportVolume { volume, host_dir } => {
+                    match guard.state.import_dir(&volume, Path::new(&host_dir)) {
+                        Ok(snapshot) => {
+                            ControlResponse::ok(ControlResult::ImportVolume { volume, snapshot })
+                        }
+                        Err(e) => map_state_err(e),
+                    }
+                }
+                ControlRequest::DiffBranchPatch { branch_id } => {
+                    if role == ClientRole::Planner
+                        && let Some(resp) = check_planner_branch_owner(&mut guard, &branch_id)
+                    {
+                        return resp;
+                    }
+                    match guard.state.diff_branch_patch(&branch_id) {
+                        Ok(bp) => {
+                            if role == ClientRole::Planner
+                                && is_volume_sensitive(&mut guard, &bp.volume)
+                            {
+                                mark_planner_sensitive(&mut guard, peer_uid);
+                            }
+                            ControlResponse::ok(ControlResult::DiffBranchPatch {
+                                volume: bp.volume,
+                                branch_id: bp.branch_id,
+                                entries: bp.entries,
+                                patch: bp.patch,
+                                truncated: bp.truncated,
+                            })
+                        }
+                        Err(e) => map_state_err(e),
+                    }
+                }
                 ControlRequest::Status {} => handle_status(&mut guard),
                 ControlRequest::GetHostPolicy {} => match guard.state.policy() {
                     Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
@@ -1243,6 +1455,25 @@ mod server {
         timeout_secs: Option<u64>,
     }
 
+    fn decode_hex_secret(hex: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+        if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
+            return Err("secret value_hex must be valid even-length hex".into());
+        }
+        let byte_len = hex.len() / 2;
+        if byte_len > MAX_SECRET_BYTES {
+            return Err(format!(
+                "secret value exceeds {MAX_SECRET_BYTES} byte limit"
+            ));
+        }
+        let mut out = Zeroizing::new(Vec::with_capacity(byte_len));
+        for i in (0..hex.len()).step_by(2) {
+            let b = u8::from_str_radix(&hex[i..i + 2], 16)
+                .map_err(|_| "secret value_hex contains invalid hex digit".to_string())?;
+            out.push(b);
+        }
+        Ok(out)
+    }
+
     fn handle_run_workspace<D: CoWDriver>(
         backend: &Mutex<Backend<D>>,
         executor: Option<&dyn WorkspaceExecutor>,
@@ -1250,6 +1481,7 @@ mod server {
         role: ClientRole,
         peer_uid: u32,
         mut args: RunWorkspaceArgs,
+        on_chunk: &dyn Fn(&str),
     ) -> ControlResponse {
         if role == ClientRole::Planner {
             if args.intent == BranchIntent::Maint {
@@ -1352,7 +1584,7 @@ mod server {
             }
         };
         let exec_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            executor.execute_with_pid_hook(&exec_req, &on_vmm_pid)
+            executor.execute_streaming(&exec_req, &on_vmm_pid, on_chunk)
         }));
 
         let Ok(mut guard) = backend.lock() else {
@@ -1558,7 +1790,17 @@ mod server {
                     break;
                 }
                 ReadFrame::Line(line) => {
-                    let resp = server.handle_raw_line_as_peer(role, peer_uid, &line);
+                    let chunk_writer = Mutex::new(&mut writer);
+                    let on_chunk = |data: &str| {
+                        if let Ok(mut w) = chunk_writer.lock() {
+                            let frame = ControlResponse::Chunk {
+                                data: data.to_string(),
+                            };
+                            let _ = write_response(&mut *w, &frame);
+                        }
+                    };
+                    let resp =
+                        server.handle_raw_line_as_peer_streaming(role, peer_uid, &line, &on_chunk);
                     write_response(&mut writer, &resp)?;
                 }
             }
@@ -1710,16 +1952,87 @@ mod server {
         }
 
         let mut reader = BufReader::new(stream);
-        match read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)? {
-            ReadFrame::Line(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
-            ReadFrame::Eof => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "control server closed connection without response",
-            )),
-            ReadFrame::TooLarge => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("control response exceeds {MAX_RESPONSE_BYTES} byte limit"),
-            )),
+        loop {
+            match read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)? {
+                ReadFrame::Line(bytes) => {
+                    let resp: ControlResponse =
+                        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                    if matches!(resp, ControlResponse::Chunk { .. }) {
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                ReadFrame::Eof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "control server closed connection without response",
+                    ));
+                }
+                ReadFrame::TooLarge => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("control response exceeds {MAX_RESPONSE_BYTES} byte limit"),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Send one typed request and invoke `on_chunk` for each live `ControlResponse::Chunk` frame
+    /// received before the terminal `Ok` or `Error` response.
+    pub fn call_unix_streaming<F: FnMut(&str)>(
+        socket_path: &Path,
+        req: &ControlRequest,
+        mut on_chunk: F,
+    ) -> io::Result<ControlResponse> {
+        let timeout = match req {
+            ControlRequest::RunWorkspace { timeout_secs, .. } => Duration::from_secs(
+                timeout_secs
+                    .unwrap_or(DEFAULT_RUN_TIMEOUT_SECS)
+                    .saturating_add(30)
+                    .min(MAX_RUN_TIMEOUT_SECS.saturating_add(30)),
+            ),
+            ControlRequest::ImagePull { .. } => Duration::from_secs(300),
+            _ => SOCKET_IO_TIMEOUT,
+        };
+        let mut stream = UnixStream::connect(socket_path)?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+        let mut payload = serde_json::to_vec(req).map_err(io::Error::other)?;
+        payload.push(b'\n');
+        if let Err(err) = stream.write_all(&payload).and_then(|()| stream.flush())
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            )
+        {
+            return Err(err);
+        }
+
+        let mut reader = BufReader::new(stream);
+        loop {
+            match read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)? {
+                ReadFrame::Line(bytes) => {
+                    let resp: ControlResponse =
+                        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                    match resp {
+                        ControlResponse::Chunk { data } => on_chunk(&data),
+                        terminal => return Ok(terminal),
+                    }
+                }
+                ReadFrame::Eof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "control server closed connection without response",
+                    ));
+                }
+                ReadFrame::TooLarge => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("control response exceeds {MAX_RESPONSE_BYTES} byte limit"),
+                    ));
+                }
+            }
         }
     }
 }

@@ -7,7 +7,7 @@ homepage.workspace = true
 description = "Unified Layer 1 supervisor and Stage 1 vertical-slice CLI for Alembic"
 
 [features]
-test-hooks = ["alembic-egress-proxy/test-hooks"]
+test-hooks = ["alembic-egress-proxy/test-hooks", "alembic-oci-fetcher/test-hooks"]
 
 [dependencies]
 alembic-control-api = { path = "../control-api" }

@@ -9,11 +9,12 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use alembic_control_api::{
-    ImageManager, PulledImageInfo, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
+    ImageManager, PulledImageInfo, SecretManager, SecretSummary, WorkspaceExecOutcome,
+    WorkspaceExecRequest, WorkspaceExecutor,
 };
 use alembic_egress_proxy::{
     AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer, build_tls_client_config,
@@ -27,14 +28,15 @@ use alembic_secret_broker::{
     InjectedSecretDir, SecretVault, is_ram_backed_mount, sweep_stale_ram_dirs,
 };
 use alembic_vmm::{
-    BoxConfig, EgressVsockBridge, ResourceLimits, StateMount, run_ephemeral_with_hook,
+    BoxConfig, EgressVsockBridge, ResourceLimits, StateMount, cgroup::detect_cgroup_parent,
+    run_ephemeral_streaming,
 };
 use serde::{Deserialize, Serialize};
 use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager, VolumeMode};
 
 use crate::{
     EGRESS_GUEST_LOCAL_PORT, EGRESS_VSOCK_PORT, EgressProxyHandle, RunDirGuard, RuntimeAssets,
-    next_egress_cid,
+    RuntimeAssetsConfig, next_egress_cid,
 };
 
 static DAEMON_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -178,6 +180,8 @@ pub struct DaemonConfig {
     pub branch_quota_bytes: Option<u64>,
     #[serde(default)]
     pub cgroup_strict: Option<bool>,
+    #[serde(default)]
+    pub assets: RuntimeAssetsConfig,
 }
 
 impl DaemonConfig {
@@ -244,7 +248,7 @@ pub struct VmmWorkspaceExecutor {
     pub egress_policies: BTreeMap<String, EgressPolicy>,
     pub allowed_rootfs: BTreeMap<String, PathBuf>,
     pub oci_cache: Option<OciCacheStore>,
-    pub secret_vault: Option<(Arc<SecretVault>, PathBuf)>,
+    pub secret_vault: Option<(Arc<Mutex<SecretVault>>, PathBuf)>,
     pub extra_ca_pem: Option<Vec<u8>>,
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
     pub cgroup_strict: bool,
@@ -361,6 +365,7 @@ impl VmmWorkspaceExecutor {
         &self,
         req: &WorkspaceExecRequest,
         on_vmm_pid: &dyn Fn(u32),
+        on_chunk: &dyn Fn(&str),
     ) -> Result<WorkspaceExecOutcome, String> {
         let rootfs_dir = self.resolve_rootfs(req.rootfs.as_deref())?;
         let egress_pol = self.resolve_egress_policy(req)?;
@@ -389,9 +394,14 @@ impl VmmWorkspaceExecutor {
             }
             let _ = sweep_stale_ram_dirs(ram_root, "alembic-sec-");
             let ram_dir = ram_root.join(format!("alembic-sec-{}-{seq}", std::process::id()));
-            let injected = vault
-                .inject_many_into_ram_dir(&ram_dir, &req.workspace.id, &req.workspace.secrets)
-                .map_err(|e| format!("secret injection failed: {e}"))?;
+            let injected = {
+                let guard = vault
+                    .lock()
+                    .map_err(|_| "secret vault lock poisoned".to_string())?;
+                guard
+                    .inject_many_into_ram_dir(&ram_dir, &req.workspace.id, &req.workspace.secrets)
+                    .map_err(|e| format!("secret injection failed: {e}"))?
+            };
             Some(injected)
         };
 
@@ -465,7 +475,7 @@ impl VmmWorkspaceExecutor {
             virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
         };
 
-        let res = run_ephemeral_with_hook(&cfg, req.timeout, on_vmm_pid);
+        let res = run_ephemeral_streaming(&cfg, req.timeout, on_vmm_pid, |chunk| on_chunk(chunk));
         drop(injected_secrets);
         drop(egress_proxy_handle);
         let outcome = res.map_err(|e| e.to_string())?;
@@ -478,7 +488,7 @@ impl VmmWorkspaceExecutor {
 
 impl WorkspaceExecutor for VmmWorkspaceExecutor {
     fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
-        self.execute_inner(req, &|_| {})
+        self.execute_inner(req, &|_| {}, &|_| {})
     }
 
     fn execute_with_pid_hook(
@@ -486,8 +496,317 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
         req: &WorkspaceExecRequest,
         on_vmm_pid: &dyn Fn(u32),
     ) -> Result<WorkspaceExecOutcome, String> {
-        self.execute_inner(req, on_vmm_pid)
+        self.execute_inner(req, on_vmm_pid, &|_| {})
     }
+
+    fn execute_streaming(
+        &self,
+        req: &WorkspaceExecRequest,
+        on_vmm_pid: &dyn Fn(u32),
+        on_chunk: &dyn Fn(&str),
+    ) -> Result<WorkspaceExecOutcome, String> {
+        self.execute_inner(req, on_vmm_pid, on_chunk)
+    }
+}
+
+/// Server-side secret vault manager sharing `Arc<Mutex<SecretVault>>` with `VmmWorkspaceExecutor`.
+pub struct DaemonSecretManager {
+    vault: Arc<Mutex<SecretVault>>,
+}
+
+impl DaemonSecretManager {
+    pub fn new(vault: Arc<Mutex<SecretVault>>) -> Self {
+        Self { vault }
+    }
+}
+
+impl SecretManager for DaemonSecretManager {
+    fn list(&self) -> Result<Vec<SecretSummary>, String> {
+        let guard = self
+            .vault
+            .lock()
+            .map_err(|_| "secret vault lock poisoned".to_string())?;
+        Ok(guard
+            .list()
+            .into_iter()
+            .map(|(id, consumer_id)| SecretSummary {
+                id: id.to_string(),
+                consumer_id: consumer_id.to_string(),
+            })
+            .collect())
+    }
+
+    fn set(&self, id: &str, consumer_id: &str, value: &[u8]) -> Result<SecretSummary, String> {
+        let mut guard = self
+            .vault
+            .lock()
+            .map_err(|_| "secret vault lock poisoned".to_string())?;
+        guard
+            .seal(id, consumer_id, value)
+            .map_err(|e| e.to_string())?;
+        Ok(SecretSummary {
+            id: id.to_string(),
+            consumer_id: consumer_id.to_string(),
+        })
+    }
+
+    fn remove(&self, id: &str) -> Result<bool, String> {
+        let mut guard = self
+            .vault
+            .lock()
+            .map_err(|_| "secret vault lock poisoned".to_string())?;
+        guard.remove(id).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: DoctorStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub checks: Vec<DoctorCheck>,
+}
+
+fn check_binary_version(name: &str, bin: &Path) -> DoctorCheck {
+    match Command::new(bin).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("ok")
+                .trim()
+                .to_string();
+            DoctorCheck {
+                name: name.to_string(),
+                status: DoctorStatus::Ok,
+                detail: format!("{} ({line})", bin.display()),
+            }
+        }
+        Ok(out) => DoctorCheck {
+            name: name.to_string(),
+            status: DoctorStatus::Fail,
+            detail: format!("{} exited with {}", bin.display(), out.status),
+        },
+        Err(err) => DoctorCheck {
+            name: name.to_string(),
+            status: DoctorStatus::Fail,
+            detail: format!("{} unavailable: {err}", bin.display()),
+        },
+    }
+}
+
+/// Inspect host prerequisites required by `alembicd`.
+pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport {
+    let assets = RuntimeAssets::resolve(Some(&cfg.assets));
+    let mut checks = Vec::new();
+
+    // 1. /dev/kvm read/write
+    let kvm_path = Path::new("/dev/kvm");
+    let kvm_check = match fs::OpenOptions::new().read(true).write(true).open(kvm_path) {
+        Ok(_) => DoctorCheck {
+            name: "kvm".into(),
+            status: DoctorStatus::Ok,
+            detail: "/dev/kvm accessible (rw)".into(),
+        },
+        Err(err) => DoctorCheck {
+            name: "kvm".into(),
+            status: DoctorStatus::Fail,
+            detail: format!("/dev/kvm unavailable: {err}"),
+        },
+    };
+    checks.push(kvm_check);
+
+    // 2. cloud-hypervisor & 3. virtiofsd
+    checks.push(check_binary_version(
+        "cloud_hypervisor",
+        &assets.cloud_hypervisor_bin,
+    ));
+    checks.push(check_binary_version("virtiofsd", &assets.virtiofsd_bin));
+
+    // 4. guest kernel & initramfs
+    let kernel_ok = fs::metadata(&assets.kernel).is_ok_and(|m| m.is_file());
+    let initramfs_detail = match &assets.initramfs {
+        Some(p) if fs::metadata(p).is_ok_and(|m| m.is_file()) => {
+            format!(", initramfs={}", p.display())
+        }
+        Some(p) => format!(", initramfs MISSING ({})", p.display()),
+        None => String::new(),
+    };
+    let initramfs_missing = assets
+        .initramfs
+        .as_ref()
+        .is_some_and(|p| !fs::metadata(p).is_ok_and(|m| m.is_file()));
+    checks.push(DoctorCheck {
+        name: "guest_kernel".into(),
+        status: if kernel_ok && !initramfs_missing {
+            DoctorStatus::Ok
+        } else {
+            DoctorStatus::Fail
+        },
+        detail: format!("kernel={}{initramfs_detail}", assets.kernel.display()),
+    });
+
+    // 5. cgroup v2 delegation
+    let strict = cfg.cgroup_strict.unwrap_or(false)
+        || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
+    let cgroup_check = if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        DoctorCheck {
+            name: "cgroup_v2".into(),
+            status: if strict {
+                DoctorStatus::Fail
+            } else {
+                DoctorStatus::Warn
+            },
+            detail: "cgroup v2 controller file missing at /sys/fs/cgroup/cgroup.controllers".into(),
+        }
+    } else {
+        match detect_cgroup_parent() {
+            Ok(parent) => {
+                let ctrls = fs::read_to_string(parent.join("cgroup.controllers"))
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let has_all = ["cpu", "memory", "pids"]
+                    .iter()
+                    .all(|c| ctrls.split(',').any(|x| x == *c));
+                let writable = fs::OpenOptions::new()
+                    .write(true)
+                    .open(parent.join("cgroup.subtree_control"))
+                    .is_ok();
+                let status = if has_all && writable {
+                    DoctorStatus::Ok
+                } else if strict {
+                    DoctorStatus::Fail
+                } else {
+                    DoctorStatus::Warn
+                };
+                DoctorCheck {
+                    name: "cgroup_v2".into(),
+                    status,
+                    detail: format!(
+                        "parent={} controllers=[{ctrls}] subtree_writable={writable}",
+                        parent.display()
+                    ),
+                }
+            }
+            Err(err) => DoctorCheck {
+                name: "cgroup_v2".into(),
+                status: if strict {
+                    DoctorStatus::Fail
+                } else {
+                    DoctorStatus::Warn
+                },
+                detail: format!("unable to detect cgroup v2 parent: {err}"),
+            },
+        }
+    };
+    checks.push(cgroup_check);
+
+    // 6. storage driver + btrfs squota probe
+    let storage_check = match detect_driver(root, driver) {
+        Ok(DriverKind::Btrfs) => {
+            let btrfs_ok = Command::new("btrfs")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            let squota_note = if root.exists() {
+                match Command::new("btrfs")
+                    .args(["qgroup", "show"])
+                    .arg(root)
+                    .output()
+                {
+                    Ok(out) if out.status.success() => "qgroup/squota active",
+                    _ => "qgroup not yet enabled (enabled on first branch)",
+                }
+            } else {
+                "root directory does not exist yet"
+            };
+            DoctorCheck {
+                name: "storage_driver".into(),
+                status: if btrfs_ok {
+                    DoctorStatus::Ok
+                } else {
+                    DoctorStatus::Fail
+                },
+                detail: format!("btrfs ({}, {squota_note})", root.display()),
+            }
+        }
+        Ok(DriverKind::Dir) => DoctorCheck {
+            name: "storage_driver".into(),
+            status: DoctorStatus::Warn,
+            detail: format!(
+                "dir fallback at {} (no Btrfs CoW or squota isolation)",
+                root.display()
+            ),
+        },
+        Err(err) => DoctorCheck {
+            name: "storage_driver".into(),
+            status: DoctorStatus::Fail,
+            detail: err,
+        },
+    };
+    checks.push(storage_check);
+
+    // 7. secrets RAM root
+    let ram_root = cfg
+        .secrets_ram_root
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/dev/shm"));
+    let ram_ok = is_ram_backed_mount(&ram_root);
+    checks.push(DoctorCheck {
+        name: "secrets_ram_root".into(),
+        status: if ram_ok {
+            DoctorStatus::Ok
+        } else {
+            DoctorStatus::Fail
+        },
+        detail: format!(
+            "{} ({})",
+            ram_root.display(),
+            if ram_ok {
+                "verified tmpfs/ramfs"
+            } else {
+                "NOT RAM-backed"
+            }
+        ),
+    });
+
+    let ok = checks.iter().all(|c| c.status != DoctorStatus::Fail);
+    DoctorReport { ok, checks }
+}
+
+pub fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    for c in &report.checks {
+        let tag = match c.status {
+            DoctorStatus::Ok => "OK",
+            DoctorStatus::Warn => "WARN",
+            DoctorStatus::Fail => "FAIL",
+        };
+        out.push_str(&format!("[{tag:4}] {:18} {}\n", c.name, c.detail));
+    }
+    out.push_str(if report.ok {
+        "doctor: OK\n"
+    } else {
+        "doctor: FAILED\n"
+    });
+    out
 }
 
 pub const DEFAULT_OCI_CACHE_VOLUME: &str = "oci-cache";
@@ -501,7 +820,7 @@ pub struct DaemonImageManager {
     pub cache: OciCacheStore,
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
     pub extra_egress_targets: Vec<AllowedTarget>,
-    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(feature = "test-hooks")]
     pub allow_private_ips_for_test: bool,
 }
 
@@ -521,7 +840,7 @@ impl DaemonImageManager {
             cache,
             dns_resolver: None,
             extra_egress_targets: Vec::new(),
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(feature = "test-hooks")]
             allow_private_ips_for_test: false,
         }
     }
@@ -569,7 +888,7 @@ impl DaemonImageManager {
 
         let host = FetcherBoxHost {
             dns_resolver: self.dns_resolver.clone(),
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(feature = "test-hooks")]
             allow_private_ips_for_test: self.allow_private_ips_for_test,
             extra_egress_targets: self.extra_egress_targets.clone(),
             ..FetcherBoxHost::default()
@@ -808,5 +1127,40 @@ mod tests {
                 .unwrap_err()
                 .contains("fail closed")
         );
+    }
+
+    #[test]
+    fn runtime_assets_resolve_prefers_config_over_defaults_and_doctor_serializes() {
+        let cfg = RuntimeAssetsConfig {
+            kernel: Some(PathBuf::from("/custom/bzImage")),
+            cloud_hypervisor_bin: Some(PathBuf::from("/custom/ch")),
+            ..RuntimeAssetsConfig::default()
+        };
+        let resolved = RuntimeAssets::resolve(Some(&cfg));
+        assert_eq!(resolved.kernel, PathBuf::from("/custom/bzImage"));
+        assert_eq!(resolved.cloud_hypervisor_bin, PathBuf::from("/custom/ch"));
+
+        let report = DoctorReport {
+            ok: false,
+            checks: vec![
+                DoctorCheck {
+                    name: "kvm".into(),
+                    status: DoctorStatus::Ok,
+                    detail: "ok".into(),
+                },
+                DoctorCheck {
+                    name: "virtiofsd".into(),
+                    status: DoctorStatus::Fail,
+                    detail: "missing".into(),
+                },
+            ],
+        };
+        let formatted = format_doctor_report(&report);
+        assert!(formatted.contains("[OK  ] kvm"));
+        assert!(formatted.contains("[FAIL] virtiofsd"));
+        assert!(formatted.contains("doctor: FAILED"));
+        let json = serde_json::to_string(&report).unwrap();
+        let parsed: DoctorReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, report);
     }
 }

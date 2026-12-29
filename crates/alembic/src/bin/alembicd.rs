@@ -6,14 +6,14 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use alembic::RuntimeAssets;
 use alembic::daemon::{
-    DaemonConfig, DaemonImageManager, DriverKind, VmmWorkspaceExecutor, bind_role_socket,
-    detect_driver,
+    DaemonConfig, DaemonImageManager, DaemonSecretManager, DriverKind, VmmWorkspaceExecutor,
+    bind_role_socket, detect_driver, format_doctor_report, run_doctor,
 };
 use alembic_control_api::{
     ClientRole, ControlServer, current_euid, install_shutdown_handler, serve_unix_listener_while,
@@ -43,9 +43,15 @@ struct DaemonOpts {
     planner_uid: Option<u32>,
     extra_ca_cert: Option<PathBuf>,
     config_path: Option<PathBuf>,
+    doctor: bool,
+    json: bool,
 }
 
 fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
+    let (doctor, rest) = match args.first().map(String::as_str) {
+        Some("doctor") => (true, &args[1..]),
+        _ => (false, args),
+    };
     let mut opts = DaemonOpts {
         root: env_path("ALEMBIC_STATE_ROOT", DEFAULT_ROOT),
         driver: env::var("ALEMBIC_STATE_DRIVER").unwrap_or_else(|_| "auto".into()),
@@ -54,41 +60,47 @@ fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
         planner_uid: None,
         extra_ca_cert: env::var_os("ALEMBIC_EXTRA_CA_CERT").map(PathBuf::from),
         config_path: env::var_os("ALEMBIC_CONFIG").map(PathBuf::from),
+        doctor,
+        json: false,
     };
     let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    while i < rest.len() {
+        match rest[i].as_str() {
             "-h" | "--help" => return Ok(None),
-            "--root" if i + 1 < args.len() => {
-                opts.root = PathBuf::from(&args[i + 1]);
+            "--json" if opts.doctor => {
+                opts.json = true;
+                i += 1;
+            }
+            "--root" if i + 1 < rest.len() => {
+                opts.root = PathBuf::from(&rest[i + 1]);
                 i += 2;
             }
-            "--driver" if i + 1 < args.len() => {
-                opts.driver = args[i + 1].clone();
+            "--driver" if i + 1 < rest.len() => {
+                opts.driver = rest[i + 1].clone();
                 i += 2;
             }
-            "--operator-sock" if i + 1 < args.len() => {
-                opts.operator_sock = PathBuf::from(&args[i + 1]);
+            "--operator-sock" if i + 1 < rest.len() => {
+                opts.operator_sock = PathBuf::from(&rest[i + 1]);
                 i += 2;
             }
-            "--planner-sock" if i + 1 < args.len() => {
-                opts.planner_sock = PathBuf::from(&args[i + 1]);
+            "--planner-sock" if i + 1 < rest.len() => {
+                opts.planner_sock = PathBuf::from(&rest[i + 1]);
                 i += 2;
             }
-            "--planner-uid" if i + 1 < args.len() => {
-                let raw = &args[i + 1];
+            "--planner-uid" if i + 1 < rest.len() => {
+                let raw = &rest[i + 1];
                 opts.planner_uid = Some(
                     raw.parse::<u32>()
                         .map_err(|e| format!("invalid --planner-uid '{raw}': {e}"))?,
                 );
                 i += 2;
             }
-            "--extra-ca-cert" if i + 1 < args.len() => {
-                opts.extra_ca_cert = Some(PathBuf::from(&args[i + 1]));
+            "--extra-ca-cert" if i + 1 < rest.len() => {
+                opts.extra_ca_cert = Some(PathBuf::from(&rest[i + 1]));
                 i += 2;
             }
-            "--config" if i + 1 < args.len() => {
-                opts.config_path = Some(PathBuf::from(&args[i + 1]));
+            "--config" if i + 1 < rest.len() => {
+                opts.config_path = Some(PathBuf::from(&rest[i + 1]));
                 i += 2;
             }
             other => return Err(format!("unknown flag: {other}")),
@@ -103,7 +115,8 @@ fn print_usage() {
          Usage:\n\
          \x20 alembicd [--root <dir>] [--driver auto|btrfs|dir] [--config <json>]\n\
          \x20          [--operator-sock <path>] [--planner-sock <path>]\n\
-         \x20          [--planner-uid <uid>] [--extra-ca-cert <pem>]"
+         \x20          [--planner-uid <uid>] [--extra-ca-cert <pem>]\n\
+         \x20 alembicd doctor [--root <dir>] [--driver auto|btrfs|dir] [--config <json>] [--json]"
     );
 }
 
@@ -143,7 +156,7 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         return Err("missing /dev/kvm: KVM hardware virtualization is required".into());
     }
 
-    let assets = RuntimeAssets::from_env();
+    let assets = RuntimeAssets::resolve(Some(&cfg.assets));
     let oci_cache = OciCacheStore::new(opts.root.join("oci/cache.json"));
     let mut executor = VmmWorkspaceExecutor::new(assets.clone(), opts.root.join("runtime"));
     executor.oci_cache = Some(oci_cache.clone());
@@ -153,6 +166,7 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     executor.allowed_rootfs = cfg.allowed_rootfs;
     executor.cgroup_strict = cfg.cgroup_strict.unwrap_or(false);
 
+    let mut secret_manager: Option<Arc<DaemonSecretManager>> = None;
     if let (Some(vault_path), Some(key_path)) = (&cfg.secrets_vault, &cfg.secrets_key_file) {
         let ram_root = cfg
             .secrets_ram_root
@@ -184,7 +198,11 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
                 Ok(())
             })
             .map_err(|e| format!("sync vault secrets into host policy: {e}"))?;
-        executor.secret_vault = Some((Arc::new(vault), ram_root));
+        let shared_vault = Arc::new(Mutex::new(vault));
+        secret_manager = Some(Arc::new(DaemonSecretManager::new(Arc::clone(
+            &shared_vault,
+        ))));
+        executor.secret_vault = Some((shared_vault, ram_root));
     }
 
     let extra_ca_cert = opts.extra_ca_cert.or(cfg.extra_ca_cert);
@@ -205,11 +223,13 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     ));
     let op_uid = current_euid();
     let planner_uid = opts.planner_uid.or(cfg.planner_uid).unwrap_or(op_uid);
-    let server = Arc::new(
-        ControlServer::with_uids(state, vec![op_uid], vec![planner_uid])
-            .with_executor(Arc::new(executor))
-            .with_image_manager(image_manager),
-    );
+    let mut ctl = ControlServer::with_uids(state, vec![op_uid], vec![planner_uid])
+        .with_executor(Arc::new(executor))
+        .with_image_manager(image_manager);
+    if let Some(sm) = secret_manager {
+        ctl = ctl.with_secret_manager(sm);
+    }
+    let server = Arc::new(ctl);
     server.reconcile_policy()?;
 
     let op_listener = bind_role_socket(&opts.operator_sock, true)
@@ -260,6 +280,36 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if opts.doctor {
+        let cfg = match &opts.config_path {
+            Some(path) => match DaemonConfig::load(path) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(1);
+                }
+            },
+            None => DaemonConfig::default(),
+        };
+        let report = run_doctor(&opts.root, &opts.driver, &cfg);
+        if opts.json {
+            match serde_json::to_string_pretty(&report) {
+                Ok(s) => println!("{s}"),
+                Err(e) => {
+                    eprintln!("error: serialize doctor report: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            print!("{}", format_doctor_report(&report));
+        }
+        return if report.ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
 
     let kind = match detect_driver(&opts.root, &opts.driver) {
         Ok(k) => k,

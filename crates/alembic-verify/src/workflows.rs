@@ -143,7 +143,10 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
             })
         })
         .map_err(|e| format!("register synth-token in host policy: {e}"))?;
-    executor.secret_vault = Some((Arc::new(vault), shm_root.to_path_buf()));
+    executor.secret_vault = Some((
+        Arc::new(std::sync::Mutex::new(vault)),
+        shm_root.to_path_buf(),
+    ));
 
     let uid = current_euid();
     let server = Arc::new(
@@ -278,6 +281,7 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
                     .into(),
             ],
             timeout_secs: Some(30),
+            stream: false,
         },
     )
     .map_err(|e| format!("workflow 2 RunWorkspace RPC failed: {e}"))?;
@@ -441,6 +445,7 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
                 "cat /var/lib/app/summary.txt".into(),
             ],
             timeout_secs: Some(30),
+            stream: false,
         },
     )
     .map_err(|e| format!("workflow 4 planner sensitive run failed: {e}"))?;
@@ -537,6 +542,7 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
                     egress_allow: vec![],
                     command: vec!["/bin/sqlite3".into(), db_path, sql],
                     timeout_secs: Some(30),
+                    stream: false,
                 },
             )
             .map_err(|e| format!("wf5 worker {idx} RPC failed: {e}"))?;

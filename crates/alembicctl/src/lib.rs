@@ -4,14 +4,16 @@
 
 use std::env;
 use std::fmt;
-use std::fs;
-use std::io::{BufRead, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alembic_control_api::{
-    ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, call_unix,
+    ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, SecretSummary,
+    call_unix, call_unix_streaming,
 };
 use alembic_gatekeeper::{
     EgressClass, HostPolicy, Integrity, MountIntent, MountSpec, OverrideGrant, Sensitivity,
@@ -20,6 +22,13 @@ use alembic_gatekeeper::{
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use state_btrfs::{Branch, BranchIntent, DiffEntry, Lease, Snapshot, Volume, VolumeMode};
+use zeroize::Zeroizing;
+
+#[cfg(target_arch = "aarch64")]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o400000;
+const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 
 /// Default operator Control API Unix domain socket path.
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/alembic/control.sock";
@@ -78,6 +87,22 @@ pub enum Command {
         sensitivity: Sensitivity,
         integrity: Integrity,
     },
+    VolumesImport {
+        volume: String,
+        host_dir: PathBuf,
+    },
+    Diff {
+        branch_id: String,
+    },
+    SecretList,
+    SecretSet {
+        id: String,
+        consumer_id: String,
+        value_file: Option<PathBuf>,
+    },
+    SecretRemove {
+        id: String,
+    },
     Label {
         volume: String,
         sensitivity: Sensitivity,
@@ -86,6 +111,7 @@ pub enum Command {
     Run {
         volume: String,
         branch_id: Option<String>,
+        workspace_id: Option<String>,
         egress: EgressClass,
         egress_allow: Vec<EgressTarget>,
         integrity: Integrity,
@@ -140,12 +166,17 @@ pub fn usage_text() -> &'static str {
        status\n\
        volumes\n\
        volumes init <name> [--mode branchable|exclusive] [--sensitivity sensitive|public] [--integrity trusted|untrusted]\n\
+       volumes import <vol> <host-dir>\n\
        label <volume> --sensitivity sensitive|public --integrity trusted|untrusted\n\
-       run --volume <vol> [--branch <id>] [--egress none|restricted:<policy>|unrestricted]\n\
+       run --volume <vol> [--branch <id>] [--workspace-id <id>] [--egress none|restricted:<policy>|unrestricted]\n\
            [--egress-allow <host:port>]... [--integrity untrusted|trusted] [--secret <id>]...\n\
            [--override <grant.json>] [--rootfs <dir>] [--yes|--no] [--declassify] -- <cmd...>\n\
+       diff <branch-id>\n\
        rewind <volume> <snapshot>\n\
        discard <branch-id>\n\
+       secret list\n\
+       secret set <id> --consumer <workspace-id> [--value-file <path>]\n\
+       secret rm <id>\n\
        image pull <ref> [--name <alias>]\n\
        image ls\n\
        override sign --spec-hash <sha256> --egress none|restricted:<policy>|unrestricted\n\
@@ -302,8 +333,10 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, CliError> {
         "volumes" => parse_volumes_cmd(&rest[1..])?,
         "label" => parse_label_cmd(&rest[1..])?,
         "run" => parse_run_cmd(&rest[1..])?,
+        "diff" => parse_diff_cmd(&rest[1..])?,
         "rewind" => parse_rewind_cmd(&rest[1..])?,
         "discard" => parse_discard_cmd(&rest[1..])?,
+        "secret" => parse_secret_cmd(&rest[1..])?,
         "image" => parse_image_cmd(&rest[1..])?,
         "override" => parse_override_cmd(&rest[1..])?,
         other => {
@@ -320,9 +353,20 @@ fn parse_volumes_cmd(args: &[String]) -> Result<Command, CliError> {
     if args.is_empty() || (args.len() == 1 && args[0] == "list") {
         return Ok(Command::VolumesList);
     }
+    if args[0] == "import" {
+        if args.len() != 3 || args[1].starts_with('-') || args[2].starts_with('-') {
+            return Err(CliError::Usage(
+                "volumes import requires exactly two arguments: <vol> <host-dir>".into(),
+            ));
+        }
+        return Ok(Command::VolumesImport {
+            volume: args[1].clone(),
+            host_dir: PathBuf::from(&args[2]),
+        });
+    }
     if args[0] != "init" {
         return Err(CliError::Usage(format!(
-            "unknown volumes subcommand '{}' (expected 'init' or no args to list)",
+            "unknown volumes subcommand '{}' (expected 'init', 'import', or no args to list)",
             args[0]
         )));
     }
@@ -405,6 +449,7 @@ fn parse_label_cmd(args: &[String]) -> Result<Command, CliError> {
 fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
     let mut volume: Option<String> = None;
     let mut branch_id: Option<String> = None;
+    let mut workspace_id: Option<String> = None;
     let mut egress = EgressClass::None;
     let mut egress_allow: Vec<EgressTarget> = Vec::new();
     let mut integrity = Integrity::Untrusted;
@@ -426,6 +471,12 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
             volume = Some(take_opt_value(args, &mut i, "--volume")?);
         } else if a == "--branch" || a.starts_with("--branch=") {
             branch_id = Some(take_opt_value(args, &mut i, "--branch")?);
+        } else if a == "--workspace-id" || a.starts_with("--workspace-id=") {
+            let id = take_opt_value(args, &mut i, "--workspace-id")?;
+            if id.is_empty() {
+                return Err(CliError::Usage("--workspace-id must be non-empty".into()));
+            }
+            workspace_id = Some(id);
         } else if a == "--egress" || a.starts_with("--egress=") {
             egress = parse_egress(&take_opt_value(args, &mut i, "--egress")?)?;
         } else if a == "--egress-allow" || a.starts_with("--egress-allow=") {
@@ -484,6 +535,7 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
     Ok(Command::Run {
         volume,
         branch_id,
+        workspace_id,
         egress,
         egress_allow,
         integrity,
@@ -494,6 +546,81 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
         declassify,
         command,
     })
+}
+
+fn parse_diff_cmd(args: &[String]) -> Result<Command, CliError> {
+    if args.len() != 1 || args[0].starts_with('-') {
+        return Err(CliError::Usage(
+            "diff requires exactly one argument: <branch-id>".into(),
+        ));
+    }
+    Ok(Command::Diff {
+        branch_id: args[0].clone(),
+    })
+}
+
+fn parse_secret_cmd(args: &[String]) -> Result<Command, CliError> {
+    if args.is_empty() {
+        return Err(CliError::Usage(
+            "secret requires subcommand: 'list', 'set', or 'rm'".into(),
+        ));
+    }
+    match args[0].as_str() {
+        "list" | "ls" => {
+            if args.len() > 1 {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument for secret list: {}",
+                    args[1]
+                )));
+            }
+            Ok(Command::SecretList)
+        }
+        "rm" | "remove" => {
+            if args.len() != 2 || args[1].starts_with('-') {
+                return Err(CliError::Usage(
+                    "secret rm requires exactly one argument: <id>".into(),
+                ));
+            }
+            Ok(Command::SecretRemove {
+                id: args[1].clone(),
+            })
+        }
+        "set" => {
+            let mut id: Option<String> = None;
+            let mut consumer_id: Option<String> = None;
+            let mut value_file: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--consumer" || a.starts_with("--consumer=") {
+                    consumer_id = Some(take_opt_value(args, &mut i, "--consumer")?);
+                } else if a == "--value-file" || a.starts_with("--value-file=") {
+                    value_file = Some(PathBuf::from(take_opt_value(args, &mut i, "--value-file")?));
+                } else if a.starts_with('-') {
+                    return Err(CliError::Usage(format!(
+                        "unknown flag for secret set: {a} (secret values must be passed via stdin or --value-file, never argv)"
+                    )));
+                } else if id.is_none() {
+                    id = Some(args[i].clone());
+                    i += 1;
+                } else {
+                    return Err(CliError::Usage(format!(
+                        "unexpected positional argument for secret set: {a}"
+                    )));
+                }
+            }
+            Ok(Command::SecretSet {
+                id: id.ok_or_else(|| CliError::Usage("secret set requires <id>".into()))?,
+                consumer_id: consumer_id.ok_or_else(|| {
+                    CliError::Usage("secret set requires --consumer <workspace-id>".into())
+                })?,
+                value_file,
+            })
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown secret subcommand '{other}' (expected 'list', 'set', or 'rm')"
+        ))),
+    }
 }
 
 fn parse_rewind_cmd(args: &[String]) -> Result<Command, CliError> {
@@ -758,6 +885,9 @@ fn send_rpc(socket: &Path, req: &ControlRequest) -> Result<ControlResult, CliErr
             spec_hash,
             reasons,
         }),
+        ControlResponse::Chunk { .. } => {
+            Err(CliError::Io("unexpected streaming Chunk response".into()))
+        }
     }
 }
 
@@ -1115,6 +1245,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
     err_out: &mut W2,
     volume: String,
     branch_id: Option<String>,
+    workspace_id: Option<String>,
     egress: EgressClass,
     egress_allow: Vec<EgressTarget>,
     integrity: Integrity,
@@ -1139,14 +1270,14 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         None => None,
     };
 
-    let ws_id = {
+    let ws_id = workspace_id.unwrap_or_else(|| {
         let candidate = format!("ws-{branch_id}");
         if candidate.len() <= 64 {
             candidate
         } else {
             candidate[..64].to_string()
         }
-    };
+    });
 
     let workspace = WorkspaceReq {
         id: ws_id,
@@ -1160,23 +1291,62 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         secrets,
     };
 
-    let (exit_code, output, diff) = match send_rpc(
-        &global.socket,
-        &ControlRequest::RunWorkspace {
-            volume: volume.clone(),
-            branch_id: branch_id.clone(),
-            intent: BranchIntent::Commit,
-            workspace: workspace.clone(),
-            override_grant: override_grant.clone(),
-            rootfs: rootfs.map(|p| p.display().to_string()),
-            egress_allow,
-            command,
-            timeout_secs: env::var("ALEMBIC_RUN_TIMEOUT_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&s| s > 0),
-        },
-    ) {
+    let stream = !global.json;
+    let run_req = ControlRequest::RunWorkspace {
+        volume: volume.clone(),
+        branch_id: branch_id.clone(),
+        intent: BranchIntent::Commit,
+        workspace: workspace.clone(),
+        override_grant: override_grant.clone(),
+        rootfs: rootfs.map(|p| p.display().to_string()),
+        egress_allow,
+        command,
+        timeout_secs: env::var("ALEMBIC_RUN_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&s| s > 0),
+        stream,
+    };
+
+    let mut streamed_any = false;
+    let mut streamed_ended_nl = true;
+    let rpc_res = if stream {
+        let resp = call_unix_streaming(&global.socket, &run_req, |chunk| {
+            if !chunk.is_empty() {
+                streamed_any = true;
+                streamed_ended_nl = chunk.ends_with('\n');
+                let _ = out.write_all(chunk.as_bytes());
+                let _ = out.flush();
+            }
+        })
+        .map_err(|e| {
+            CliError::Io(format!(
+                "connect/call control socket {}: {e}",
+                global.socket.display()
+            ))
+        })?;
+        match resp {
+            ControlResponse::Ok { result } => Ok(result),
+            ControlResponse::Error {
+                code,
+                message,
+                spec_hash,
+                reasons,
+            } => Err(CliError::Rpc {
+                code,
+                message,
+                spec_hash,
+                reasons,
+            }),
+            ControlResponse::Chunk { .. } => {
+                Err(CliError::Io("unexpected trailing Chunk response".into()))
+            }
+        }
+    } else {
+        send_rpc(&global.socket, &run_req)
+    };
+
+    let (exit_code, output, diff) = match rpc_res {
         Ok(ControlResult::RunWorkspace {
             exit_code,
             output,
@@ -1238,7 +1408,11 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
     };
 
     if !global.json {
-        if !output.is_empty() {
+        if streamed_any {
+            if !streamed_ended_nl {
+                writeln!(out).map_err(|e| CliError::Io(e.to_string()))?;
+            }
+        } else if !output.is_empty() {
             write!(out, "{output}").map_err(|e| CliError::Io(e.to_string()))?;
             if !output.ends_with('\n') {
                 writeln!(out).map_err(|e| CliError::Io(e.to_string()))?;
@@ -1412,6 +1586,247 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
             "Discarded branch '{branch_id}' on volume '{volume}' (zero drift)"
         )
         .map_err(|e| CliError::Io(e.to_string()))
+    }
+}
+
+fn handle_volumes_import<W: Write>(
+    global: &GlobalOpts,
+    out: &mut W,
+    volume: String,
+    host_dir: PathBuf,
+) -> Result<(), CliError> {
+    // Resolve relative paths against cwd WITHOUT canonicalizing so symlinks remain visible
+    // to the daemon's `symlink_metadata` / `O_NOFOLLOW` rejection.
+    let abs_dir = if host_dir.is_absolute() {
+        host_dir
+    } else {
+        env::current_dir()
+            .map_err(|e| CliError::Io(format!("read current dir: {e}")))?
+            .join(host_dir)
+    };
+    let snapshot = match send_rpc(
+        &global.socket,
+        &ControlRequest::ImportVolume {
+            volume: volume.clone(),
+            host_dir: abs_dir.display().to_string(),
+        },
+    )? {
+        ControlResult::ImportVolume { snapshot, .. } => snapshot,
+        other => {
+            return Err(CliError::Io(format!(
+                "unexpected ImportVolume response: {other:?}"
+            )));
+        }
+    };
+    if global.json {
+        #[derive(Serialize)]
+        struct ImportOut {
+            volume: String,
+            snapshot: String,
+        }
+        return write_json(out, &ImportOut { volume, snapshot });
+    }
+    writeln!(out, "Imported '{}' -> snapshot '{snapshot}'", volume)
+        .map_err(|e| CliError::Io(e.to_string()))
+}
+
+fn handle_diff<W: Write>(
+    global: &GlobalOpts,
+    out: &mut W,
+    branch_id: String,
+) -> Result<(), CliError> {
+    let (volume, entries, patch, truncated) = match send_rpc(
+        &global.socket,
+        &ControlRequest::DiffBranchPatch {
+            branch_id: branch_id.clone(),
+        },
+    )? {
+        ControlResult::DiffBranchPatch {
+            volume,
+            entries,
+            patch,
+            truncated,
+            ..
+        } => (volume, entries, patch, truncated),
+        other => {
+            return Err(CliError::Io(format!(
+                "unexpected DiffBranchPatch response: {other:?}"
+            )));
+        }
+    };
+    if global.json {
+        #[derive(Serialize)]
+        struct DiffOut {
+            volume: String,
+            branch_id: String,
+            entries: Vec<DiffEntry>,
+            patch: String,
+            truncated: bool,
+        }
+        return write_json(
+            out,
+            &DiffOut {
+                volume,
+                branch_id,
+                entries,
+                patch,
+                truncated,
+            },
+        );
+    }
+    if entries.is_empty() {
+        return writeln!(out, "No changes.").map_err(|e| CliError::Io(e.to_string()));
+    }
+    if !patch.is_empty() {
+        out.write_all(patch.as_bytes())
+            .map_err(|e| CliError::Io(e.to_string()))?;
+        if !patch.ends_with('\n') {
+            writeln!(out).map_err(|e| CliError::Io(e.to_string()))?;
+        }
+    }
+    if truncated {
+        writeln!(out, "(diff truncated)").map_err(|e| CliError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn read_secret_bytes<R: BufRead>(
+    stdin: &mut R,
+    value_file: Option<&Path>,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let mut buf = Zeroizing::new(Vec::new());
+    if let Some(path) = value_file {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| CliError::Io(format!("open secret value file {}: {e}", path.display())))?;
+        if !f
+            .metadata()
+            .map_err(|e| CliError::Io(e.to_string()))?
+            .file_type()
+            .is_file()
+        {
+            return Err(CliError::Usage(format!(
+                "secret value file {} must be a regular file",
+                path.display()
+            )));
+        }
+        f.take((MAX_SECRET_VALUE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| CliError::Io(format!("read secret value file: {e}")))?;
+        if buf.len() > MAX_SECRET_VALUE_BYTES {
+            return Err(CliError::Usage(format!(
+                "secret value exceeds {MAX_SECRET_VALUE_BYTES} byte limit"
+            )));
+        }
+    } else {
+        stdin
+            .take((MAX_SECRET_VALUE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| CliError::Io(format!("read secret value from stdin: {e}")))?;
+        if buf.len() > MAX_SECRET_VALUE_BYTES {
+            return Err(CliError::Usage(format!(
+                "secret value exceeds {MAX_SECRET_VALUE_BYTES} byte limit"
+            )));
+        }
+        if buf.ends_with(b"\r\n") {
+            let new_len = buf.len() - 2;
+            buf.truncate(new_len);
+        } else if buf.ends_with(b"\n") {
+            let new_len = buf.len() - 1;
+            buf.truncate(new_len);
+        }
+    }
+    Ok(buf)
+}
+
+fn handle_secret_list<W: Write>(global: &GlobalOpts, out: &mut W) -> Result<(), CliError> {
+    let secrets = match send_rpc(&global.socket, &ControlRequest::SecretList {})? {
+        ControlResult::SecretList { secrets } => secrets,
+        other => {
+            return Err(CliError::Io(format!(
+                "unexpected SecretList response: {other:?}"
+            )));
+        }
+    };
+    if global.json {
+        return write_json(out, &secrets);
+    }
+    if secrets.is_empty() {
+        return writeln!(out, "No secrets stored.").map_err(|e| CliError::Io(e.to_string()));
+    }
+    for s in &secrets {
+        writeln!(out, "{} consumer={}", s.id, s.consumer_id)
+            .map_err(|e| CliError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn handle_secret_set<R: BufRead, W: Write>(
+    global: &GlobalOpts,
+    stdin: &mut R,
+    out: &mut W,
+    id: String,
+    consumer_id: String,
+    value_file: Option<PathBuf>,
+) -> Result<(), CliError> {
+    let raw = read_secret_bytes(stdin, value_file.as_deref())?;
+    let value_hex = Zeroizing::new(encode_hex(&raw));
+    let secret: SecretSummary = match send_rpc(
+        &global.socket,
+        &ControlRequest::SecretSet {
+            id,
+            consumer_id,
+            value_hex: value_hex.to_string(),
+        },
+    )? {
+        ControlResult::SecretSet { secret } => secret,
+        other => {
+            return Err(CliError::Io(format!(
+                "unexpected SecretSet response: {other:?}"
+            )));
+        }
+    };
+    if global.json {
+        return write_json(out, &secret);
+    }
+    writeln!(
+        out,
+        "Stored secret '{}' for consumer '{}'",
+        secret.id, secret.consumer_id
+    )
+    .map_err(|e| CliError::Io(e.to_string()))
+}
+
+fn handle_secret_rm<W: Write>(
+    global: &GlobalOpts,
+    out: &mut W,
+    id: String,
+) -> Result<(), CliError> {
+    let removed = match send_rpc(
+        &global.socket,
+        &ControlRequest::SecretRemove { id: id.clone() },
+    )? {
+        ControlResult::SecretRemove { removed, .. } => removed,
+        other => {
+            return Err(CliError::Io(format!(
+                "unexpected SecretRemove response: {other:?}"
+            )));
+        }
+    };
+    if global.json {
+        #[derive(Serialize)]
+        struct RmOut {
+            id: String,
+            removed: bool,
+        }
+        return write_json(out, &RmOut { id, removed });
+    }
+    if removed {
+        writeln!(out, "Removed secret '{id}'").map_err(|e| CliError::Io(e.to_string()))
+    } else {
+        writeln!(out, "Secret '{id}' not found").map_err(|e| CliError::Io(e.to_string()))
     }
 }
 
@@ -1699,6 +2114,17 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             sensitivity,
             integrity,
         } => handle_volumes_init(&parsed.global, stdout, name, mode, sensitivity, integrity),
+        Command::VolumesImport { volume, host_dir } => {
+            handle_volumes_import(&parsed.global, stdout, volume, host_dir)
+        }
+        Command::Diff { branch_id } => handle_diff(&parsed.global, stdout, branch_id),
+        Command::SecretList => handle_secret_list(&parsed.global, stdout),
+        Command::SecretSet {
+            id,
+            consumer_id,
+            value_file,
+        } => handle_secret_set(&parsed.global, stdin, stdout, id, consumer_id, value_file),
+        Command::SecretRemove { id } => handle_secret_rm(&parsed.global, stdout, id),
         Command::Label {
             volume,
             sensitivity,
@@ -1707,6 +2133,7 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
         Command::Run {
             volume,
             branch_id,
+            workspace_id,
             egress,
             egress_allow,
             integrity,
@@ -1723,6 +2150,7 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             stderr,
             volume,
             branch_id,
+            workspace_id,
             egress,
             egress_allow,
             integrity,
