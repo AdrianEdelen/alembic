@@ -114,6 +114,16 @@ structure WorkspaceReq where
   secrets : List String := []
   deriving DecidableEq, Repr
 
+/-- Ephemeral in-memory session capability grant (never persisted to `HostPolicy` / `state.json`). -/
+structure SessionGrant where
+  sessionId : String
+  allowedEgressPolicy : Option String := none
+  attachedVolumes : List String := []
+  allowedSecrets : List String := []
+  isWorker : Bool := false
+  expiresAt : Nat
+  deriving DecidableEq, Repr
+
 structure SystemSpec where
   volumes : List VolumeSpec := []
   secrets : List SecretSpec := []
@@ -124,6 +134,7 @@ structure SystemSpec where
   workspace : WorkspaceReq
   nowEpochS : Nat := 0
   overrideGrant : Option OverrideGrant := none
+  sessionGrant : Option SessionGrant := none
   deriving DecidableEq, Repr
 
 structure Actor where
@@ -181,7 +192,14 @@ def checkIdsValid (spec : SystemSpec) : Bool :=
   spec.allowedRestrictedTaintedPolicies.all isValidId &&
   (match spec.overrideGrant with
    | none => true
-   | some g => egressIdsValid g.targetEgress)
+   | some g => egressIdsValid g.targetEgress) &&
+  (match spec.sessionGrant with
+   | none => true
+   | some sg =>
+     isValidId sg.sessionId &&
+     optIdValid sg.allowedEgressPolicy &&
+     sg.attachedVolumes.all isValidId &&
+     sg.allowedSecrets.all isValidId)
 
 def allValidAndUnique : List String → Bool
   | [] => true
@@ -345,6 +363,34 @@ def hasValidOverride
     !g.principal.isEmpty &&
     g.targetEgress == requiredEgress
 
+def hasValidSessionRestricted
+    (grant : Option SessionGrant)
+    (nowEpochS : Nat)
+    (wsId : String)
+    (actorId : String)
+    (policyId : String) : Bool :=
+  match grant with
+  | none => false
+  | some sg =>
+    !sg.isWorker &&
+    actorId == wsId &&
+    decide (nowEpochS < sg.expiresAt) &&
+    sg.allowedEgressPolicy == some policyId
+
+def checkSessionGrant (spec : SystemSpec) : Bool :=
+  match spec.sessionGrant with
+  | none => true
+  | some sg =>
+    let unexpired := decide (spec.nowEpochS < sg.expiresAt)
+    let volsOk := spec.workspace.mounts.all (fun m => sg.attachedVolumes.contains m.volumeId)
+    let secretsOk := spec.workspace.secrets.all (fun s => !sg.isWorker && sg.allowedSecrets.contains s)
+    let egressOk :=
+      match spec.workspace.egress with
+      | .none => true
+      | .unrestricted => false
+      | .restricted pid => !sg.isWorker && sg.allowedEgressPolicy == some pid
+    unexpired && volsOk && secretsOk && egressOk
+
 def actorAntiExfilOk
     (spec : SystemSpec)
     (computedHash : String)
@@ -365,7 +411,8 @@ def actorAntiExfilOk
         hasValidOverride spec.overrideGrant computedHash spec.nowEpochS .unrestricted overrideSigValid
       | .restricted pid =>
         spec.allowedRestrictedTaintedPolicies.contains pid ||
-        hasValidOverride spec.overrideGrant computedHash spec.nowEpochS (.restricted pid) overrideSigValid
+        hasValidOverride spec.overrideGrant computedHash spec.nowEpochS (.restricted pid) overrideSigValid ||
+        hasValidSessionRestricted spec.sessionGrant spec.nowEpochS spec.workspace.id a.id pid
     ingressOk && egressOk
 
 def checkAntiExfiltration
@@ -382,6 +429,7 @@ def admitWorkspace
   checkIdsValid spec &&
   checkWellFormed spec &&
   checkExclusivity spec &&
+  checkSessionGrant spec &&
   checkAntiExfiltration spec computedHash overrideSigValid
 
 -- Helper lemmas for clean proofs
@@ -472,7 +520,8 @@ theorem admit_forbids_restricted_tainted_without_optin
     let lbl := lookupLabel st.actors a.id
     (lbl.reachable = true ∧ lbl.untrusted = true ∧ lbl.sensitive = true) →
       (pid ∈ spec.allowedRestrictedTaintedPolicies ∨
-       hasValidOverride spec.overrideGrant computedHash spec.nowEpochS (.restricted pid) overrideSigValid = true) := by
+       hasValidOverride spec.overrideGrant computedHash spec.nowEpochS (.restricted pid) overrideSigValid = true ∨
+       hasValidSessionRestricted spec.sessionGrant spec.nowEpochS spec.workspace.id a.id pid = true) := by
   intro st lbl ⟨hReach, hUntr, hSens⟩
   simp only [admitWorkspace, Bool.and_eq_true] at hAdmit
   have hAnti := hAdmit.2
@@ -482,9 +531,10 @@ theorem admit_forbids_restricted_tainted_without_optin
     show lookupLabel st.actors a.id = lbl from rfl, hReach, hUntr, hSens,
     Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hEgress,
     Bool.and_eq_true, Bool.or_eq_true] at hOk
-  rcases hOk.2 with hOptIn | hOvr
+  rcases hOk.2 with (hOptIn | hOvr) | hSess
   · exact Or.inl (List.mem_of_elem_eq_true hOptIn)
-  · exact Or.inr hOvr
+  · exact Or.inr (Or.inl hOvr)
+  · exact Or.inr (Or.inr hSess)
 
 /-- State exclusivity soundness: whenever the Gatekeeper admits a workspace,
     every mount obeys its volume mode (no branch_commit on exclusive, no exclusive_maintenance
@@ -511,7 +561,7 @@ theorem admit_enforces_exclusivity
         ¬ (l.kind = .permanent ∧ l.holder = svc.id) → False) ∧
     noDuplicateWritableMounts (allActorMounts spec) = true := by
   simp only [admitWorkspace, Bool.and_eq_true] at hAdmit
-  obtain ⟨⟨⟨_, hWf⟩, hExcl⟩, _⟩ := hAdmit
+  obtain ⟨⟨⟨⟨_, hWf⟩, hExcl⟩, _⟩, _⟩ := hAdmit
   simp only [checkWellFormed, Bool.and_eq_true] at hWf
   have hVolUniq : allValidAndUnique (spec.volumes.map (·.id)) = true := hWf.1.1.1.1.2
   simp only [checkExclusivity, Bool.and_eq_true] at hExcl
@@ -589,10 +639,10 @@ theorem admit_allows_compliant
             egress := .none
             mounts := [{ volumeId := volId, intent := .ro }] } }
       computedHash = true := by
-  simp [admitWorkspace, checkIdsValid, checkWellFormed, checkExclusivity, checkAntiExfiltration,
-    allActors, allActorMounts, allValidAndUnique, actorIdsValid, egressIdsValid, mountIdsValid,
-    optIdValid, findVolume, mountMatchesMode, noDuplicateWritableMounts, actorAntiExfilOk,
-    hWs, hVol]
+  simp [admitWorkspace, checkIdsValid, checkWellFormed, checkExclusivity, checkSessionGrant,
+    checkAntiExfiltration, allActors, allActorMounts, allValidAndUnique, actorIdsValid,
+    egressIdsValid, mountIdsValid, optIdValid, findVolume, mountMatchesMode,
+    noDuplicateWritableMounts, actorAntiExfilOk, hWs, hVol]
 
 /-- Path-traversal identifiers such as `"../escape"` are kernel-provably rejected by `isValidId`. -/
 theorem isValidId_rejects_dotdot_escape : isValidId "../escape" = false := by
@@ -1790,5 +1840,61 @@ theorem unrestricted_egress_taints_untrusted
   unfold initTaintState
   rw [List.map_map]
   rfl
+
+-- Ephemeral SessionGrant Soundness Theorems
+
+/-- An active ephemeral `SessionGrant` never admits unrestricted egress. -/
+theorem admit_session_forbids_unrestricted
+    (spec : SystemSpec) (sg : SessionGrant) (computedHash : String) (overrideSigValid : Bool)
+    (hSg : spec.sessionGrant = some sg)
+    (hAdmit : admitWorkspace spec computedHash overrideSigValid = true) :
+    spec.workspace.egress ≠ .unrestricted := by
+  intro hUnres
+  simp only [admitWorkspace, Bool.and_eq_true] at hAdmit
+  have hSess := hAdmit.1.2
+  simp [checkSessionGrant, hSg, hUnres] at hSess
+
+/-- Any worker box running under an ephemeral `SessionGrant` (`isWorker = true`) is strictly
+    offline (`egress = .none`) and receives zero secrets. -/
+theorem admit_session_worker_strictly_offline
+    (spec : SystemSpec) (sg : SessionGrant) (computedHash : String) (overrideSigValid : Bool)
+    (hSg : spec.sessionGrant = some sg)
+    (hWorker : sg.isWorker = true)
+    (hAdmit : admitWorkspace spec computedHash overrideSigValid = true) :
+    spec.workspace.egress = .none ∧ spec.workspace.secrets = [] := by
+  simp only [admitWorkspace, Bool.and_eq_true] at hAdmit
+  have hSess := hAdmit.1.2
+  simp only [checkSessionGrant, hSg, hWorker, Bool.not_true, Bool.false_and, Bool.and_eq_true,
+    List.all_eq_true] at hSess
+  obtain ⟨⟨⟨_, _⟩, hSec⟩, hEg⟩ := hSess
+  constructor
+  · cases hE : spec.workspace.egress with
+    | none => rfl
+    | unrestricted => simp [hE] at hEg
+    | restricted _ => simp [hE] at hEg
+  · cases hS : spec.workspace.secrets with
+    | nil => rfl
+    | cons hd tl =>
+      have := hSec hd (by simp [hS])
+      simp at this
+
+/-- An active ephemeral `SessionGrant` strictly bounds mounts to `attachedVolumes`, secrets to
+    `allowedSecrets`, and requires `nowEpochS < expiresAt`. -/
+theorem admit_session_scopes_volumes_and_secrets
+    (spec : SystemSpec) (sg : SessionGrant) (computedHash : String) (overrideSigValid : Bool)
+    (hSg : spec.sessionGrant = some sg)
+    (hAdmit : admitWorkspace spec computedHash overrideSigValid = true) :
+    spec.nowEpochS < sg.expiresAt ∧
+    (∀ m ∈ spec.workspace.mounts, m.volumeId ∈ sg.attachedVolumes) ∧
+    (∀ s ∈ spec.workspace.secrets, s ∈ sg.allowedSecrets) := by
+  simp only [admitWorkspace, Bool.and_eq_true] at hAdmit
+  have hSess := hAdmit.1.2
+  simp only [checkSessionGrant, hSg, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hSess
+  obtain ⟨⟨⟨hExp, hVols⟩, hSecs⟩, _⟩ := hSess
+  refine ⟨hExp, ?_, ?_⟩
+  · intro m hM
+    exact List.mem_of_elem_eq_true (hVols m hM)
+  · intro s hS
+    exact List.mem_of_elem_eq_true (hSecs s hS).2
 
 end Alembic.Gatekeeper

@@ -292,11 +292,36 @@ private def parseWorkspaceReq (j : Json) : Except String WorkspaceReq := do
     | none => pure []
   pure { id := id, integrity := integrity, egress := egress, mounts := mounts, secrets := secrets }
 
+private def parseSessionGrant (j : Json) : Except String SessionGrant := do
+  let fields ← expectObject j
+  checkKnownFields fields
+    ["session_id", "allowed_egress_policy", "attached_volumes",
+     "allowed_secrets", "is_worker", "expires_at"]
+  let allowedEgressPolicy ← match getOptField fields "allowed_egress_policy" with
+    | some v => asOptString v
+    | none => pure none
+  let attachedVolumes ← match getOptField fields "attached_volumes" with
+    | some v => (← asArray v).mapM asString
+    | none => pure []
+  let allowedSecrets ← match getOptField fields "allowed_secrets" with
+    | some v => (← asArray v).mapM asString
+    | none => pure []
+  let isWorker ← match getOptField fields "is_worker" with
+    | some v => asBool v
+    | none => pure false
+  pure { sessionId := ← asString (← getReqField fields "session_id")
+         allowedEgressPolicy := allowedEgressPolicy
+         attachedVolumes := attachedVolumes
+         allowedSecrets := allowedSecrets
+         isWorker := isWorker
+         expiresAt := ← asNat (← getReqField fields "expires_at") }
+
 def parseSystemSpec (j : Json) : Except String SystemSpec := do
   let fields ← expectObject j
   checkKnownFields fields
     ["volumes", "secrets", "services", "pipes", "active_leases",
-     "allowed_restricted_tainted_policies", "workspace", "now_epoch_s", "override_grant"]
+     "allowed_restricted_tainted_policies", "workspace", "now_epoch_s",
+     "override_grant", "session_grant"]
   let volumes ← match getOptField fields "volumes" with
     | some v => (← asArray v).mapM parseVolumeSpec
     | none => pure []
@@ -322,9 +347,13 @@ def parseSystemSpec (j : Json) : Except String SystemSpec := do
   let overrideGrant ← match getOptField fields "override_grant" with
     | some Json.null | none => pure none
     | some v => some <$> parseOverrideGrant v
+  let sessionGrant ← match getOptField fields "session_grant" with
+    | some Json.null | none => pure none
+    | some v => some <$> parseSessionGrant v
   pure { volumes := volumes, secrets := secrets, services := services, pipes := pipes,
          activeLeases := activeLeases, allowedRestrictedTaintedPolicies := allowed,
-         workspace := workspace, nowEpochS := nowEpochS, overrideGrant := overrideGrant }
+         workspace := workspace, nowEpochS := nowEpochS, overrideGrant := overrideGrant,
+         sessionGrant := sessionGrant }
 
 -- Deterministic Canonical JSON Serializer (matching Rust `HashableTopology`)
 

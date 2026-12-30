@@ -843,6 +843,7 @@ pub fn run_m1_verify(work_root: &Path, assets: &RuntimeAssets) -> Result<()> {
         },
         now_epoch_s: current_epoch_s(),
         override_grant: None,
+        session_grant: None,
     };
     let m1_runner = VmmEphemeralRunner {
         assets: assets.clone(),
@@ -967,6 +968,7 @@ fn build_ledger_spec(
         },
         now_epoch_s: current_epoch_s(),
         override_grant: None,
+        session_grant: None,
     }
 }
 

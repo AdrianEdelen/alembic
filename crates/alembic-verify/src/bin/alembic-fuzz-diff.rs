@@ -13,9 +13,9 @@ use std::process::{Command, ExitCode};
 use alembic_ab_boot::{BootDecision, BootState, GenerationMeta, Slot};
 use alembic_gatekeeper::{
     ActiveLease, EgressClass, Integrity, LeaseKind, MountIntent, MountSpec, OverrideGrant,
-    PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec, VolumeMode as GateVolumeMode,
-    VolumeSpec, WorkspaceReq, admit_workspace_with_keys, decode_hex_array, sign_override_grant,
-    spec_hash, verify_override_grant,
+    PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SessionGrant, SystemSpec,
+    VolumeMode as GateVolumeMode, VolumeSpec, WorkspaceReq, admit_workspace_with_keys,
+    decode_hex_array, sign_override_grant, spec_hash, verify_override_grant,
 };
 use serde::Serialize;
 use state_btrfs::{
@@ -495,6 +495,7 @@ fn gen_random_spec(
         },
         now_epoch_s: 1_700_000_000,
         override_grant: None,
+        session_grant: None,
     };
 
     if rng.pick(6) == 0 {
@@ -551,6 +552,38 @@ fn gen_random_spec(
             _ => unsigned,
         };
         spec.override_grant = Some(grant);
+    }
+
+    if rng.pick(5) < 2 {
+        let is_worker = rng.coin();
+        let allowed_egress_policy = match rng.pick(3) {
+            0 => None,
+            1 => Some("p-allow".into()),
+            _ => Some("p-other".into()),
+        };
+        let attached_volumes = match rng.pick(3) {
+            0 => vec!["v0".into()],
+            1 => vec!["v0".into(), "v1".into()],
+            _ => vec![],
+        };
+        let allowed_secrets = if rng.coin() {
+            vec!["s0".into()]
+        } else {
+            vec![]
+        };
+        let expires_at = if rng.pick(4) == 0 {
+            1_699_999_000
+        } else {
+            1_700_001_000
+        };
+        spec.session_grant = Some(SessionGrant {
+            session_id: format!("sess-{idx}"),
+            allowed_egress_policy,
+            attached_volumes,
+            allowed_secrets,
+            is_worker,
+            expires_at,
+        });
     }
     spec
 }

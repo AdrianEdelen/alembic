@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     ActiveLease, EgressClass, Integrity, OverrideGrant, PipeSpec, SecretSpec, Sensitivity,
-    ServiceSpec, SystemSpec, VolumeSpec, WorkspaceReq,
+    ServiceSpec, SessionGrant, SystemSpec, VolumeSpec, WorkspaceReq,
 };
 use crate::persist::decode_hex_array;
 
@@ -163,6 +163,24 @@ impl HostPolicy {
         now_epoch_s: u64,
         override_grant: Option<OverrideGrant>,
     ) -> SystemSpec {
+        self.assemble_system_spec_with_session(
+            workspace,
+            active_leases,
+            now_epoch_s,
+            override_grant,
+            None,
+        )
+    }
+
+    /// Assemble an authoritative `SystemSpec` bound to an optional ephemeral `SessionGrant`.
+    pub fn assemble_system_spec_with_session(
+        &self,
+        workspace: WorkspaceReq,
+        active_leases: Vec<ActiveLease>,
+        now_epoch_s: u64,
+        override_grant: Option<OverrideGrant>,
+        session_grant: Option<SessionGrant>,
+    ) -> SystemSpec {
         SystemSpec {
             volumes: self.volumes.clone(),
             secrets: self.secrets.clone(),
@@ -173,6 +191,7 @@ impl HostPolicy {
             workspace,
             now_epoch_s,
             override_grant,
+            session_grant,
         }
     }
 

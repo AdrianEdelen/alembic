@@ -4,7 +4,8 @@ use std::fmt;
 use crate::host_policy::validate_id;
 use crate::model::{
     ActiveLease, EgressClass, Integrity, LeaseKind, MountIntent, MountSpec, OverrideGrant,
-    Sensitivity, SystemSpec, VolumeMode, VolumeSpec, spec_hash, verify_override_grant,
+    Sensitivity, SessionGrant, SystemSpec, VolumeMode, VolumeSpec, spec_hash,
+    verify_override_grant,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +50,27 @@ pub enum DenyReason {
     },
     ExfiltrationRestrictedEgressNotOptedIn {
         actor_id: String,
+        policy_id: String,
+    },
+    SessionExpired {
+        session_id: String,
+    },
+    SessionVolumeNotAttached {
+        session_id: String,
+        volume_id: String,
+    },
+    SessionSecretNotAllowed {
+        session_id: String,
+        secret_id: String,
+    },
+    SessionUnrestrictedEgressForbidden {
+        session_id: String,
+    },
+    SessionWorkerEgressForbidden {
+        session_id: String,
+    },
+    SessionEgressPolicyMismatch {
+        session_id: String,
         policy_id: String,
     },
 }
@@ -114,6 +136,38 @@ impl fmt::Display for DenyReason {
             } => write!(
                 f,
                 "reachable actor '{actor_id}' is untrusted+sensitive with restricted egress '{policy_id}' not opted in"
+            ),
+            Self::SessionExpired { session_id } => {
+                write!(f, "session grant '{session_id}' has expired")
+            }
+            Self::SessionVolumeNotAttached {
+                session_id,
+                volume_id,
+            } => write!(
+                f,
+                "session grant '{session_id}' does not attach volume '{volume_id}'"
+            ),
+            Self::SessionSecretNotAllowed {
+                session_id,
+                secret_id,
+            } => write!(
+                f,
+                "session grant '{session_id}' does not allow secret '{secret_id}'"
+            ),
+            Self::SessionUnrestrictedEgressForbidden { session_id } => write!(
+                f,
+                "session grant '{session_id}' forbids unrestricted egress"
+            ),
+            Self::SessionWorkerEgressForbidden { session_id } => write!(
+                f,
+                "worker box under session grant '{session_id}' must use egress=none"
+            ),
+            Self::SessionEgressPolicyMismatch {
+                session_id,
+                policy_id,
+            } => write!(
+                f,
+                "session grant '{session_id}' does not authorize egress policy '{policy_id}'"
             ),
         }
     }
@@ -277,6 +331,19 @@ fn check_well_formed<'a>(
         check_valid_id("policy", policy_id, reasons);
     }
 
+    if let Some(sg) = &spec.session_grant {
+        check_valid_id("session", &sg.session_id, reasons);
+        if let Some(pid) = &sg.allowed_egress_policy {
+            check_valid_id("policy", pid, reasons);
+        }
+        for vol_id in &sg.attached_volumes {
+            check_valid_id("volume", vol_id, reasons);
+        }
+        for sec_id in &sg.allowed_secrets {
+            check_valid_id("secret", sec_id, reasons);
+        }
+    }
+
     (volumes, actor_ids)
 }
 
@@ -412,6 +479,69 @@ struct TaintLabel {
     untrusted: bool,
     sensitive: bool,
     reachable: bool,
+}
+
+fn has_valid_session_restricted(
+    grant: Option<&SessionGrant>,
+    now_epoch_s: u64,
+    ws_id: &str,
+    actor_id: &str,
+    policy_id: &str,
+) -> bool {
+    let Some(sg) = grant else {
+        return false;
+    };
+    !sg.is_worker
+        && actor_id == ws_id
+        && now_epoch_s < sg.expires_at
+        && sg.allowed_egress_policy.as_deref() == Some(policy_id)
+}
+
+fn check_session_grant(spec: &SystemSpec, reasons: &mut Vec<DenyReason>) {
+    let Some(sg) = &spec.session_grant else {
+        return;
+    };
+    if spec.now_epoch_s >= sg.expires_at {
+        reasons.push(DenyReason::SessionExpired {
+            session_id: sg.session_id.clone(),
+        });
+    }
+    for m in &spec.workspace.mounts {
+        if !sg.attached_volumes.iter().any(|v| v == &m.volume_id) {
+            reasons.push(DenyReason::SessionVolumeNotAttached {
+                session_id: sg.session_id.clone(),
+                volume_id: m.volume_id.clone(),
+            });
+        }
+    }
+    for s in &spec.workspace.secrets {
+        if sg.is_worker || !sg.allowed_secrets.iter().any(|allowed| allowed == s) {
+            reasons.push(DenyReason::SessionSecretNotAllowed {
+                session_id: sg.session_id.clone(),
+                secret_id: s.clone(),
+            });
+        }
+    }
+    match &spec.workspace.egress {
+        EgressClass::None => {}
+        EgressClass::Unrestricted => {
+            reasons.push(DenyReason::SessionUnrestrictedEgressForbidden {
+                session_id: sg.session_id.clone(),
+            });
+        }
+        EgressClass::Restricted { policy_id } => {
+            if sg.is_worker {
+                reasons.push(DenyReason::SessionWorkerEgressForbidden {
+                    session_id: sg.session_id.clone(),
+                });
+            } else if sg.allowed_egress_policy.as_deref() != Some(policy_id.as_str()) {
+                reasons.push(DenyReason::SessionEgressPolicyMismatch {
+                    session_id: sg.session_id.clone(),
+                    policy_id: policy_id.clone(),
+                });
+            }
+        }
+    }
 }
 
 fn check_anti_exfiltration(
@@ -551,7 +681,14 @@ fn check_anti_exfiltration(
                     a.egress,
                     override_sig_valid,
                 );
-                if !opted_in && !overridden {
+                let session_ok = has_valid_session_restricted(
+                    spec.session_grant.as_ref(),
+                    spec.now_epoch_s,
+                    &spec.workspace.id,
+                    a.id,
+                    policy_id,
+                );
+                if !opted_in && !overridden && !session_ok {
                     reasons.push(DenyReason::ExfiltrationRestrictedEgressNotOptedIn {
                         actor_id: a.id.to_owned(),
                         policy_id: policy_id.clone(),
@@ -582,6 +719,7 @@ pub fn admit_workspace_with_keys(
 
     let (volumes, _actor_ids) = check_well_formed(spec, &actors, &mut reasons);
     check_exclusivity(spec, &volumes, &mut reasons);
+    check_session_grant(spec, &mut reasons);
     let workspace_untrusted = check_anti_exfiltration(
         spec,
         &actors,
@@ -689,6 +827,7 @@ mod tests {
             },
             now_epoch_s: 1_700_000_000,
             override_grant: None,
+            session_grant: None,
         }
     }
 
@@ -1411,5 +1550,122 @@ mod tests {
         let egress_taint = admit_workspace(&spec);
         assert!(egress_taint.admitted);
         assert!(egress_taint.workspace_untrusted);
+    }
+
+    #[test]
+    fn session_grant_enforces_scope_expiry_worker_offline_and_never_unrestricted() {
+        let mut spec = base_spec();
+        spec.workspace.integrity = Integrity::Untrusted;
+        spec.workspace.secrets = vec![];
+        spec.workspace.egress = EgressClass::Restricted {
+            policy_id: "llm-api".into(),
+        };
+        spec.volumes.push(VolumeSpec {
+            id: "other".into(),
+            mode: VolumeMode::Branchable,
+            sensitivity: Sensitivity::Sensitive,
+            integrity: Integrity::Trusted,
+        });
+        spec.secrets = vec![SecretSpec {
+            id: "api-key".into(),
+        }];
+
+        // Valid planner session grant authorizes restricted policy on attached volumes without global opt-in.
+        let valid_sg = SessionGrant {
+            session_id: "sess-1".into(),
+            allowed_egress_policy: Some("llm-api".into()),
+            attached_volumes: vec!["repo".into(), "pg-data".into()],
+            allowed_secrets: vec![],
+            is_worker: false,
+            expires_at: spec.now_epoch_s + 300,
+        };
+        spec.session_grant = Some(valid_sg.clone());
+        let d = admit_workspace(&spec);
+        assert!(
+            d.admitted,
+            "expected valid session admit, got {:?}",
+            d.reasons
+        );
+
+        // Never admits Unrestricted egress.
+        spec.workspace.egress = EgressClass::Unrestricted;
+        let d = admit_workspace(&spec);
+        assert!(!d.admitted);
+        assert!(
+            d.reasons
+                .contains(&DenyReason::SessionUnrestrictedEgressForbidden {
+                    session_id: "sess-1".into()
+                })
+        );
+
+        // Mismatched restricted policy rejected.
+        spec.workspace.egress = EgressClass::Restricted {
+            policy_id: "evil-api".into(),
+        };
+        let d = admit_workspace(&spec);
+        assert!(!d.admitted);
+        assert!(d.reasons.iter().any(|r| matches!(
+            r,
+            DenyReason::SessionEgressPolicyMismatch { policy_id, .. } if policy_id == "evil-api"
+        )));
+
+        // Expired session rejected.
+        spec.workspace.egress = EgressClass::Restricted {
+            policy_id: "llm-api".into(),
+        };
+        spec.session_grant.as_mut().unwrap().expires_at = spec.now_epoch_s;
+        let d = admit_workspace(&spec);
+        assert!(!d.admitted);
+        assert!(d.reasons.contains(&DenyReason::SessionExpired {
+            session_id: "sess-1".into()
+        }));
+
+        // Unattached volume rejected.
+        spec.session_grant = Some(valid_sg.clone());
+        spec.workspace.mounts.push(MountSpec {
+            volume_id: "other".into(),
+            intent: MountIntent::Ro,
+            branch_id: None,
+        });
+        let d = admit_workspace(&spec);
+        assert!(!d.admitted);
+        assert!(d.reasons.contains(&DenyReason::SessionVolumeNotAttached {
+            session_id: "sess-1".into(),
+            volume_id: "other".into()
+        }));
+        spec.workspace.mounts.pop();
+
+        // Worker box must be strictly offline and zero secrets even if parent session allowed them.
+        let mut worker_sg = valid_sg;
+        worker_sg.is_worker = true;
+        worker_sg.allowed_secrets = vec!["api-key".into()];
+        spec.session_grant = Some(worker_sg.clone());
+        spec.workspace.secrets = vec!["api-key".into()];
+        let d = admit_workspace(&spec);
+        assert!(!d.admitted);
+        assert!(
+            d.reasons
+                .contains(&DenyReason::SessionWorkerEgressForbidden {
+                    session_id: "sess-1".into()
+                })
+        );
+        assert!(d.reasons.contains(&DenyReason::SessionSecretNotAllowed {
+            session_id: "sess-1".into(),
+            secret_id: "api-key".into()
+        }));
+
+        // Offline worker with zero secrets passes cleanly.
+        spec.workspace.egress = EgressClass::None;
+        spec.workspace.secrets.clear();
+        let d = admit_workspace(&spec);
+        assert!(
+            d.admitted,
+            "expected offline worker admit, got {:?}",
+            d.reasons
+        );
+
+        // HostPolicy JSON serialization never contains `session_grant`.
+        let hp_json = serde_json::to_string(&crate::HostPolicy::default()).unwrap();
+        assert!(!hp_json.contains("session_grant"));
     }
 }

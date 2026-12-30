@@ -946,6 +946,7 @@ mod tests {
             },
             now_epoch_s: current_epoch_s(),
             override_grant: None,
+            session_grant: None,
         }
     }
 
@@ -982,6 +983,7 @@ mod tests {
             },
             now_epoch_s: current_epoch_s(),
             override_grant: None,
+            session_grant: None,
         }
     }
 

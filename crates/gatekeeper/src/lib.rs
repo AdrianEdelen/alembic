@@ -9,8 +9,8 @@ pub use host_policy::{HostPolicy, HostPolicyError, MAX_ID_LEN, parse_pubkey_hex,
 pub use model::{
     ActiveLease, EgressClass, Integrity, LeaseKind, MountIntent, MountSpec,
     OVERRIDE_SIGNING_DOMAIN, OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec,
-    SystemSpec, VolumeMode, VolumeSpec, WorkspaceReq, canonical_json, override_signing_message,
-    sign_override_grant, spec_hash, verify_override_grant,
+    SessionGrant, SystemSpec, VolumeMode, VolumeSpec, WorkspaceReq, canonical_json,
+    override_signing_message, sign_override_grant, spec_hash, verify_override_grant,
 };
 pub use persist::{
     AtomicFileLock, O_NOFOLLOW, O_NONBLOCK, atomic_write_bytes, atomic_write_json,

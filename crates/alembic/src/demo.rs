@@ -69,6 +69,7 @@ fn build_demo_spec(ws_id: &str, branch_id: &str, egress: EgressClass) -> SystemS
         },
         now_epoch_s: current_epoch_s(),
         override_grant: None,
+        session_grant: None,
     }
 }
 

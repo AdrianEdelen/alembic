@@ -188,6 +188,22 @@ pub struct WorkspaceReq {
     pub secrets: Vec<String>,
 }
 
+/// Ephemeral in-memory session capability grant (never persisted to `HostPolicy` / `state.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGrant {
+    pub session_id: String,
+    #[serde(default)]
+    pub allowed_egress_policy: Option<String>,
+    #[serde(default)]
+    pub attached_volumes: Vec<String>,
+    #[serde(default)]
+    pub allowed_secrets: Vec<String>,
+    #[serde(default)]
+    pub is_worker: bool,
+    pub expires_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SystemSpec {
@@ -208,6 +224,8 @@ pub struct SystemSpec {
     pub now_epoch_s: u64,
     #[serde(default)]
     pub override_grant: Option<OverrideGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_grant: Option<SessionGrant>,
 }
 
 /// Topology projection hashed to bind `OverrideGrant.spec_hash` without circularity.
