@@ -4,8 +4,8 @@
 //! `HTTP_PROXY` (`alembic-guest-shim` -> `AF_VSOCK` -> host `egress-proxy`), or directly over
 //! HTTP when explicitly configured for local testing.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -13,12 +13,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use alembic_egress_proxy::build_tls_client_config;
-use alembic_gatekeeper::persist::O_NOFOLLOW;
+use alembic_gatekeeper::persist::{O_NOFOLLOW, encode_hex};
 use flate2::read::GzDecoder;
 use http::StatusCode;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::tar::{TarLimits, UnpackStats, unpack_oci_tar_with_limits};
 use crate::{OciError, sha256_bytes};
@@ -26,6 +27,7 @@ use crate::{OciError, sha256_bytes};
 const ACCEPT_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_META_BODY_BYTES: u64 = 4 * 1024 * 1024;
+const STREAM_IO_BUF_BYTES: usize = 64 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ENV_VARS: usize = 128;
@@ -441,14 +443,27 @@ pub fn fetch_oci_image(
         }
     }
 
-    // 4. Fetch, verify SHA-256, and safely unpack each requested layer in order.
+    // 4. Stream each layer directly to a staging `.blob` file, verify SHA-256 on the fly,
+    //    then stream-unpack from disk (constant guest RAM; `.blob` always removed on exit).
     let mut cumulative_stats = UnpackStats::default();
     for (idx, layer) in manifest.layers[layer_start..layer_end].iter().enumerate() {
         let abs_idx = layer_start + idx;
         let digest = validate_digest_format(&layer.digest)?;
         let blob_path = format!("/v2/{}/blobs/{digest}", image_ref.repo);
-        let blob_bytes = transport.get(&blob_path, None, options.limits.max_bytes)?;
-        verify_sha256_digest(&format!("layer[{abs_idx}]"), digest, &blob_bytes)?;
+        let staging_path = out_dir.join(format!(".layer-{abs_idx}.blob"));
+        let (blob_file, _blob_guard) = create_staging_blob_file(&staging_path)?;
+
+        let mut sink = HashingFileSink::new(blob_file);
+        transport.get_to_writer(&blob_path, None, options.limits.max_bytes, &mut sink)?;
+        let (mut blob_file, actual_hex, magic) = sink.finish()?;
+        let expected_hex = &digest["sha256:".len()..];
+        if actual_hex != expected_hex {
+            return Err(OciError::DigestMismatch {
+                artifact: format!("layer[{abs_idx}]"),
+                expected: digest.to_string(),
+                actual: format!("sha256:{actual_hex}"),
+            });
+        }
 
         let remaining_files = options
             .limits
@@ -466,14 +481,17 @@ pub fn fetch_oci_image(
 
         let is_gzip = layer.media_type.ends_with("+gzip")
             || layer.media_type.ends_with(".gzip")
-            || (blob_bytes.len() >= 2 && blob_bytes[0] == 0x1f && blob_bytes[1] == 0x8b);
+            || magic == [0x1f, 0x8b];
 
+        blob_file.seek(SeekFrom::Start(0))?;
+        let reader = BufReader::with_capacity(STREAM_IO_BUF_BYTES, blob_file);
         let layer_stats = if is_gzip {
-            unpack_gzip_tar_layer(&blob_bytes, &rootfs_dir, layer_limits)?
+            unpack_gzip_tar_reader(reader, &rootfs_dir, layer_limits)?
         } else {
-            unpack_oci_tar_with_limits(io::Cursor::new(&blob_bytes), &rootfs_dir, layer_limits)?
+            unpack_oci_tar_with_limits(reader, &rootfs_dir, layer_limits)?
         };
         cumulative_stats.merge(&layer_stats);
+        // `_blob_guard` drops here, deleting `.layer-{abs_idx}.blob` before the next layer.
     }
 
     // 5. Prepare unpacked rootfs for `alembic-guest-shim` on the final layer.
@@ -795,14 +813,90 @@ fn write_regular_file_no_follow(path: &Path, bytes: &[u8], mode: u32) -> Result<
     Ok(())
 }
 
-fn unpack_gzip_tar_layer(
-    gzip_bytes: &[u8],
+struct BlobFileGuard(PathBuf);
+
+impl Drop for BlobFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn create_staging_blob_file(path: &Path) -> Result<(File, BlobFileGuard), OciError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(OciError::Tar(format!(
+                    "refusing to reuse non-regular staging blob path {}",
+                    path.display()
+                )));
+            }
+            fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(OciError::Io(e)),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    Ok((file, BlobFileGuard(path.to_path_buf())))
+}
+
+struct HashingFileSink {
+    file: File,
+    hasher: Sha256,
+    bytes_written: u64,
+    magic: [u8; 2],
+    magic_len: usize,
+}
+
+impl HashingFileSink {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+            magic: [0u8; 2],
+            magic_len: 0,
+        }
+    }
+
+    fn finish(mut self) -> Result<(File, String, [u8; 2]), OciError> {
+        self.file.flush()?;
+        let hex = encode_hex(&self.hasher.finalize());
+        Ok((self.file, hex, self.magic))
+    }
+}
+
+impl Write for HashingFileSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write_all(buf)?;
+        self.hasher.update(buf);
+        self.bytes_written += buf.len() as u64;
+        if self.magic_len < 2 {
+            let take = (2 - self.magic_len).min(buf.len());
+            self.magic[self.magic_len..self.magic_len + take].copy_from_slice(&buf[..take]);
+            self.magic_len += take;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn unpack_gzip_tar_reader<R: Read>(
+    reader: R,
     rootfs_dir: &Path,
     limits: TarLimits,
 ) -> Result<UnpackStats, OciError> {
     // Bound total decompressed bytes (including tar/PAX metadata headers) before entry parsing.
     let decompressed_cap = limits.max_bytes.saturating_mul(2).max(64 * 1024 * 1024);
-    let decoder = GzDecoder::new(io::Cursor::new(gzip_bytes)).take(decompressed_cap);
+    let decoder = GzDecoder::new(reader).take(decompressed_cap);
     unpack_oci_tar_with_limits(decoder, rootfs_dir, limits)
 }
 
@@ -865,6 +959,18 @@ impl HttpTransport {
         accept: Option<&str>,
         max_body_bytes: u64,
     ) -> Result<Vec<u8>, OciError> {
+        let mut buf = Vec::new();
+        self.get_to_writer(path, accept, max_body_bytes, &mut buf)?;
+        Ok(buf)
+    }
+
+    fn get_to_writer<W: Write>(
+        &self,
+        path: &str,
+        accept: Option<&str>,
+        max_body_bytes: u64,
+        sink: &mut W,
+    ) -> Result<u64, OciError> {
         let initial = RequestTarget {
             host: self.target_host.clone(),
             port: self.target_port,
@@ -872,8 +978,8 @@ impl HttpTransport {
             path: path.to_string(),
         };
         let token = self.bearer_token.lock().ok().and_then(|g| g.clone());
-        match self.get_with_redirects(initial, accept, token.as_deref(), max_body_bytes) {
-            Ok(body) => Ok(body),
+        match self.get_with_redirects(initial, accept, token.as_deref(), max_body_bytes, sink) {
+            Ok(written) => Ok(written),
             Err(HttpFetchErr::Challenge(www_auth)) => {
                 let fetched_token = self.fetch_bearer_token(&www_auth)?;
                 if let Ok(mut g) = self.bearer_token.lock() {
@@ -885,7 +991,7 @@ impl HttpTransport {
                     use_https: self.use_https,
                     path: path.to_string(),
                 };
-                self.get_with_redirects(retry, accept, Some(&fetched_token), max_body_bytes)
+                self.get_with_redirects(retry, accept, Some(&fetched_token), max_body_bytes, sink)
                     .map_err(HttpFetchErr::into_oci_err)
             }
             Err(other) => Err(other.into_oci_err()),
@@ -907,9 +1013,15 @@ impl HttpTransport {
             target.path.push(sep);
             target.path.push_str(&query_parts.join("&"));
         }
-        let body = self
-            .get_with_redirects(target, Some("application/json"), None, MAX_META_BODY_BYTES)
-            .map_err(HttpFetchErr::into_oci_err)?;
+        let mut body = Vec::new();
+        self.get_with_redirects(
+            target,
+            Some("application/json"),
+            None,
+            MAX_META_BODY_BYTES,
+            &mut body,
+        )
+        .map_err(HttpFetchErr::into_oci_err)?;
         let val: serde_json::Value = serde_json::from_slice(&body)?;
         val.get("token")
             .or_else(|| val.get("access_token"))
@@ -922,18 +1034,19 @@ impl HttpTransport {
             })
     }
 
-    fn get_with_redirects(
+    fn get_with_redirects<W: Write>(
         &self,
         mut target: RequestTarget,
         accept: Option<&str>,
         bearer: Option<&str>,
         max_body_bytes: u64,
-    ) -> Result<Vec<u8>, HttpFetchErr> {
+        sink: &mut W,
+    ) -> Result<u64, HttpFetchErr> {
         let mut auth = bearer.map(ToOwned::to_owned);
         for hop in 0..=MAX_REDIRECT_HOPS {
-            let outcome = self.send_once(&target, accept, auth.as_deref(), max_body_bytes)?;
+            let outcome = self.send_once(&target, accept, auth.as_deref(), max_body_bytes, sink)?;
             match outcome {
-                SingleResp::Ok(body) => return Ok(body),
+                SingleResp::Ok(written) => return Ok(written),
                 SingleResp::Redirect(loc) => {
                     if hop == MAX_REDIRECT_HOPS {
                         return Err(HttpFetchErr::Other(OciError::Http {
@@ -968,12 +1081,13 @@ impl HttpTransport {
         }))
     }
 
-    fn send_once(
+    fn send_once<W: Write>(
         &self,
         target: &RequestTarget,
         accept: Option<&str>,
         bearer: Option<&str>,
         max_body_bytes: u64,
+        sink: &mut W,
     ) -> Result<SingleResp, HttpFetchErr> {
         let (conn_host, conn_port, use_proxy_form) = match &self.proxy {
             Some((ph, pp)) => (ph.as_str(), *pp, true),
@@ -1031,6 +1145,7 @@ impl HttpTransport {
                 bearer,
                 false,
                 max_body_bytes,
+                sink,
             )
         } else {
             self.send_get(
@@ -1040,11 +1155,13 @@ impl HttpTransport {
                 bearer,
                 use_proxy_form,
                 max_body_bytes,
+                sink,
             )
         }
     }
 
-    fn send_get<S: Read + Write>(
+    #[allow(clippy::too_many_arguments)]
+    fn send_get<S: Read + Write, W: Write>(
         &self,
         stream: &mut S,
         target: &RequestTarget,
@@ -1052,6 +1169,7 @@ impl HttpTransport {
         bearer: Option<&str>,
         absolute_form: bool,
         max_body_bytes: u64,
+        sink: &mut W,
     ) -> Result<SingleResp, HttpFetchErr> {
         let authority = target.authority();
         let request_target = if absolute_form {
@@ -1077,12 +1195,12 @@ impl HttpTransport {
             .flush()
             .map_err(|e| HttpFetchErr::Other(OciError::Io(e)))?;
 
-        read_http_response(stream, max_body_bytes)
+        read_http_response_to_writer(stream, max_body_bytes, sink)
     }
 }
 
 enum SingleResp {
-    Ok(Vec<u8>),
+    Ok(u64),
     Redirect(String),
     Unauthorized(Option<String>),
 }
@@ -1384,9 +1502,10 @@ fn parse_response_head(head: &[u8]) -> Result<ParsedHead, OciError> {
     })
 }
 
-fn read_http_response<R: Read>(
+fn read_http_response_to_writer<R: Read, W: Write>(
     reader: &mut R,
     max_body_bytes: u64,
+    sink: &mut W,
 ) -> Result<SingleResp, HttpFetchErr> {
     let (head, leftover) = read_response_head(reader).map_err(HttpFetchErr::Other)?;
     let parsed = parse_response_head(&head).map_err(HttpFetchErr::Other)?;
@@ -1414,7 +1533,7 @@ fn read_http_response<R: Read>(
 
     let mut combined = io::Cursor::new(leftover).chain(reader);
     if parsed.is_chunked {
-        read_chunked_body(&mut combined, max_body_bytes)
+        read_chunked_body_to_writer(&mut combined, max_body_bytes, sink)
             .map(SingleResp::Ok)
             .map_err(HttpFetchErr::Other)
     } else if let Some(cl) = parsed.content_length {
@@ -1424,39 +1543,67 @@ fn read_http_response<R: Read>(
                 message: format!("response Content-Length {cl} exceeds limit {max_body_bytes}"),
             }));
         }
-        let mut body = vec![0u8; cl as usize];
-        combined.read_exact(&mut body).map_err(|e| {
-            HttpFetchErr::Other(OciError::Http {
-                status,
-                message: format!("truncated HTTP response body: {e}"),
-            })
-        })?;
-        Ok(SingleResp::Ok(body))
+        let mut buf = vec![0u8; STREAM_IO_BUF_BYTES];
+        let mut remaining = cl;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            match combined.read(&mut buf[..want]) {
+                Ok(0) => {
+                    return Err(HttpFetchErr::Other(OciError::Http {
+                        status,
+                        message: format!(
+                            "truncated HTTP response body ({} of {cl} bytes remaining)",
+                            remaining
+                        ),
+                    }));
+                }
+                Ok(n) => {
+                    sink.write_all(&buf[..n])
+                        .map_err(|e| HttpFetchErr::Other(OciError::Io(e)))?;
+                    remaining -= n as u64;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(HttpFetchErr::Other(OciError::Http {
+                        status,
+                        message: format!("truncated HTTP response body: {e}"),
+                    }));
+                }
+            }
+        }
+        Ok(SingleResp::Ok(cl))
     } else {
-        let mut body = Vec::new();
-        let mut buf = [0u8; 8192];
+        let mut total = 0u64;
+        let mut buf = vec![0u8; STREAM_IO_BUF_BYTES];
         loop {
             match combined.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if body.len() as u64 + n as u64 > max_body_bytes {
+                    total = total.saturating_add(n as u64);
+                    if total > max_body_bytes {
                         return Err(HttpFetchErr::Other(OciError::Http {
                             status,
                             message: format!("HTTP response body exceeds limit {max_body_bytes}"),
                         }));
                     }
-                    body.extend_from_slice(&buf[..n]);
+                    sink.write_all(&buf[..n])
+                        .map_err(|e| HttpFetchErr::Other(OciError::Io(e)))?;
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(HttpFetchErr::Other(OciError::Io(e))),
             }
         }
-        Ok(SingleResp::Ok(body))
+        Ok(SingleResp::Ok(total))
     }
 }
 
-fn read_chunked_body<R: Read>(reader: &mut R, max_body_bytes: u64) -> Result<Vec<u8>, OciError> {
-    let mut out = Vec::new();
+fn read_chunked_body_to_writer<R: Read, W: Write>(
+    reader: &mut R,
+    max_body_bytes: u64,
+    sink: &mut W,
+) -> Result<u64, OciError> {
+    let mut total = 0u64;
+    let mut buf = vec![0u8; STREAM_IO_BUF_BYTES];
     loop {
         let size_line = read_crlf_line(reader, 128)?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
@@ -1467,15 +1614,23 @@ fn read_chunked_body<R: Read>(reader: &mut R, max_body_bytes: u64) -> Result<Vec
         if chunk_len == 0 {
             break;
         }
-        if out.len() as u64 + chunk_len as u64 > max_body_bytes {
+        if total
+            .checked_add(chunk_len as u64)
+            .is_none_or(|n| n > max_body_bytes)
+        {
             return Err(OciError::Http {
                 status: 200,
                 message: format!("chunked response exceeds limit {max_body_bytes}"),
             });
         }
-        let start = out.len();
-        out.resize(start + chunk_len, 0);
-        reader.read_exact(&mut out[start..])?;
+        let mut remaining = chunk_len;
+        while remaining > 0 {
+            let want = remaining.min(buf.len());
+            reader.read_exact(&mut buf[..want])?;
+            sink.write_all(&buf[..want])?;
+            remaining -= want;
+        }
+        total += chunk_len as u64;
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
         if crlf != *b"\r\n" {
@@ -1485,7 +1640,7 @@ fn read_chunked_body<R: Read>(reader: &mut R, max_body_bytes: u64) -> Result<Vec
             });
         }
     }
-    Ok(out)
+    Ok(total)
 }
 
 fn read_crlf_line<R: Read>(reader: &mut R, max_len: usize) -> Result<String, OciError> {
@@ -1547,5 +1702,231 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn serve_blob_test_registry(
+        manifest_json: Vec<u8>,
+        config_json: Vec<u8>,
+        config_digest: String,
+        layer_bytes: Vec<u8>,
+        layer_digest: String,
+        chunked: bool,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (body, use_chunked) = if path.contains("/manifests/") {
+                    (manifest_json.as_slice(), false)
+                } else if path.ends_with(&config_digest) {
+                    (config_json.as_slice(), false)
+                } else if path.ends_with(&layer_digest) {
+                    (layer_bytes.as_slice(), chunked)
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                };
+                if use_chunked {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    );
+                    for part in body.chunks(32 * 1024) {
+                        let _ = write!(stream, "{:x}\r\n", part.len());
+                        let _ = stream.write_all(part);
+                        let _ = stream.write_all(b"\r\n");
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(body);
+                }
+                let _ = stream.flush();
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn streams_large_gzip_layer_content_length_and_chunked_and_cleans_blob() {
+        use crate::tar::{TarEntry, TarEntryKind, write_ustar_archive};
+
+        let payload = vec![b'Z'; 16 * 1024 * 1024];
+        let tar_bytes = write_ustar_archive(&[TarEntry {
+            path: "opt/big.bin".into(),
+            kind: TarEntryKind::File(payload),
+            mode: 0o644,
+        }])
+        .unwrap();
+        let gz = gzip_bytes(&tar_bytes);
+        let layer_digest = format!("sha256:{}", sha256_bytes(&gz));
+        let config_json = br#"{"config":{"Cmd":["/bin/sh"]}}"#.to_vec();
+        let config_digest = format!("sha256:{}", sha256_bytes(&config_json));
+        let manifest_json = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_json.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer_digest,
+                "size": gz.len()
+            }]
+        }))
+        .unwrap();
+
+        for (label, chunked) in [("cl", false), ("chunked", true)] {
+            let (port, handle) = serve_blob_test_registry(
+                manifest_json.clone(),
+                config_json.clone(),
+                config_digest.clone(),
+                gz.clone(),
+                layer_digest.clone(),
+                chunked,
+            );
+            let out = std::env::temp_dir()
+                .join(format!("alembic-oci-stream-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&out);
+            let img_ref = format!("http://127.0.0.1:{port}/repo/large:v1");
+            let mut opts = FetchOptions::direct();
+            opts.limits.max_bytes = 32 * 1024 * 1024;
+            let res = fetch_oci_image(&img_ref, &out, &opts).unwrap();
+            assert_eq!(
+                fs::metadata(res.rootfs_dir.join("opt/big.bin"))
+                    .unwrap()
+                    .len(),
+                16 * 1024 * 1024
+            );
+            assert!(!out.join(".layer-0.blob").exists());
+            handle.join().unwrap();
+            let _ = fs::remove_dir_all(&out);
+        }
+    }
+
+    #[test]
+    fn tampered_digest_and_oversized_layer_abort_and_remove_blob() {
+        use crate::tar::{TarEntry, TarEntryKind, write_ustar_archive};
+
+        let tar_bytes = write_ustar_archive(&[TarEntry {
+            path: "opt/evil.txt".into(),
+            kind: TarEntryKind::File(vec![b'x'; 2048]),
+            mode: 0o644,
+        }])
+        .unwrap();
+        let gz = gzip_bytes(&tar_bytes);
+        let real_digest = format!("sha256:{}", sha256_bytes(&gz));
+        let fake_digest = format!("sha256:{}", "0".repeat(64));
+        let config_json = br#"{"config":{"Cmd":["/bin/sh"]}}"#.to_vec();
+        let config_digest = format!("sha256:{}", sha256_bytes(&config_json));
+
+        // 1. Digest mismatch.
+        let bad_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_json.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": fake_digest,
+                "size": gz.len()
+            }]
+        }))
+        .unwrap();
+        let (port1, h1) = serve_blob_test_registry(
+            bad_manifest,
+            config_json.clone(),
+            config_digest.clone(),
+            gz.clone(),
+            fake_digest,
+            false,
+        );
+        let out1 =
+            std::env::temp_dir().join(format!("alembic-oci-bad-digest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out1);
+        let err = fetch_oci_image(
+            &format!("http://127.0.0.1:{port1}/repo/bad:v1"),
+            &out1,
+            &FetchOptions::direct(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, OciError::DigestMismatch { .. }),
+            "got {err:?}"
+        );
+        assert!(!out1.join("rootfs/opt/evil.txt").exists());
+        assert!(!out1.join(".layer-0.blob").exists());
+        h1.join().unwrap();
+        let _ = fs::remove_dir_all(&out1);
+
+        // 2. Oversized layer (> limits.max_bytes).
+        let big_manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config_json.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": real_digest,
+                "size": gz.len()
+            }]
+        }))
+        .unwrap();
+        let (port2, h2) = serve_blob_test_registry(
+            big_manifest,
+            config_json,
+            config_digest,
+            gz,
+            real_digest,
+            true,
+        );
+        let out2 =
+            std::env::temp_dir().join(format!("alembic-oci-oversized-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out2);
+        let mut opts = FetchOptions::direct();
+        opts.limits.max_bytes = 64;
+        let err2 = fetch_oci_image(
+            &format!("http://127.0.0.1:{port2}/repo/big:v1"),
+            &out2,
+            &opts,
+        )
+        .unwrap_err();
+        assert!(matches!(err2, OciError::Http { .. }), "got {err2:?}");
+        assert!(!out2.join(".layer-0.blob").exists());
+        h2.join().unwrap();
+        let _ = fs::remove_dir_all(&out2);
     }
 }
