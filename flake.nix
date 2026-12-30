@@ -354,7 +354,7 @@
 
         nixos-module-eval =
           let
-            eval = nixpkgs.lib.nixosSystem {
+            evalBase = nixpkgs.lib.nixosSystem {
               inherit system;
               modules = [
                 alembicdModule
@@ -372,14 +372,35 @@
                 }
               ];
             };
+            evalLoop = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                alembicdModule
+                {
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "nodev";
+                    fsType = "tmpfs";
+                  };
+                  system.stateVersion = "24.11";
+                  services.alembic = {
+                    enable = true;
+                    loopbackBtrfs.enable = true;
+                  };
+                }
+              ];
+            };
           in
           pkgs.writeText "nixos-module-eval" (
             builtins.toJSON {
-              execStart = eval.config.systemd.services.alembicd.serviceConfig.ExecStart;
-              delegate = eval.config.systemd.services.alembicd.serviceConfig.Delegate;
-              protectHome = eval.config.systemd.services.alembicd.serviceConfig.ProtectHome;
-              inherit (eval.config.services.alembic) operatorGroup;
-              plannerUid = eval.config.users.users.alembic-planner.uid;
+              execStart = evalBase.config.systemd.services.alembicd.serviceConfig.ExecStart;
+              delegate = evalBase.config.systemd.services.alembicd.serviceConfig.Delegate;
+              protectHome = evalBase.config.systemd.services.alembicd.serviceConfig.ProtectHome;
+              inherit (evalBase.config.services.alembic) operatorGroup;
+              plannerUid = evalBase.config.users.users.alembic-planner.uid;
+              loopbackExecStart = evalLoop.config.systemd.services.alembicd.serviceConfig.ExecStart;
+              loopbackRequiresMountsFor = evalLoop.config.systemd.services.alembicd.unitConfig.RequiresMountsFor;
+              loopbackMountCount = builtins.length evalLoop.config.systemd.mounts;
             }
           );
       };

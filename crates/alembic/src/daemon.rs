@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Permissions};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,8 +64,8 @@ fn unescape_mount_field(s: &str) -> String {
     out
 }
 
-fn mount_fstype_for_path(path: &Path, mountinfo: &str) -> Option<String> {
-    let mut best: Option<(usize, String)> = None;
+fn mount_entry_for_path(path: &Path, mountinfo: &str) -> Option<(String, String)> {
+    let mut best: Option<(usize, String, String)> = None;
     for line in mountinfo.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
@@ -74,19 +74,153 @@ fn mount_fstype_for_path(path: &Path, mountinfo: &str) -> Option<String> {
         let Some(mp_raw) = fields.get(4) else {
             continue;
         };
-        let Some(fstype) = right.split_whitespace().next() else {
+        let mut right_fields = right.split_whitespace();
+        let Some(fstype) = right_fields.next() else {
             continue;
         };
+        let source = right_fields.next().unwrap_or("");
         let mp = unescape_mount_field(mp_raw);
         let mp_path = Path::new(&mp);
         if path.starts_with(mp_path) {
             let len = mp.len();
-            if best.as_ref().is_none_or(|(best_len, _)| len >= *best_len) {
-                best = Some((len, fstype.to_string()));
+            if best
+                .as_ref()
+                .is_none_or(|(best_len, _, _)| len >= *best_len)
+            {
+                best = Some((len, fstype.to_string(), source.to_string()));
             }
         }
     }
-    best.map(|(_, fs)| fs)
+    best.map(|(_, fs, src)| (fs, src))
+}
+
+#[cfg(test)]
+fn mount_fstype_for_path(path: &Path, mountinfo: &str) -> Option<String> {
+    mount_entry_for_path(path, mountinfo).map(|(fs, _)| fs)
+}
+
+fn parse_df_posix_avail_bytes(stdout: &str) -> Option<u64> {
+    let line = stdout.lines().nth(1)?;
+    let avail_kib = line.split_whitespace().nth(3)?.parse::<u64>().ok()?;
+    avail_kib.checked_mul(1024)
+}
+
+fn evaluate_loopback_backing(
+    source_dev: &str,
+    backing_path: &Path,
+    apparent_bytes: u64,
+    allocated_bytes: u64,
+    host_avail_bytes: u64,
+) -> DoctorCheck {
+    let unallocated = apparent_bytes.saturating_sub(allocated_bytes);
+    let mib = |b: u64| b / (1024 * 1024);
+    let overcommitted = host_avail_bytes < unallocated;
+    DoctorCheck {
+        name: "loopback_backing".into(),
+        status: if overcommitted {
+            DoctorStatus::Warn
+        } else {
+            DoctorStatus::Ok
+        },
+        detail: if overcommitted {
+            format!(
+                "{source_dev} -> {} SPARSE OVERCOMMIT: apparent={} MiB, allocated={} MiB, remaining={} MiB > host_free={} MiB",
+                backing_path.display(),
+                mib(apparent_bytes),
+                mib(allocated_bytes),
+                mib(unallocated),
+                mib(host_avail_bytes),
+            )
+        } else {
+            format!(
+                "{source_dev} -> {} (apparent={} MiB, allocated={} MiB, host_free={} MiB)",
+                backing_path.display(),
+                mib(apparent_bytes),
+                mib(allocated_bytes),
+                mib(host_avail_bytes),
+            )
+        },
+    }
+}
+
+fn probe_loopback_backing(root: &Path, mountinfo: &str) -> Option<DoctorCheck> {
+    let resolved = canonicalize_existing_prefix(root).unwrap_or_else(|| root.to_path_buf());
+    let (_, source_dev) = mount_entry_for_path(&resolved, mountinfo)?;
+    let loop_name = source_dev.strip_prefix("/dev/")?;
+    if !loop_name.starts_with("loop") {
+        return None;
+    }
+    let backing_raw = fs::read_to_string(format!("/sys/block/{loop_name}/loop/backing_file"))
+        .ok()?
+        .trim()
+        .to_string();
+    if backing_raw.is_empty() {
+        return None;
+    }
+    let backing_path = PathBuf::from(&backing_raw);
+    let meta = fs::metadata(&backing_path).ok()?;
+    let apparent = meta.len();
+    let allocated = meta.blocks().saturating_mul(512);
+    let parent = backing_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+    let df_out = Command::new("df")
+        .args(["-P", "-k"])
+        .arg(parent)
+        .output()
+        .ok()?;
+    if !df_out.status.success() {
+        return None;
+    }
+    let host_avail = parse_df_posix_avail_bytes(&String::from_utf8_lossy(&df_out.stdout))?;
+    Some(evaluate_loopback_backing(
+        &source_dev,
+        &backing_path,
+        apparent,
+        allocated,
+        host_avail,
+    ))
+}
+
+fn detect_driver_with_mountinfo(
+    root: &Path,
+    requested: &str,
+    mountinfo: &str,
+    has_btrfs_cli: bool,
+) -> Result<DriverKind, String> {
+    let resolved = canonicalize_existing_prefix(root).unwrap_or_else(|| root.to_path_buf());
+    let fstype = mount_entry_for_path(&resolved, mountinfo).map(|(fs, _)| fs);
+    let is_btrfs_fs = fstype.as_deref() == Some("btrfs");
+    match requested {
+        "btrfs" => {
+            if !is_btrfs_fs {
+                let actual = fstype.as_deref().unwrap_or("unknown");
+                return Err(format!(
+                    "--driver btrfs requested, but {} is mounted on '{actual}' (not btrfs); refusing to fall back to dir",
+                    root.display()
+                ));
+            }
+            if !has_btrfs_cli {
+                return Err(
+                    "--driver btrfs requested, but 'btrfs' CLI (btrfs-progs) is unavailable; refusing to start"
+                        .into(),
+                );
+            }
+            Ok(DriverKind::Btrfs)
+        }
+        "dir" => Ok(DriverKind::Dir),
+        "auto" => {
+            if is_btrfs_fs && has_btrfs_cli {
+                Ok(DriverKind::Btrfs)
+            } else {
+                Ok(DriverKind::Dir)
+            }
+        }
+        other => Err(format!(
+            "unknown driver {other:?} (expected 'auto', 'btrfs', or 'dir')"
+        )),
+    }
 }
 
 fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
@@ -113,31 +247,15 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
     Some(base)
 }
 
-/// Select storage driver from `auto|btrfs|dir`; `auto` probes `/proc/self/mountinfo` and `btrfs` CLI.
+/// Select storage driver from `auto|btrfs|dir`.
+/// Explicit `--driver btrfs` fails closed if `root` is not mounted on Btrfs or `btrfs` CLI is missing.
 pub fn detect_driver(root: &Path, requested: &str) -> Result<DriverKind, String> {
-    match requested {
-        "btrfs" => Ok(DriverKind::Btrfs),
-        "dir" => Ok(DriverKind::Dir),
-        "auto" => {
-            let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-            let resolved = canonicalize_existing_prefix(root).unwrap_or_else(|| root.to_path_buf());
-            let is_btrfs_fs =
-                mount_fstype_for_path(&resolved, &mountinfo).as_deref() == Some("btrfs");
-            let has_btrfs_cli = is_btrfs_fs
-                && Command::new("btrfs")
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|o| o.status.success());
-            if has_btrfs_cli {
-                Ok(DriverKind::Btrfs)
-            } else {
-                Ok(DriverKind::Dir)
-            }
-        }
-        other => Err(format!(
-            "unknown driver {other:?} (expected 'auto', 'btrfs', or 'dir')"
-        )),
-    }
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let has_btrfs_cli = Command::new("btrfs")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    detect_driver_with_mountinfo(root, requested, &mountinfo, has_btrfs_cli)
 }
 
 /// Bind a role socket restricted initially to `0o600`; when `group_gid` is `Some(gid)`,
@@ -812,6 +930,10 @@ pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport
         },
     };
     checks.push(storage_check);
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    if let Some(loop_check) = probe_loopback_backing(root, &mountinfo) {
+        checks.push(loop_check);
+    }
 
     // 7. workspace rootfs & /dev/vhost-vsock
     let ws_ok = fs::metadata(&assets.workspace_rootfs).is_ok_and(|m| m.is_dir());
@@ -1133,6 +1255,52 @@ mod tests {
             mount_fstype_for_path(Path::new("/mnt/my drive/x"), info).as_deref(),
             Some("btrfs")
         );
+        assert_eq!(
+            mount_entry_for_path(Path::new("/var/lib/alembic/sub"), info),
+            Some(("btrfs".to_string(), "/dev/sdb1".to_string()))
+        );
+        // Explicit `--driver btrfs` fails closed on non-btrfs or missing CLI.
+        assert!(
+            detect_driver_with_mountinfo(Path::new("/tmp/foo"), "btrfs", info, true)
+                .unwrap_err()
+                .contains("refusing to fall back to dir")
+        );
+        assert!(
+            detect_driver_with_mountinfo(Path::new("/var/lib/alembic"), "btrfs", info, false)
+                .unwrap_err()
+                .contains("btrfs-progs")
+        );
+        assert_eq!(
+            detect_driver_with_mountinfo(Path::new("/var/lib/alembic"), "btrfs", info, true)
+                .unwrap(),
+            DriverKind::Btrfs
+        );
+        assert_eq!(
+            detect_driver_with_mountinfo(Path::new("/tmp/foo"), "auto", info, true).unwrap(),
+            DriverKind::Dir
+        );
+
+        let df = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/sda1        100000000 5000000   2097152       5% /var/lib\n";
+        assert_eq!(parse_df_posix_avail_bytes(df), Some(2 * 1024 * 1024 * 1024));
+
+        let warn = evaluate_loopback_backing(
+            "/dev/loop0",
+            Path::new("/var/lib/alembic-state.img"),
+            20 * 1024 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            4 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(warn.status, DoctorStatus::Warn);
+        assert!(warn.detail.contains("SPARSE OVERCOMMIT"));
+
+        let ok = evaluate_loopback_backing(
+            "/dev/loop0",
+            Path::new("/var/lib/alembic-state.img"),
+            4 * 1024 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            8 * 1024 * 1024 * 1024,
+        );
+        assert_eq!(ok.status, DoctorStatus::Ok);
     }
 
     #[test]

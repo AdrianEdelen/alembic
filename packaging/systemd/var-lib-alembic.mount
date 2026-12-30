@@ -1,0 +1,13 @@
+[Unit]
+Description=Alembic loopback Btrfs (-O squota) state volume
+Requires=alembic-loopback-init.service
+After=local-fs-pre.target alembic-loopback-init.service
+
+[Mount]
+What=/var/lib/alembic-state.img
+Where=/var/lib/alembic
+Type=btrfs
+Options=loop,noatime,compress=zstd
+
+[Install]
+WantedBy=local-fs.target

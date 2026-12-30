@@ -47,6 +47,7 @@ let
     inherit (cfg) assets;
   };
 
+  effectiveDriver = if cfg.loopbackBtrfs.enable then "btrfs" else cfg.driver;
   configFile = jsonFormat.generate "alembicd.json" rawConfig;
 in
 {
@@ -164,6 +165,22 @@ in
       default = { };
       description = "Optional runtime asset path overrides (kernel, initramfs, binaries, rootfs).";
     };
+
+    loopbackBtrfs = {
+      enable = lib.mkEnableOption "sparse loopback Btrfs (-O squota) image mounted at stateDir";
+
+      imagePath = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/alembic-state.img";
+        description = "Backing sparse image path formatted with mkfs.btrfs -O squota.";
+      };
+
+      size = lib.mkOption {
+        type = lib.types.str;
+        default = "20G";
+        description = "Apparent sparse image size passed to truncate -s on initial creation.";
+      };
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -175,6 +192,10 @@ in
       {
         assertion = cfg.operatorGroup != cfg.plannerGroup;
         message = "services.alembic.operatorGroup and services.alembic.plannerGroup must be distinct.";
+      }
+      {
+        assertion = !(cfg.loopbackBtrfs.enable && cfg.driver == "dir");
+        message = "services.alembic.loopbackBtrfs.enable cannot be combined with driver = \"dir\".";
       }
     ];
 
@@ -193,62 +214,111 @@ in
       };
     };
 
-    systemd.services.alembicd = {
-      description = "Alembic Host Capability Runtime Daemon";
-      after = [ "local-fs.target" ];
-      wantedBy = [ "multi-user.target" ];
-      unitConfig.ConditionPathExists = "/dev/kvm";
-      serviceConfig = {
-        Type = "simple";
-        ExecStart = "${lib.getExe' cfg.package "alembicd"} --root ${cfg.stateDir} --driver ${cfg.driver} --config ${configFile}";
-        SupplementaryGroups = [ "kvm" ];
-        Delegate = true;
-        DelegateControllers = [
-          "cpu"
-          "memory"
-          "pids"
-        ];
-        StateDirectoryMode = "0700";
-        RuntimeDirectory = "alembic";
-        RuntimeDirectoryMode = "0711";
-        CapabilityBoundingSet = [
-          "CAP_SYS_ADMIN"
-          "CAP_CHOWN"
-          "CAP_DAC_OVERRIDE"
-          "CAP_FOWNER"
-          "CAP_SETUID"
-          "CAP_SETGID"
-          "CAP_KILL"
-          "CAP_SYS_CHROOT"
-        ];
-        DeviceAllow = [
-          "/dev/kvm rw"
-          "/dev/vhost-vsock rw"
-        ];
-        RestrictAddressFamilies = [
-          "AF_UNIX"
-          "AF_INET"
-          "AF_INET6"
-          "AF_VSOCK"
-        ];
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        LockPersonality = true;
-        PrivateTmp = true;
-        ReadWritePaths = [
-          cfg.stateDir
-          "/run/alembic"
-        ];
-        Restart = "on-failure";
-        RestartSec = "2s";
-        KillMode = "mixed";
-        TimeoutStopSec = 15;
+    systemd = {
+      mounts = lib.optionals cfg.loopbackBtrfs.enable [
+        {
+          description = "Alembic loopback Btrfs (-O squota) state volume";
+          what = cfg.loopbackBtrfs.imagePath;
+          where = cfg.stateDir;
+          type = "btrfs";
+          options = "loop,noatime,compress=zstd";
+          requires = [ "alembic-loopback-init.service" ];
+          after = [
+            "local-fs-pre.target"
+            "alembic-loopback-init.service"
+          ];
+          wantedBy = [ "local-fs.target" ];
+        }
+      ];
+
+      services = {
+        alembicd = {
+          description = "Alembic Host Capability Runtime Daemon";
+          after = [ "local-fs.target" ];
+          wantedBy = [ "multi-user.target" ];
+          unitConfig = {
+            ConditionPathExists = "/dev/kvm";
+          }
+          // lib.optionalAttrs cfg.loopbackBtrfs.enable {
+            RequiresMountsFor = cfg.stateDir;
+          };
+          serviceConfig = {
+            Type = "simple";
+            ExecStart = "${lib.getExe' cfg.package "alembicd"} --root ${cfg.stateDir} --driver ${effectiveDriver} --config ${configFile}";
+            SupplementaryGroups = [ "kvm" ];
+            Delegate = true;
+            DelegateControllers = [
+              "cpu"
+              "memory"
+              "pids"
+            ];
+            StateDirectoryMode = "0700";
+            RuntimeDirectory = "alembic";
+            RuntimeDirectoryMode = "0711";
+            CapabilityBoundingSet = [
+              "CAP_SYS_ADMIN"
+              "CAP_CHOWN"
+              "CAP_DAC_OVERRIDE"
+              "CAP_FOWNER"
+              "CAP_SETUID"
+              "CAP_SETGID"
+              "CAP_KILL"
+              "CAP_SYS_CHROOT"
+            ];
+            DeviceAllow = [
+              "/dev/kvm rw"
+              "/dev/vhost-vsock rw"
+            ];
+            RestrictAddressFamilies = [
+              "AF_UNIX"
+              "AF_INET"
+              "AF_INET6"
+              "AF_VSOCK"
+            ];
+            NoNewPrivileges = true;
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            ProtectKernelTunables = true;
+            ProtectKernelModules = true;
+            LockPersonality = true;
+            PrivateTmp = true;
+            ReadWritePaths = [
+              cfg.stateDir
+              "/run/alembic"
+            ];
+            Restart = "on-failure";
+            RestartSec = "2s";
+            KillMode = "mixed";
+            TimeoutStopSec = 15;
+          }
+          // lib.optionalAttrs (lib.hasPrefix "/var/lib/" cfg.stateDir) {
+            StateDirectory = lib.removePrefix "/var/lib/" cfg.stateDir;
+          };
+        };
       }
-      // lib.optionalAttrs (lib.hasPrefix "/var/lib/" cfg.stateDir) {
-        StateDirectory = lib.removePrefix "/var/lib/" cfg.stateDir;
+      // lib.optionalAttrs cfg.loopbackBtrfs.enable {
+        alembic-loopback-init = {
+          description = "Initialize Alembic sparse loopback Btrfs (-O squota) state image";
+          unitConfig = {
+            ConditionPathExists = "!${cfg.loopbackBtrfs.imagePath}";
+            DefaultDependencies = false;
+          };
+          after = [ "local-fs-pre.target" ];
+          before = [ "${lib.escapeSystemdPath cfg.stateDir}.mount" ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = pkgs.writeShellScript "alembic-loopback-init" ''
+              set -euo pipefail
+              tmp=${lib.escapeShellArg "${cfg.loopbackBtrfs.imagePath}.tmp"}
+              img=${lib.escapeShellArg cfg.loopbackBtrfs.imagePath}
+              rm -f "$tmp"
+              ${lib.getExe' pkgs.coreutils "truncate"} -s ${lib.escapeShellArg cfg.loopbackBtrfs.size} "$tmp"
+              ${lib.getExe' pkgs.btrfs-progs "mkfs.btrfs"} -O squota "$tmp"
+              ${lib.getExe' pkgs.coreutils "mv"} "$tmp" "$img"
+            '';
+          };
+        };
       };
     };
   };

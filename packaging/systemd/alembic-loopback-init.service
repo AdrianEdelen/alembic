@@ -1,0 +1,11 @@
+[Unit]
+Description=Initialize Alembic sparse loopback Btrfs (-O squota) state image
+ConditionPathExists=!/var/lib/alembic-state.img
+DefaultDependencies=no
+After=local-fs-pre.target
+Before=var-lib-alembic.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -ec 'rm -f /var/lib/alembic-state.img.tmp && truncate -s 20G /var/lib/alembic-state.img.tmp && mkfs.btrfs -O squota /var/lib/alembic-state.img.tmp && mv /var/lib/alembic-state.img.tmp /var/lib/alembic-state.img'
