@@ -517,7 +517,6 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
     let mut handles = Vec::new();
     for idx in 0..3u32 {
         let sock = op_sock.clone();
-        let sqlite_rootfs = assets.sqlite_rootfs.display().to_string();
         handles.push(thread::spawn(move || -> Result<(), String> {
             let branch_id = format!("wf5-fork-{idx}");
             let db_path = format!("/var/lib/app/concurrent-{idx}.db");
@@ -541,7 +540,7 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
                         secrets: vec![],
                     },
                     override_grant: None,
-                    rootfs: Some(sqlite_rootfs),
+                    rootfs: Some("sqlite".into()),
                     egress_allow: vec![],
                     command: vec!["/bin/sqlite3".into(), db_path, sql],
                     timeout_secs: Some(30),
