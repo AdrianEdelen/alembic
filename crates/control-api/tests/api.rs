@@ -2870,3 +2870,359 @@ fn streamed_import_export_redteam_and_operator_group_auth() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn bidirectional_planner_tainting_and_volume_scoped_session_grant() {
+    use alembic_gatekeeper::SessionGrant;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let init_three_vols = |label: &str| {
+        let root = temp_dir(label);
+        let state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+        let server = ControlServer::new(state);
+        for (name, sens, integ) in [
+            ("bank", Sensitivity::Sensitive, Integrity::Trusted),
+            ("gh-issue", Sensitivity::Public, Integrity::Untrusted),
+            ("sens-dirty", Sensitivity::Sensitive, Integrity::Untrusted),
+            ("other", Sensitivity::Public, Integrity::Trusted),
+        ] {
+            assert!(matches!(
+                server.handle_request(ControlRequest::InitVolume {
+                    name: name.into(),
+                    mode: VolumeMode::Branchable,
+                    sensitivity: sens,
+                    integrity: integ,
+                }),
+                ControlResponse::Ok { .. }
+            ));
+        }
+        (root, server)
+    };
+
+    // 1. Reverse taint: untrusted read blocks subsequent sensitive volume read.
+    let (r1, s1) = init_three_vols("bidir-rev");
+    assert!(matches!(
+        s1.handle_request_as_peer(
+            ClientRole::Planner,
+            7001,
+            ControlRequest::BranchVolume {
+                volume: "gh-issue".into(),
+                branch_id: "b-gh".into(),
+                intent: BranchIntent::Commit,
+                workspace: WorkspaceReq {
+                    id: "ws-gh".into(),
+                    integrity: Integrity::Untrusted,
+                    egress: EgressClass::None,
+                    mounts: vec![MountSpec {
+                        volume_id: "gh-issue".into(),
+                        intent: MountIntent::BranchCommit,
+                        branch_id: Some("b-gh".into()),
+                    }],
+                    secrets: vec![],
+                },
+                override_grant: None,
+            }
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    let rev_blocked = s1.handle_request_as_peer(
+        ClientRole::Planner,
+        7001,
+        ControlRequest::BranchVolume {
+            volume: "bank".into(),
+            branch_id: "b-bank".into(),
+            intent: BranchIntent::Commit,
+            workspace: WorkspaceReq {
+                id: "ws-bank".into(),
+                integrity: Integrity::Untrusted,
+                egress: EgressClass::None,
+                mounts: vec![MountSpec {
+                    volume_id: "bank".into(),
+                    intent: MountIntent::BranchCommit,
+                    branch_id: Some("b-bank".into()),
+                }],
+                secrets: vec![],
+            },
+            override_grant: None,
+        },
+    );
+    assert!(matches!(
+        rev_blocked,
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+            ..
+        } if message.contains("untrusted input")
+    ));
+    let _ = fs::remove_dir_all(&r1);
+
+    // 2. Forward taint: sensitive read blocks BOTH egress AND new untrusted volume read.
+    let (r2, s2) = init_three_vols("bidir-fwd");
+    assert!(matches!(
+        s2.handle_request_as_peer(
+            ClientRole::Planner,
+            7002,
+            ControlRequest::BranchVolume {
+                volume: "bank".into(),
+                branch_id: "b-bank2".into(),
+                intent: BranchIntent::Commit,
+                workspace: WorkspaceReq {
+                    id: "ws-bank2".into(),
+                    integrity: Integrity::Untrusted,
+                    egress: EgressClass::None,
+                    mounts: vec![MountSpec {
+                        volume_id: "bank".into(),
+                        intent: MountIntent::BranchCommit,
+                        branch_id: Some("b-bank2".into()),
+                    }],
+                    secrets: vec![],
+                },
+                override_grant: None,
+            }
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    let fwd_untr = s2.handle_request_as_peer(
+        ClientRole::Planner,
+        7002,
+        ControlRequest::BranchVolume {
+            volume: "gh-issue".into(),
+            branch_id: "b-gh2".into(),
+            intent: BranchIntent::Commit,
+            workspace: WorkspaceReq {
+                id: "ws-gh2".into(),
+                integrity: Integrity::Untrusted,
+                egress: EgressClass::None,
+                mounts: vec![MountSpec {
+                    volume_id: "gh-issue".into(),
+                    intent: MountIntent::BranchCommit,
+                    branch_id: Some("b-gh2".into()),
+                }],
+                secrets: vec![],
+            },
+            override_grant: None,
+        },
+    );
+    assert!(matches!(
+        fwd_untr,
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+            ..
+        } if message.contains("untrusted volume")
+    ));
+    let _ = fs::remove_dir_all(&r2);
+
+    // 3. Single-volume offline Sensitive+Untrusted workflow succeeds (Branch -> Diff -> DiffPatch).
+    let (r3, s3) = init_three_vols("bidir-single");
+    assert!(matches!(
+        s3.handle_request_as_peer(
+            ClientRole::Planner,
+            7003,
+            ControlRequest::BranchVolume {
+                volume: "sens-dirty".into(),
+                branch_id: "b-sd".into(),
+                intent: BranchIntent::Commit,
+                workspace: WorkspaceReq {
+                    id: "ws-sd".into(),
+                    integrity: Integrity::Untrusted,
+                    egress: EgressClass::None,
+                    mounts: vec![MountSpec {
+                        volume_id: "sens-dirty".into(),
+                        intent: MountIntent::BranchCommit,
+                        branch_id: Some("b-sd".into()),
+                    }],
+                    secrets: vec![],
+                },
+                override_grant: None,
+            }
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        s3.handle_request_as_peer(
+            ClientRole::Planner,
+            7003,
+            ControlRequest::DiffBranch {
+                volume: "sens-dirty".into(),
+                branch_id: "b-sd".into(),
+            }
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        s3.handle_request_as_peer(
+            ClientRole::Planner,
+            7003,
+            ControlRequest::DiffBranchPatch {
+                branch_id: "b-sd".into(),
+            }
+        ),
+        ControlResponse::Ok { .. }
+    ));
+    let _ = fs::remove_dir_all(&r3);
+
+    // 4. Volume-scoped ephemeral SessionGrant blocks unattached volumes, egress, and expiry.
+    let (r4, s4) = init_three_vols("bidir-sess");
+    s4.bind_planner_session(
+        7004,
+        SessionGrant {
+            session_id: "sess-a".into(),
+            allowed_egress_policy: Some("llm-api".into()),
+            attached_volumes: vec!["bank".into()],
+            allowed_secrets: vec![],
+            is_worker: false,
+            expires_at: now + 300,
+        },
+    );
+    // Unattached volume denied.
+    let unattached = s4.handle_request_as_peer(
+        ClientRole::Planner,
+        7004,
+        ControlRequest::CheckWorkspace {
+            workspace: WorkspaceReq {
+                id: "ws-other".into(),
+                integrity: Integrity::Untrusted,
+                egress: EgressClass::None,
+                mounts: vec![MountSpec {
+                    volume_id: "other".into(),
+                    intent: MountIntent::Ro,
+                    branch_id: None,
+                }],
+                secrets: vec![],
+            },
+            override_grant: None,
+        },
+    );
+    assert!(matches!(
+        unattached,
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+            ..
+        } if message.contains("not attached")
+    ));
+    // Worker egress denied by Gatekeeper even though parent session allowed `llm-api`.
+    let worker_egress = s4.handle_request_as_peer(
+        ClientRole::Planner,
+        7004,
+        ControlRequest::CheckWorkspace {
+            workspace: WorkspaceReq {
+                id: "ws-worker-net".into(),
+                integrity: Integrity::Untrusted,
+                egress: EgressClass::Restricted {
+                    policy_id: "llm-api".into(),
+                },
+                mounts: vec![MountSpec {
+                    volume_id: "bank".into(),
+                    intent: MountIntent::Ro,
+                    branch_id: None,
+                }],
+                secrets: vec![],
+            },
+            override_grant: None,
+        },
+    );
+    assert!(matches!(
+        worker_egress,
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace {
+                admitted: false,
+                ..
+            }
+        }
+    ));
+    // Attached offline worker admitted.
+    assert!(matches!(
+        s4.handle_request_as_peer(
+            ClientRole::Planner,
+            7004,
+            ControlRequest::CheckWorkspace {
+                workspace: WorkspaceReq {
+                    id: "ws-worker-ok".into(),
+                    integrity: Integrity::Untrusted,
+                    egress: EgressClass::None,
+                    mounts: vec![MountSpec {
+                        volume_id: "bank".into(),
+                        intent: MountIntent::Ro,
+                        branch_id: None,
+                    }],
+                    secrets: vec![],
+                },
+                override_grant: None,
+            }
+        ),
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace { admitted: true, .. }
+        }
+    ));
+    // Expired session denied.
+    s4.bind_planner_session(
+        7004,
+        SessionGrant {
+            session_id: "sess-exp".into(),
+            allowed_egress_policy: None,
+            attached_volumes: vec!["bank".into()],
+            allowed_secrets: vec![],
+            is_worker: false,
+            expires_at: now.saturating_sub(1),
+        },
+    );
+    assert!(matches!(
+        s4.handle_request_as_peer(
+            ClientRole::Planner,
+            7004,
+            ControlRequest::CheckWorkspace {
+                workspace: WorkspaceReq {
+                    id: "ws-exp".into(),
+                    integrity: Integrity::Untrusted,
+                    egress: EgressClass::None,
+                    mounts: vec![MountSpec {
+                        volume_id: "bank".into(),
+                        intent: MountIntent::Ro,
+                        branch_id: None,
+                    }],
+                    secrets: vec![],
+                },
+                override_grant: None,
+            }
+        ),
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace {
+                admitted: false,
+                ..
+            }
+        }
+    ));
+    // Revoke clears session completely.
+    s4.revoke_planner_session(7004);
+    assert!(matches!(
+        s4.handle_request_as_peer(
+            ClientRole::Planner,
+            7004,
+            ControlRequest::CheckWorkspace {
+                workspace: WorkspaceReq {
+                    id: "ws-after-rev".into(),
+                    integrity: Integrity::Untrusted,
+                    egress: EgressClass::None,
+                    mounts: vec![MountSpec {
+                        volume_id: "other".into(),
+                        intent: MountIntent::Ro,
+                        branch_id: None,
+                    }],
+                    secrets: vec![],
+                },
+                override_grant: None,
+            }
+        ),
+        ControlResponse::Ok {
+            result: ControlResult::CheckWorkspace { admitted: true, .. }
+        }
+    ));
+    let _ = fs::remove_dir_all(&r4);
+}

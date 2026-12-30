@@ -20,7 +20,7 @@ pub use server::{
 
 #[forbid(unsafe_code)]
 mod server {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fmt;
     use std::fs::{self};
     use std::io::{self, BufRead, BufReader, Write};
@@ -35,8 +35,8 @@ mod server {
     use alembic_gatekeeper::persist::{decode_hex_vec, encode_hex};
     use alembic_gatekeeper::{
         ActiveLease, EgressClass, HostPolicy, HostPolicyError, Integrity, LeaseKind, MountIntent,
-        OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec, VolumeSpec,
-        WorkspaceReq, admit_workspace_with_keys, validate_id,
+        OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SessionGrant, SystemSpec,
+        VolumeSpec, WorkspaceReq, admit_workspace_with_keys, validate_id,
     };
     use serde::{Deserialize, Serialize};
     use state_btrfs::{
@@ -548,7 +548,10 @@ mod server {
 
     #[derive(Default)]
     struct PlannerSession {
-        sensitive_read: bool,
+        read_sensitive: bool,
+        read_untrusted: bool,
+        sensitive_volumes_read: BTreeSet<String>,
+        session_grant: Option<SessionGrant>,
         requests: VecDeque<Instant>,
     }
 
@@ -658,6 +661,21 @@ mod server {
             match role {
                 ClientRole::Operator => &self.operator_uids,
                 ClientRole::Planner => &self.planner_uids,
+            }
+        }
+
+        /// Bind an ephemeral in-memory `SessionGrant` to `peer_uid` for `ClientRole::Planner`.
+        pub fn bind_planner_session(&self, peer_uid: u32, grant: SessionGrant) {
+            if let Ok(mut guard) = self.backend.lock() {
+                let sess = guard.planner_sessions.entry(peer_uid).or_default();
+                sess.session_grant = Some(grant);
+            }
+        }
+
+        /// Immediately revoke any in-memory `SessionGrant` and taint state for `peer_uid`.
+        pub fn revoke_planner_session(&self, peer_uid: u32) {
+            if let Ok(mut guard) = self.backend.lock() {
+                guard.planner_sessions.remove(&peer_uid);
             }
         }
 
@@ -960,17 +978,37 @@ mod server {
                     )
                 }
                 ControlRequest::DiffBranchPatch { branch_id } => {
-                    if role == ClientRole::Planner
-                        && let Some(resp) = check_planner_branch_owner(&mut guard, &branch_id)
-                    {
-                        return resp;
+                    if role == ClientRole::Planner {
+                        if let Some(resp) = check_planner_branch_owner(&mut guard, &branch_id) {
+                            return resp;
+                        }
+                        if let Ok(st) = guard.state.status()
+                            && let Some(br) = st.branches.iter().find(|b| b.id == branch_id)
+                        {
+                            let vol_name = br.volume.clone();
+                            if let Some(resp) =
+                                check_planner_volume_scope(&guard, peer_uid, &[&vol_name])
+                            {
+                                return resp;
+                            }
+                            if let Some(resp) =
+                                check_planner_taint_volume_read(&mut guard, peer_uid, &vol_name)
+                            {
+                                return resp;
+                            }
+                        }
                     }
                     match guard.state.diff_branch_patch(&branch_id) {
                         Ok(bp) => {
-                            if role == ClientRole::Planner
-                                && is_volume_sensitive(&mut guard, &bp.volume)
-                            {
-                                mark_planner_sensitive(&mut guard, peer_uid);
+                            if role == ClientRole::Planner {
+                                let sens = is_volume_sensitive(&mut guard, &bp.volume);
+                                let untr = is_volume_untrusted(&mut guard, &bp.volume);
+                                let sens_vols = if sens {
+                                    vec![bp.volume.clone()]
+                                } else {
+                                    Vec::new()
+                                };
+                                record_planner_taint(&mut guard, peer_uid, &sens_vols, untr);
                             }
                             ControlResponse::ok(ControlResult::DiffBranchPatch {
                                 volume: bp.volume,
@@ -992,6 +1030,7 @@ mod server {
                     mut workspace,
                     override_grant,
                 } => {
+                    let mut worker_session = None;
                     if role == ClientRole::Planner {
                         if !workspace.secrets.is_empty() {
                             return ControlResponse::err(
@@ -1000,13 +1039,23 @@ mod server {
                             );
                         }
                         workspace.integrity = Integrity::Untrusted;
-                        if let Some(resp) =
-                            check_planner_taint_egress(&guard, peer_uid, &workspace.egress)
+                        let vol_refs: Vec<&str> = workspace
+                            .mounts
+                            .iter()
+                            .map(|m| m.volume_id.as_str())
+                            .collect();
+                        if let Some(resp) = check_planner_volume_scope(&guard, peer_uid, &vol_refs)
                         {
                             return resp;
                         }
+                        if let Some(resp) =
+                            check_planner_taint_workspace(&mut guard, peer_uid, &workspace)
+                        {
+                            return resp;
+                        }
+                        worker_session = planner_worker_grant(&guard, peer_uid);
                     }
-                    handle_check_workspace(&mut guard, workspace, override_grant)
+                    handle_check_workspace(&mut guard, workspace, override_grant, worker_session)
                 }
                 ControlRequest::InitVolume {
                     name,
@@ -1077,6 +1126,7 @@ mod server {
                     mut workspace,
                     override_grant,
                 } => {
+                    let mut worker_session = None;
                     if role == ClientRole::Planner {
                         if intent == BranchIntent::Maint {
                             return ControlResponse::err(
@@ -1091,8 +1141,18 @@ mod server {
                             );
                         }
                         workspace.integrity = Integrity::Untrusted;
+                        let mut vol_refs: Vec<&str> = workspace
+                            .mounts
+                            .iter()
+                            .map(|m| m.volume_id.as_str())
+                            .collect();
+                        vol_refs.push(&volume);
+                        if let Some(resp) = check_planner_volume_scope(&guard, peer_uid, &vol_refs)
+                        {
+                            return resp;
+                        }
                         if let Some(resp) =
-                            check_planner_taint_egress(&guard, peer_uid, &workspace.egress)
+                            check_planner_taint_workspace(&mut guard, peer_uid, &workspace)
                         {
                             return resp;
                         }
@@ -1101,29 +1161,46 @@ mod server {
                         {
                             return resp;
                         }
+                        worker_session = planner_worker_grant(&guard, peer_uid);
                     }
                     handle_branch_volume(
                         &mut guard,
                         role,
+                        peer_uid,
                         &volume,
                         &branch_id,
                         intent,
                         workspace,
                         override_grant,
+                        worker_session,
                     )
                 }
                 ControlRequest::DiffBranch { volume, branch_id } => {
-                    if role == ClientRole::Planner
-                        && let Some(resp) = check_planner_branch_owner(&mut guard, &branch_id)
-                    {
-                        return resp;
+                    if role == ClientRole::Planner {
+                        if let Some(resp) = check_planner_branch_owner(&mut guard, &branch_id) {
+                            return resp;
+                        }
+                        if let Some(resp) = check_planner_volume_scope(&guard, peer_uid, &[&volume])
+                        {
+                            return resp;
+                        }
+                        if let Some(resp) =
+                            check_planner_taint_volume_read(&mut guard, peer_uid, &volume)
+                        {
+                            return resp;
+                        }
                     }
                     match guard.state.diff_branch(&volume, &branch_id) {
                         Ok(entries) => {
-                            if role == ClientRole::Planner
-                                && is_volume_sensitive(&mut guard, &volume)
-                            {
-                                mark_planner_sensitive(&mut guard, peer_uid);
+                            if role == ClientRole::Planner {
+                                let sens = is_volume_sensitive(&mut guard, &volume);
+                                let untr = is_volume_untrusted(&mut guard, &volume);
+                                let sens_vols = if sens {
+                                    vec![volume.clone()]
+                                } else {
+                                    Vec::new()
+                                };
+                                record_planner_taint(&mut guard, peer_uid, &sens_vols, untr);
                             }
                             ControlResponse::ok(ControlResult::DiffBranch {
                                 volume,
@@ -1252,21 +1329,102 @@ mod server {
         None
     }
 
-    fn check_planner_taint_egress<D: CoWDriver>(
+    fn planner_worker_grant<D: CoWDriver>(
         backend: &Backend<D>,
         peer_uid: u32,
-        egress: &EgressClass,
+    ) -> Option<SessionGrant> {
+        backend
+            .planner_sessions
+            .get(&peer_uid)
+            .and_then(|s| s.session_grant.clone())
+            .map(|mut g| {
+                g.is_worker = true;
+                g
+            })
+    }
+
+    fn check_planner_volume_scope<D: CoWDriver>(
+        backend: &Backend<D>,
+        peer_uid: u32,
+        volumes: &[&str],
     ) -> Option<ControlResponse> {
-        if *egress != EgressClass::None
-            && backend
-                .planner_sessions
-                .get(&peer_uid)
-                .is_some_and(|s| s.sensitive_read)
-        {
+        let grant = backend
+            .planner_sessions
+            .get(&peer_uid)
+            .and_then(|s| s.session_grant.as_ref())?;
+        for vol in volumes {
+            if !grant.attached_volumes.iter().any(|v| v == *vol) {
+                return Some(ControlResponse::err(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "planner session '{}' is not attached to volume '{vol}'",
+                        grant.session_id
+                    ),
+                ));
+            }
+        }
+        None
+    }
+
+    fn check_planner_taint_volume_read<D: CoWDriver>(
+        backend: &mut Backend<D>,
+        peer_uid: u32,
+        volume: &str,
+    ) -> Option<ControlResponse> {
+        let (read_sensitive, read_untrusted, already_read) = backend
+            .planner_sessions
+            .get(&peer_uid)
+            .map(|s| {
+                (
+                    s.read_sensitive,
+                    s.read_untrusted,
+                    s.sensitive_volumes_read.contains(volume),
+                )
+            })
+            .unwrap_or((false, false, false));
+        if already_read {
+            return None;
+        }
+        if read_sensitive && is_volume_untrusted(backend, volume) {
+            return Some(ControlResponse::err(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "planner session tainted by sensitive read cannot read untrusted volume '{volume}'"
+                ),
+            ));
+        }
+        if read_untrusted && is_volume_sensitive(backend, volume) {
+            return Some(ControlResponse::err(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "planner session tainted by untrusted input cannot read sensitive volume '{volume}'"
+                ),
+            ));
+        }
+        None
+    }
+
+    fn check_planner_taint_workspace<D: CoWDriver>(
+        backend: &mut Backend<D>,
+        peer_uid: u32,
+        workspace: &WorkspaceReq,
+    ) -> Option<ControlResponse> {
+        let read_sensitive = backend
+            .planner_sessions
+            .get(&peer_uid)
+            .is_some_and(|s| s.read_sensitive);
+        if workspace.egress != EgressClass::None && read_sensitive {
             return Some(ControlResponse::err(
                 ErrorCode::PolicyDenied,
                 "planner session tainted by prior sensitive read cannot request non-none egress",
             ));
+        }
+        for m in &workspace.mounts {
+            if m.intent.reads_volume()
+                && let Some(resp) = check_planner_taint_volume_read(backend, peer_uid, &m.volume_id)
+            {
+                return Some(resp);
+            }
         }
         None
     }
@@ -1307,23 +1465,60 @@ mod server {
             .is_none_or(|v| v.sensitivity == Sensitivity::Sensitive)
     }
 
-    fn workspace_reads_sensitive<D: CoWDriver>(
+    fn is_volume_untrusted<D: CoWDriver>(backend: &mut Backend<D>, volume: &str) -> bool {
+        let Ok(policy) = backend.state.policy() else {
+            return true;
+        };
+        policy
+            .volumes
+            .iter()
+            .find(|v| v.id == volume)
+            .is_none_or(|v| v.integrity == Integrity::Untrusted)
+    }
+
+    fn collect_sensitive_volumes_read<D: CoWDriver>(
+        backend: &mut Backend<D>,
+        workspace: &WorkspaceReq,
+    ) -> Vec<String> {
+        let mut vols = Vec::new();
+        for m in &workspace.mounts {
+            if m.intent.reads_volume() && is_volume_sensitive(backend, &m.volume_id) {
+                vols.push(m.volume_id.clone());
+            }
+        }
+        vols
+    }
+
+    fn workspace_reads_untrusted<D: CoWDriver>(
         backend: &mut Backend<D>,
         workspace: &WorkspaceReq,
     ) -> bool {
-        !workspace.secrets.is_empty()
+        workspace.egress != EgressClass::None
             || workspace
                 .mounts
                 .iter()
-                .any(|m| m.intent.reads_volume() && is_volume_sensitive(backend, &m.volume_id))
+                .any(|m| m.intent.reads_volume() && is_volume_untrusted(backend, &m.volume_id))
     }
 
-    fn mark_planner_sensitive<D: CoWDriver>(backend: &mut Backend<D>, peer_pid: u32) {
-        backend
-            .planner_sessions
-            .entry(peer_pid)
-            .or_default()
-            .sensitive_read = true;
+    fn record_planner_taint<D: CoWDriver>(
+        backend: &mut Backend<D>,
+        peer_uid: u32,
+        sensitive_vols: &[String],
+        untrusted: bool,
+    ) {
+        if sensitive_vols.is_empty() && !untrusted {
+            return;
+        }
+        let sess = backend.planner_sessions.entry(peer_uid).or_default();
+        if !sensitive_vols.is_empty() {
+            sess.read_sensitive = true;
+            for v in sensitive_vols {
+                sess.sensitive_volumes_read.insert(v.clone());
+            }
+        }
+        if untrusted {
+            sess.read_untrusted = true;
+        }
     }
 
     fn check_planner_branch_owner<D: CoWDriver>(
@@ -1350,6 +1545,7 @@ mod server {
         status: &StatusReport,
         workspace: WorkspaceReq,
         override_grant: Option<OverrideGrant>,
+        session_grant: Option<SessionGrant>,
     ) -> Result<AssembledSpec, ApiErr> {
         let mut effective_policy = policy.clone();
         for live_vol in &status.volumes {
@@ -1385,11 +1581,12 @@ mod server {
             .trusted_override_pubkeys()
             .map_err(policy_err_parts)?;
         let live_leases = live_active_leases(status);
-        let spec = effective_policy.assemble_system_spec(
+        let spec = effective_policy.assemble_system_spec_with_session(
             workspace,
             live_leases,
             current_epoch_s(),
             override_grant,
+            session_grant,
         );
         Ok(AssembledSpec { spec, keys })
     }
@@ -1410,6 +1607,7 @@ mod server {
         backend: &mut Backend<D>,
         workspace: WorkspaceReq,
         override_grant: Option<OverrideGrant>,
+        session_grant: Option<SessionGrant>,
     ) -> ControlResponse {
         let status = match backend.state.status() {
             Ok(s) => s,
@@ -1422,11 +1620,16 @@ mod server {
             Ok(p) => p,
             Err(e) => return map_state_err(e),
         };
-        let assembled =
-            match assemble_authoritative_spec(&policy, &status, workspace, override_grant) {
-                Ok(v) => v,
-                Err((code, msg)) => return ControlResponse::err(code, msg),
-            };
+        let assembled = match assemble_authoritative_spec(
+            &policy,
+            &status,
+            workspace,
+            override_grant,
+            session_grant,
+        ) {
+            Ok(v) => v,
+            Err((code, msg)) => return ControlResponse::err(code, msg),
+        };
         let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
         ControlResponse::ok(ControlResult::CheckWorkspace {
             admitted: decision.admitted,
@@ -1506,6 +1709,7 @@ mod server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit_and_branch<D: CoWDriver>(
         backend: &mut Backend<D>,
         role: ClientRole,
@@ -1514,7 +1718,8 @@ mod server {
         intent: BranchIntent,
         workspace: &WorkspaceReq,
         override_grant: Option<OverrideGrant>,
-    ) -> Result<(PathBuf, bool), BranchErr> {
+        session_grant: Option<SessionGrant>,
+    ) -> Result<(PathBuf, Vec<String>, bool), BranchErr> {
         let state_err = |e: StateError| {
             let (code, msg) = match e {
                 StateError::Policy(pe) => policy_err_parts(pe),
@@ -1547,8 +1752,13 @@ mod server {
             .reconcile_policy()
             .map_err(|e| BranchErr::from((ErrorCode::StateError, e.to_string())))?;
         let policy = backend.state.policy().map_err(state_err)?;
-        let assembled =
-            assemble_authoritative_spec(&policy, &status, workspace.clone(), override_grant)?;
+        let assembled = assemble_authoritative_spec(
+            &policy,
+            &status,
+            workspace.clone(),
+            override_grant,
+            session_grant,
+        )?;
         let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
         if !decision.admitted {
             let reasons: Vec<String> = decision.reasons.iter().map(ToString::to_string).collect();
@@ -1561,7 +1771,8 @@ mod server {
             });
         }
 
-        let sensitive = workspace_reads_sensitive(backend, workspace);
+        let sens_vols = collect_sensitive_volumes_read(backend, workspace);
+        let reads_untrusted = workspace_reads_untrusted(backend, workspace);
         let path = backend
             .state
             .branch_rw_with_meta(
@@ -1573,17 +1784,20 @@ mod server {
                 role == ClientRole::Planner,
             )
             .map_err(state_err)?;
-        Ok((path, sensitive))
+        Ok((path, sens_vols, reads_untrusted))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_branch_volume<D: CoWDriver>(
         backend: &mut Backend<D>,
         role: ClientRole,
+        peer_uid: u32,
         volume: &str,
         branch_id: &str,
         intent: BranchIntent,
         workspace: WorkspaceReq,
         override_grant: Option<OverrideGrant>,
+        session_grant: Option<SessionGrant>,
     ) -> ControlResponse {
         match admit_and_branch(
             backend,
@@ -1593,12 +1807,18 @@ mod server {
             intent,
             &workspace,
             override_grant,
+            session_grant,
         ) {
-            Ok((path, _)) => ControlResponse::ok(ControlResult::BranchVolume {
-                volume: volume.to_string(),
-                branch_id: branch_id.to_string(),
-                path: path.display().to_string(),
-            }),
+            Ok((path, sens_vols, reads_untrusted)) => {
+                if role == ClientRole::Planner {
+                    record_planner_taint(backend, peer_uid, &sens_vols, reads_untrusted);
+                }
+                ControlResponse::ok(ControlResult::BranchVolume {
+                    volume: volume.to_string(),
+                    branch_id: branch_id.to_string(),
+                    path: path.display().to_string(),
+                })
+            }
             Err(err) => err.into_response(),
         }
     }
@@ -1687,21 +1907,33 @@ mod server {
                 return ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
             };
 
+            let mut worker_session = None;
             if role == ClientRole::Planner {
                 if let Some(resp) = check_planner_rate_limit(&mut guard, peer_uid, planner_limits) {
                     return resp;
                 }
+                let mut vol_refs: Vec<&str> = args
+                    .workspace
+                    .mounts
+                    .iter()
+                    .map(|m| m.volume_id.as_str())
+                    .collect();
+                vol_refs.push(&args.volume);
+                if let Some(resp) = check_planner_volume_scope(&guard, peer_uid, &vol_refs) {
+                    return resp;
+                }
                 if let Some(resp) =
-                    check_planner_taint_egress(&guard, peer_uid, &args.workspace.egress)
+                    check_planner_taint_workspace(&mut guard, peer_uid, &args.workspace)
                 {
                     return resp;
                 }
                 if let Some(resp) = check_planner_branch_cap(&mut guard, planner_limits) {
                     return resp;
                 }
+                worker_session = planner_worker_grant(&guard, peer_uid);
             }
 
-            let (path, sensitive) = match admit_and_branch(
+            let (path, sens_vols, reads_untrusted) = match admit_and_branch(
                 &mut guard,
                 role,
                 &args.volume,
@@ -1709,6 +1941,7 @@ mod server {
                 args.intent,
                 &args.workspace,
                 args.override_grant,
+                worker_session,
             ) {
                 Ok(v) => v,
                 Err(err) => return err.into_response(),
@@ -1720,10 +1953,10 @@ mod server {
                 let _ = guard.state.discard_branch(&args.branch_id);
                 return map_state_err(e);
             }
-            // Mark planner UID sensitive BEFORE releasing the lock to prevent concurrent
-            // egress requests from racing ahead while this sensitive workload runs.
-            if role == ClientRole::Planner && sensitive {
-                mark_planner_sensitive(&mut guard, peer_uid);
+            // Record planner taint BEFORE releasing the lock to prevent concurrent requests
+            // from racing ahead while this workload runs.
+            if role == ClientRole::Planner {
+                record_planner_taint(&mut guard, peer_uid, &sens_vols, reads_untrusted);
             }
             path
         };
