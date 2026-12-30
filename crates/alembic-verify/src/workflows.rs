@@ -1000,8 +1000,13 @@ pub fn run_planner_box_workflow<D: CoWDriver + Send + 'static>(
     use alembic::daemon::DaemonImageManager;
     use alembic_control_api::call_unix_agent;
     use alembic_egress_proxy::AuthHeaderSpec;
-    use alembic_oci_fetcher::test_registry::{OCI_LAYER_GZIP_MEDIA_TYPE, TestRegistry};
-    use alembic_oci_fetcher::{OciCacheStore, OciContainerConfig, OciImageConfig};
+    use alembic_oci_fetcher::test_registry::{
+        OCI_LAYER_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE, TestRegistry,
+    };
+    use alembic_oci_fetcher::{
+        OciCacheStore, OciContainerConfig, OciImageConfig, TarEntry, TarEntryKind,
+        write_ustar_archive,
+    };
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::Ordering;
@@ -1015,6 +1020,117 @@ pub fn run_planner_box_workflow<D: CoWDriver + Send + 'static>(
         .ok_or_else(|| "missing ALEMBIC_OCI_PYTHON_LAYER env var".to_string())?;
     let py_layer_gz =
         fs::read(&py_layer_path).map_err(|e| format!("read ALEMBIC_OCI_PYTHON_LAYER: {e}"))?;
+
+    let agent_script = r#"import json, os, socket, sys, http.client
+
+llm_port = int(sys.argv[1])
+
+# 1. Verify boundary isolation.
+assert not os.path.exists("/home") or len(os.listdir("/home")) == 0, "home leaked"
+assert not os.path.exists("/run/alembic/control.sock"), "control.sock leaked"
+assert not os.path.exists("/run/alembic/secrets"), "secrets dir leaked"
+assert "wf7-llm-token" not in json.dumps(dict(os.environ)), "raw api key leaked into env"
+
+# 2. Host-side TLS auth-header injection over AF_VSOCK HTTP proxy.
+conn = http.client.HTTPConnection("127.0.0.1", 3128, timeout=10)
+conn.request("GET", f"http://llm.allowed.test:{llm_port}/v1/check", headers={"Host": f"llm.allowed.test:{llm_port}", "Authorization": "Bearer SPOOF"})
+resp = conn.getresponse()
+body = resp.read().decode()
+assert resp.status == 200 and body == "LLM_AUTH_OK", f"llm proxy failed: {resp.status} {body}"
+
+# 3. Non-bypassable AF_VSOCK -> $ALEMBIC_PLANNER_SOCK worker delegation.
+psock = os.environ["ALEMBIC_PLANNER_SOCK"]
+def rpc(obj):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(psock)
+    s.sendall((json.dumps(obj) + "\n").encode())
+    f = s.makefile("r")
+    last = None
+    for line in f:
+        msg = json.loads(line)
+        if msg.get("status") != "chunk":
+            last = msg
+            break
+    s.close()
+    return last
+
+# Attached volume offline worker succeeds.
+ok = rpc({
+    "op": "run_workspace",
+    "volume": "repo",
+    "branch_id": "wf7-worker",
+    "intent": "commit",
+    "workspace": {
+        "id": "w-ok",
+        "integrity": "untrusted",
+        "egress": {"kind": "none"},
+        "mounts": [{"volume_id": "repo", "intent": "branch_commit", "branch_id": "wf7-worker"}],
+        "secrets": []
+    },
+    "command": ["/bin/busybox", "sh", "-c", "echo hello-from-planner-worker > /var/lib/app/agent_note.txt"]
+})
+assert ok["status"] == "ok" and ok["result"]["exit_code"] == 0, f"worker failed: {ok}"
+
+diff = rpc({"op": "diff_branch_patch", "branch_id": "wf7-worker"})
+assert diff["status"] == "ok" and "+hello-from-planner-worker" in diff["result"]["patch"], f"diff failed: {diff}"
+
+# Worker egress denied.
+deny_eg = rpc({
+    "op": "run_workspace",
+    "volume": "repo",
+    "branch_id": "wf7-eg",
+    "intent": "discard",
+    "workspace": {
+        "id": "w-eg",
+        "integrity": "untrusted",
+        "egress": {"kind": "restricted", "policy_id": "llm-api"},
+        "mounts": [{"volume_id": "repo", "intent": "fork_discard", "branch_id": "wf7-eg"}],
+        "secrets": []
+    },
+    "command": ["/bin/busybox", "true"]
+})
+assert deny_eg["status"] == "error" and deny_eg["code"] == "policy_denied", f"worker egress not denied: {deny_eg}"
+
+# Unattached volume denied.
+deny_vol = rpc({
+    "op": "run_workspace",
+    "volume": "vault",
+    "branch_id": "wf7-v",
+    "intent": "discard",
+    "workspace": {
+        "id": "w-v",
+        "integrity": "untrusted",
+        "egress": {"kind": "none"},
+        "mounts": [{"volume_id": "vault", "intent": "fork_discard", "branch_id": "wf7-v"}],
+        "secrets": []
+    },
+    "command": ["/bin/busybox", "true"]
+})
+assert deny_vol["status"] == "error" and deny_vol["code"] == "policy_denied", f"unattached vol not denied: {deny_vol}"
+
+# Operator commit denied.
+deny_commit = rpc({"op": "commit_branch", "volume": "repo", "branch_id": "wf7-worker", "declassify": False})
+assert deny_commit["status"] == "error" and deny_commit["code"] == "unauthorized", f"commit not denied: {deny_commit}"
+
+# 4. Emit OSC 52 + DCS attacks alongside valid SGR green output.
+sys.stdout.write("\x1b]52;c;ZXZpbA==\x07\x1bP1$r\x1b\\\x1b[32mAGENT_OK\x1b[0m\n")
+sys.stdout.flush()
+"#;
+    let script_layer = write_ustar_archive(&[
+        TarEntry {
+            path: "opt".into(),
+            mode: 0o755,
+            kind: TarEntryKind::Dir,
+        },
+        TarEntry {
+            path: "opt/agent_test.py".into(),
+            mode: 0o644,
+            kind: TarEntryKind::File(agent_script.as_bytes().to_vec()),
+        },
+    ])
+    .map_err(|e| format!("wf7 build script OCI layer: {e}"))?;
+
     let reg = TestRegistry::start().map_err(|e| format!("wf7 start TestRegistry: {e}"))?;
     let img_cfg = OciImageConfig {
         config: Some(OciContainerConfig {
@@ -1028,7 +1144,10 @@ pub fn run_planner_box_workflow<D: CoWDriver + Send + 'static>(
         "upstream/python-agent",
         "v1",
         &img_cfg,
-        &[(OCI_LAYER_GZIP_MEDIA_TYPE, py_layer_gz)],
+        &[
+            (OCI_LAYER_GZIP_MEDIA_TYPE, py_layer_gz),
+            (OCI_LAYER_TAR_MEDIA_TYPE, script_layer),
+        ],
     )
     .map_err(|e| format!("wf7 publish python agent image: {e}"))?;
 
@@ -1159,104 +1278,6 @@ pub fn run_planner_box_workflow<D: CoWDriver + Send + 'static>(
         other => return Err(format!("wf7 allow llm-api failed: {other:?}")),
     }
 
-    let guest_script = format!(
-        r#"
-import json, os, socket, sys, http.client
-
-# 1. Verify boundary isolation.
-assert not os.path.exists("/home") or len(os.listdir("/home")) == 0, "home leaked"
-assert not os.path.exists("/run/alembic/control.sock"), "control.sock leaked"
-assert not os.path.exists("/run/alembic/secrets"), "secrets dir leaked"
-assert "wf7-llm-token" not in json.dumps(dict(os.environ)), "raw api key leaked into env"
-
-# 2. Host-side TLS auth-header injection over AF_VSOCK HTTP proxy.
-conn = http.client.HTTPConnection("127.0.0.1", 3128, timeout=10)
-conn.request("GET", "http://llm.allowed.test:{llm_port}/v1/check", headers={{"Host": "llm.allowed.test:{llm_port}", "Authorization": "Bearer SPOOF"}})
-resp = conn.getresponse()
-body = resp.read().decode()
-assert resp.status == 200 and body == "LLM_AUTH_OK", f"llm proxy failed: {{resp.status}} {{body}}"
-
-# 3. Non-bypassable AF_VSOCK -> $ALEMBIC_PLANNER_SOCK worker delegation.
-psock = os.environ["ALEMBIC_PLANNER_SOCK"]
-def rpc(obj):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(30)
-    s.connect(psock)
-    s.sendall((json.dumps(obj) + "\n").encode())
-    f = s.makefile("r")
-    last = None
-    for line in f:
-        msg = json.loads(line)
-        if msg.get("status") != "chunk":
-            last = msg
-            break
-    s.close()
-    return last
-
-# Attached volume offline worker succeeds.
-ok = rpc({{
-    "op": "run_workspace",
-    "volume": "repo",
-    "branch_id": "wf7-worker",
-    "intent": "commit",
-    "workspace": {{
-        "id": "w-ok",
-        "integrity": "untrusted",
-        "egress": {{"kind": "none"}},
-        "mounts": [{{"volume_id": "repo", "intent": "branch_commit", "branch_id": "wf7-worker"}}],
-        "secrets": []
-    }},
-    "command": ["/bin/busybox", "sh", "-c", "echo hello-from-planner-worker > /var/lib/app/agent_note.txt"]
-}})
-assert ok["status"] == "ok" and ok["result"]["exit_code"] == 0, f"worker failed: {{ok}}"
-
-diff = rpc({{"op": "diff_branch_patch", "branch_id": "wf7-worker"}})
-assert diff["status"] == "ok" and "+hello-from-planner-worker" in diff["result"]["patch"], f"diff failed: {{diff}}"
-
-# Worker egress denied.
-deny_eg = rpc({{
-    "op": "run_workspace",
-    "volume": "repo",
-    "branch_id": "wf7-eg",
-    "intent": "discard",
-    "workspace": {{
-        "id": "w-eg",
-        "integrity": "untrusted",
-        "egress": {{"kind": "restricted", "policy_id": "llm-api"}},
-        "mounts": [{{"volume_id": "repo", "intent": "fork_discard", "branch_id": "wf7-eg"}}],
-        "secrets": []
-    }},
-    "command": ["/bin/busybox", "true"]
-}})
-assert deny_eg["status"] == "error" and deny_eg["code"] == "policy_denied", f"worker egress not denied: {{deny_eg}}"
-
-# Unattached volume denied.
-deny_vol = rpc({{
-    "op": "run_workspace",
-    "volume": "vault",
-    "branch_id": "wf7-v",
-    "intent": "discard",
-    "workspace": {{
-        "id": "w-v",
-        "integrity": "untrusted",
-        "egress": {{"kind": "none"}},
-        "mounts": [{{"volume_id": "vault", "intent": "fork_discard", "branch_id": "wf7-v"}}],
-        "secrets": []
-    }},
-    "command": ["/bin/busybox", "true"]
-}})
-assert deny_vol["status"] == "error" and deny_vol["code"] == "policy_denied", f"unattached vol not denied: {{deny_vol}}"
-
-# Operator commit denied.
-deny_commit = rpc({{"op": "commit_branch", "volume": "repo", "branch_id": "wf7-worker", "declassify": False}})
-assert deny_commit["status"] == "error" and deny_commit["code"] == "unauthorized", f"commit not denied: {{deny_commit}}"
-
-# 4. Emit OSC 52 + DCS attacks alongside valid SGR green output.
-sys.stdout.write("\x1b]52;c;ZXZpbA==\x07\x1bP1$r\x1b\\\x1b[32mAGENT_OK\x1b[0m\n")
-sys.stdout.flush()
-"#
-    );
-
     let mut pty_out = Vec::new();
     let resp = call_unix_agent(
         &op_sock,
@@ -1266,7 +1287,11 @@ sys.stdout.flush()
             egress: EgressClass::Restricted {
                 policy_id: "llm-api".into(),
             },
-            command: vec!["python3".into(), "-c".into(), guest_script],
+            command: vec![
+                "python3".into(),
+                "/opt/agent_test.py".into(),
+                llm_port.to_string(),
+            ],
             ttl_secs: Some(90),
         },
         std::io::empty(),
