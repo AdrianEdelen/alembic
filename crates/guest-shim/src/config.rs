@@ -30,6 +30,8 @@ const BLOCKED_ENV_KEYS: &[&str] = &[
 ];
 
 const PROXY_ENV_KEYS: &[&str] = &["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"];
+pub const PLANNER_ENV_KEY: &str = "ALEMBIC_PLANNER_SOCK";
+pub const GUEST_PLANNER_SOCK_PATH: &str = "/tmp/alembic-planner.sock";
 
 /// Runtime OCI launch metadata read from `/etc/alembic/oci-meta.json` inside the guest rootfs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +71,7 @@ pub fn validate_oci_meta(meta: &GuestOciMeta) -> Result<(), String> {
             return Err(format!("invalid oci-meta argv element {arg:?}"));
         }
     }
-    let _ = prepare_launch_env(&meta.env, None)?;
+    let _ = prepare_launch_env(&meta.env, None, None)?;
     if let Some(wd) = meta.working_dir.as_deref() {
         validate_working_dir(wd)?;
     }
@@ -120,11 +122,12 @@ fn validate_path_env(path_val: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Build the sanitized child environment map from untrusted `oci_env` entries and an optional
-/// guest-shim-owned egress proxy URL.
+/// Build the sanitized child environment map from untrusted `oci_env` entries and optional
+/// guest-shim-owned egress proxy URL / planner Unix socket path.
 pub fn prepare_launch_env(
     oci_env: &[String],
     egress_proxy_url: Option<&str>,
+    planner_sock_path: Option<&str>,
 ) -> Result<(BTreeMap<String, String>, String), String> {
     if oci_env.len() > MAX_ENV_VARS {
         return Err(format!("OCI env exceeds {MAX_ENV_VARS} entries"));
@@ -146,8 +149,8 @@ pub fn prepare_launch_env(
         if BLOCKED_ENV_KEYS.contains(&key) {
             return Err(format!("blocked dangerous OCI env key {key:?}"));
         }
-        // Ignore proxy vars from untrusted image metadata; only guest-shim injects them.
-        if PROXY_ENV_KEYS.contains(&key) {
+        // Ignore proxy and planner-socket vars from untrusted image metadata; only guest-shim injects them.
+        if PROXY_ENV_KEYS.contains(&key) || key == PLANNER_ENV_KEY {
             continue;
         }
         if key == "PATH" {
@@ -168,12 +171,16 @@ pub fn prepare_launch_env(
             env.insert((*key).to_string(), proxy_url.to_string());
         }
     }
+    if let Some(sock) = planner_sock_path {
+        env.insert(PLANNER_ENV_KEY.to_string(), sock.to_string());
+    }
     Ok((env, path_env))
 }
 
 pub fn prepare_oci_launch(
     meta: Option<&GuestOciMeta>,
     egress_proxy_url: Option<&str>,
+    planner_sock_path: Option<&str>,
 ) -> Result<PreparedOciLaunch, String> {
     let (oci_env, working_dir) = match meta {
         Some(m) => {
@@ -184,7 +191,7 @@ pub fn prepare_oci_launch(
         }
         None => (&[][..], None),
     };
-    let (env, path_env) = prepare_launch_env(oci_env, egress_proxy_url)?;
+    let (env, path_env) = prepare_launch_env(oci_env, egress_proxy_url, planner_sock_path)?;
     Ok(PreparedOciLaunch {
         env,
         path_env,
@@ -224,6 +231,10 @@ pub struct ShimConfig {
     pub egress_vsock_port: Option<u32>,
     /// Guest `127.0.0.1:<port>` TCP port bridged to `egress_vsock_port` (`alembic.egress_local_port=<u16>`).
     pub egress_local_port: Option<u16>,
+    /// Host `AF_VSOCK` CID=2 port for the session-scoped planner Unix bridge (`alembic.planner_vsock_port=<u32>`).
+    pub planner_vsock_port: Option<u32>,
+    /// Host `AF_VSOCK` CID=2 port for the interactive PTY relay (`alembic.pty_vsock_port=<u32>`).
+    pub pty_vsock_port: Option<u32>,
     /// Hex-encoded command override arguments (`alembic.arg_hex=<hex>`).
     pub arg_override: Vec<String>,
 }
@@ -277,6 +288,10 @@ impl ShimConfig {
                 cfg.egress_vsock_port = val.parse::<u32>().ok().filter(|&p| p > 0);
             } else if let Some(val) = token.strip_prefix("alembic.egress_local_port=") {
                 cfg.egress_local_port = val.parse::<u16>().ok().filter(|&p| p > 0);
+            } else if let Some(val) = token.strip_prefix("alembic.planner_vsock_port=") {
+                cfg.planner_vsock_port = val.parse::<u32>().ok().filter(|&p| p > 0);
+            } else if let Some(val) = token.strip_prefix("alembic.pty_vsock_port=") {
+                cfg.pty_vsock_port = val.parse::<u32>().ok().filter(|&p| p > 0);
             } else if let Some(val) = token.strip_prefix("alembic.arg_hex=")
                 && let Some(decoded) = decode_hex_arg(val)
             {
@@ -353,7 +368,7 @@ mod tests {
 
     #[test]
     fn parses_service_cmdline() {
-        let cmdline = "console=ttyS0 rdinit=/init alembic.root_tag=rootfs alembic.state_ro=1 alembic.vsock_port=8080 alembic.app_port=8080 alembic.secrets=1 alembic.egress_vsock_port=3128 alembic.egress_local_port=3128";
+        let cmdline = "console=ttyS0 rdinit=/init alembic.root_tag=rootfs alembic.state_ro=1 alembic.vsock_port=8080 alembic.app_port=8080 alembic.secrets=1 alembic.egress_vsock_port=3128 alembic.egress_local_port=3128 alembic.planner_vsock_port=3129 alembic.pty_vsock_port=3130";
         let cfg = ShimConfig::parse_cmdline(cmdline);
         assert!(cfg.state_ro);
         assert!(!cfg.no_state);
@@ -361,6 +376,8 @@ mod tests {
         assert_eq!(cfg.root_tag.as_deref(), Some("rootfs"));
         assert_eq!(cfg.vsock_bridge(), Some((8080, 8080)));
         assert_eq!(cfg.egress_bridge(), Some((3128, 3128)));
+        assert_eq!(cfg.planner_vsock_port, Some(3129));
+        assert_eq!(cfg.pty_vsock_port, Some(3130));
     }
 
     #[test]
@@ -420,11 +437,16 @@ mod tests {
     fn oci_meta_validation_blocks_malicious_env_path_and_workdir() {
         let valid = br#"{
             "argv": ["python3", "-c", "print(1)"],
-            "env": ["PATH=/usr/local/bin:/usr/bin:/bin", "FOO=bar=baz", "HTTP_PROXY=http://evil.test"],
+            "env": ["PATH=/usr/local/bin:/usr/bin:/bin", "FOO=bar=baz", "HTTP_PROXY=http://evil.test", "ALEMBIC_PLANNER_SOCK=/tmp/evil.sock"],
             "working_dir": "/opt/work"
         }"#;
         let meta = parse_and_validate_oci_meta(valid).unwrap();
-        let launch = prepare_oci_launch(Some(&meta), Some("http://127.0.0.1:3128")).unwrap();
+        let launch = prepare_oci_launch(
+            Some(&meta),
+            Some("http://127.0.0.1:3128"),
+            Some(GUEST_PLANNER_SOCK_PATH),
+        )
+        .unwrap();
         assert_eq!(launch.env.get("FOO").map(String::as_str), Some("bar=baz"));
         assert_eq!(
             launch.env.get("HTTP_PROXY").map(String::as_str),
@@ -433,6 +455,10 @@ mod tests {
         assert_eq!(
             launch.env.get("HTTPS_PROXY").map(String::as_str),
             Some("http://127.0.0.1:3128")
+        );
+        assert_eq!(
+            launch.env.get(PLANNER_ENV_KEY).map(String::as_str),
+            Some(GUEST_PLANNER_SOCK_PATH)
         );
         assert_eq!(launch.working_dir.as_deref(), Some("/opt/work"));
         assert_eq!(launch.path_env, "/usr/local/bin:/usr/bin:/bin");
@@ -448,10 +474,11 @@ mod tests {
             vec!["python3", "-c", "print(1)"]
         );
 
-        // Proxy vars are stripped when no egress bridge is active.
-        let no_proxy = prepare_oci_launch(Some(&meta), None).unwrap();
+        // Proxy and planner socket vars are stripped when no bridge is active.
+        let no_proxy = prepare_oci_launch(Some(&meta), None, None).unwrap();
         assert!(!no_proxy.env.contains_key("HTTP_PROXY"));
         assert!(!no_proxy.env.contains_key("HTTPS_PROXY"));
+        assert!(!no_proxy.env.contains_key(PLANNER_ENV_KEY));
 
         let bad_cases: &[&[u8]] = &[
             br#"{"env": ["LD_PRELOAD=/tmp/evil.so"]}"#,

@@ -9,15 +9,16 @@ mod sys;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use config::{
-    GuestOciMeta, MAX_OCI_META_BYTES, ShimConfig, parse_and_validate_oci_meta, prepare_oci_launch,
-    resolve_command_with_meta, resolve_executable,
+    GUEST_PLANNER_SOCK_PATH, GuestOciMeta, MAX_OCI_META_BYTES, ShimConfig,
+    parse_and_validate_oci_meta, prepare_oci_launch, resolve_command_with_meta, resolve_executable,
 };
 
 const MODULES_DIR: &str = "/modules";
@@ -93,6 +94,21 @@ fn run() -> Result<i32, String> {
     if let Some((host_vsock_port, local_port)) = cfg.egress_bridge() {
         start_egress_bridge(host_vsock_port, local_port)?;
     }
+    if let Some(planner_port) = cfg.planner_vsock_port {
+        start_planner_bridge(planner_port)?;
+    }
+    if cfg.pty_vsock_port.is_some() {
+        let _ = fs::create_dir_all("/dev/pts");
+        sys::mount_fs_opts(
+            "devpts",
+            "/dev/pts",
+            "devpts",
+            0,
+            Some("newinstance,ptmxmode=0666,mode=0620"),
+            true,
+        )
+        .map_err(|e| format!("mount /dev/pts: {e}"))?;
+    }
 
     let cli_args: Vec<String> = if !cfg.arg_override.is_empty() {
         cfg.arg_override.clone()
@@ -106,7 +122,8 @@ fn run() -> Result<i32, String> {
     let proxy_url = cfg
         .egress_bridge()
         .map(|(_, local_port)| format!("http://127.0.0.1:{local_port}"));
-    let launch = prepare_oci_launch(oci_meta.as_ref(), proxy_url.as_deref())?;
+    let planner_sock = cfg.planner_vsock_port.map(|_| GUEST_PLANNER_SOCK_PATH);
+    let launch = prepare_oci_launch(oci_meta.as_ref(), proxy_url.as_deref(), planner_sock)?;
 
     if sys::is_pid_one() {
         // Unlink serial/console device nodes before launching the untrusted app.
@@ -118,11 +135,7 @@ fn run() -> Result<i32, String> {
 
     let program = resolve_executable(&argv[0], &launch.path_env);
     let mut cmd = Command::new(&program);
-    cmd.args(&argv[1..])
-        .env_clear()
-        .envs(&launch.env)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(&argv[1..]).env_clear().envs(&launch.env);
     if let Some(wd) = &launch.working_dir {
         let meta =
             fs::symlink_metadata(wd).map_err(|e| format!("stat OCI working_dir {wd}: {e}"))?;
@@ -133,6 +146,12 @@ fn run() -> Result<i32, String> {
         }
         cmd.current_dir(wd);
     }
+
+    if let Some(pty_port) = cfg.pty_vsock_port {
+        return run_child_with_pty(cmd, &program, pty_port);
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if sys::is_pid_one() {
         sys::set_untrusted_pre_exec(&mut cmd);
     }
@@ -159,6 +178,119 @@ fn run() -> Result<i32, String> {
     }
 
     Ok(status.code().unwrap_or(1))
+}
+
+fn connect_host_vsock_with_retry(host_port: u32) -> io::Result<sys::VsockStream> {
+    let mut last_err = None;
+    for _ in 0..40 {
+        match sys::VsockStream::connect_host(host_port) {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("host vsock connect failed")))
+}
+
+fn run_child_with_pty(mut cmd: Command, program: &Path, pty_port: u32) -> Result<i32, String> {
+    let pty = sys::open_guest_pty().map_err(|e| format!("open guest PTY: {e}"))?;
+    let mut vsock_tx = connect_host_vsock_with_retry(pty_port)
+        .map_err(|e| format!("connect PTY vsock port {pty_port}: {e}"))?;
+    let mut vsock_rx = vsock_tx
+        .try_clone()
+        .map_err(|e| format!("clone PTY vsock stream: {e}"))?;
+    let mut master_rx = pty
+        .master
+        .try_clone()
+        .map_err(|e| format!("clone PTY master: {e}"))?;
+    let mut master_tx = pty.master;
+
+    cmd.stdin(pty.slave_in)
+        .stdout(pty.slave_out)
+        .stderr(pty.slave_err);
+    sys::set_untrusted_pty_pre_exec(&mut cmd, sys::is_pid_one());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {} on PTY: {e}", program.display()))?;
+
+    // Slave fds moved into `Command` and are closed in the parent after `spawn()`.
+    let out_handle = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match master_rx.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if vsock_tx.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                // Linux returns EIO (5) on PTY master read once all slave fds close.
+                Err(e) if e.raw_os_error() == Some(5) => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        vsock_tx.shutdown_write();
+    });
+
+    thread::spawn(move || {
+        let _ = io::copy(&mut vsock_rx, &mut master_tx);
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("wait {}: {e}", program.display()))?;
+    let _ = out_handle.join();
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Bind `/tmp/alembic-planner.sock` for UID 65534 and relay each connection to host `AF_VSOCK`.
+fn start_planner_bridge(host_vsock_port: u32) -> Result<(), String> {
+    let sock_path = Path::new(GUEST_PLANNER_SOCK_PATH);
+    let _ = fs::remove_file(sock_path);
+    let listener = UnixListener::bind(sock_path)
+        .map_err(|e| format!("bind planner socket {}: {e}", sock_path.display()))?;
+    if sys::is_pid_one() {
+        sys::chown_untrusted(sock_path)
+            .map_err(|e| format!("chown planner socket {}: {e}", sock_path.display()))?;
+    }
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod planner socket {}: {e}", sock_path.display()))?;
+
+    thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut unix_rx) = conn else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            thread::spawn(move || {
+                let mut vsock_tx = match sys::VsockStream::connect_host(host_vsock_port) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "alembic-guest-shim: planner vsock connect({host_vsock_port}) failed: {e}"
+                        );
+                        return;
+                    }
+                };
+                let (Ok(mut unix_tx), Ok(mut vsock_rx)) =
+                    (unix_rx.try_clone(), vsock_tx.try_clone())
+                else {
+                    return;
+                };
+                let t = thread::spawn(move || {
+                    let _ = io::copy(&mut unix_rx, &mut vsock_tx);
+                    vsock_tx.shutdown_write();
+                });
+                let _ = io::copy(&mut vsock_rx, &mut unix_tx);
+                let _ = unix_tx.shutdown(Shutdown::Write);
+                let _ = t.join();
+            });
+        }
+    });
+    Ok(())
 }
 
 fn load_oci_meta(path: &Path) -> Result<Option<GuestOciMeta>, String> {

@@ -29,6 +29,13 @@ const SIOCSIFNETMASK: u64 = 0x891c;
 const IFF_UP: i16 = 0x1;
 const IFF_RUNNING: i16 = 0x40;
 
+const O_RDWR: i32 = 2;
+const O_NOCTTY: i32 = 0o400;
+const O_CLOEXEC: i32 = 0o2000000;
+const TIOCSCTTY: u64 = 0x540e;
+const TIOCGPTN: u64 = 0x8004_5430;
+const TIOCSPTLCK: u64 = 0x4004_5431;
+
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
@@ -105,6 +112,11 @@ unsafe extern "C" {
     fn setgroups(size: usize, list: *const u32) -> i32;
     fn setgid(gid: u32) -> i32;
     fn setuid(uid: u32) -> i32;
+    fn open(path: *const i8, flags: i32, ...) -> i32;
+    fn chown(path: *const i8, uid: u32, gid: u32) -> i32;
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32;
+    fn fchmod(fd: i32, mode: u32) -> i32;
+    fn setsid() -> i32;
 }
 
 fn cstr(s: &str) -> io::Result<CString> {
@@ -461,6 +473,113 @@ pub fn set_untrusted_pre_exec(cmd: &mut std::process::Command) {
     // (`prctl`, `setgroups`, `setgid`, `setuid`) with scalar/null arguments.
     unsafe {
         cmd.pre_exec(drop_untrusted_app_privileges);
+    }
+}
+
+/// Allocated Unix98 PTY pair owned for launching an unprivileged interactive guest child.
+pub struct GuestPty {
+    pub master: File,
+    pub slave_in: File,
+    pub slave_out: File,
+    pub slave_err: File,
+}
+
+/// Allocate and unlock a Unix98 PTY pair with slave owned by `65534:65534` (`0o600`).
+pub fn open_guest_pty() -> io::Result<GuestPty> {
+    let ptmx_paths = ["/dev/pts/ptmx", "/dev/ptmx"];
+    let mut last_err = None;
+    let mut master_fd = None;
+    for candidate in ptmx_paths {
+        let cpath = cstr(candidate)?;
+        // SAFETY: `cpath` is a valid NUL-terminated path with scalar open flags.
+        let raw = unsafe { open(cpath.as_ptr(), O_RDWR | O_NOCTTY | O_CLOEXEC) };
+        if raw >= 0 {
+            // SAFETY: `raw` is a freshly opened valid fd owned exclusively here.
+            master_fd = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+            break;
+        }
+        last_err = Some(io::Error::last_os_error());
+    }
+    let master_fd = master_fd.ok_or_else(|| {
+        last_err.unwrap_or_else(|| io::Error::other("failed to open /dev/pts/ptmx or /dev/ptmx"))
+    })?;
+
+    let mut unlock: i32 = 0;
+    // SAFETY: `TIOCSPTLCK` reads an `i32` lock flag from `unlock`.
+    if unsafe { ioctl(master_fd.as_raw_fd(), TIOCSPTLCK, &mut unlock) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut pty_num: u32 = 0;
+    // SAFETY: `TIOCGPTN` writes the allocated PTY slave index into `pty_num`.
+    if unsafe { ioctl(master_fd.as_raw_fd(), TIOCGPTN, &mut pty_num) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let slave_path = cstr(&format!("/dev/pts/{pty_num}"))?;
+    // SAFETY: `slave_path` is a valid NUL-terminated `/dev/pts/<N>` path.
+    let slave_raw = unsafe { open(slave_path.as_ptr(), O_RDWR | O_NOCTTY | O_CLOEXEC) };
+    if slave_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `slave_raw` is a freshly opened valid fd owned exclusively here.
+    let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+    if is_pid_one() {
+        // SAFETY: Setting ownership/mode on the newly allocated slave PTY fd.
+        if unsafe { fchown(slave_fd.as_raw_fd(), UNTRUSTED_UID, UNTRUSTED_GID) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: Restricting slave PTY mode to owner read/write only (`0o600`).
+    if unsafe { fchmod(slave_fd.as_raw_fd(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let master = File::from(master_fd);
+    let slave_in = File::from(slave_fd);
+    let slave_out = slave_in.try_clone()?;
+    let slave_err = slave_in.try_clone()?;
+    Ok(GuestPty {
+        master,
+        slave_in,
+        slave_out,
+        slave_err,
+    })
+}
+
+/// Set ownership of `path` to `UNTRUSTED_UID:UNTRUSTED_GID` (`65534:65534`).
+pub fn chown_untrusted(path: &Path) -> io::Result<()> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 path"))?;
+    let cpath = cstr(s)?;
+    // SAFETY: `cpath` is a valid NUL-terminated path and UID/GID are scalars.
+    if unsafe { chown(cpath.as_ptr(), UNTRUSTED_UID, UNTRUSTED_GID) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Create a new session, attach stdin (fd 0, the PTY slave) as controlling terminal, and drop
+/// all root privileges/capabilities before `execve`.
+pub fn set_untrusted_pty_pre_exec(cmd: &mut std::process::Command, drop_privs: bool) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid`, `ioctl(0, TIOCSCTTY, 0)`, and `drop_untrusted_app_privileges` are all
+    // async-signal-safe syscalls taking scalar/null arguments.
+    unsafe {
+        cmd.pre_exec(move || {
+            if setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if ioctl(0, TIOCSCTTY, 0_i32) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if drop_privs {
+                drop_untrusted_app_privileges()?;
+            }
+            Ok(())
+        });
     }
 }
 
