@@ -214,6 +214,8 @@ fn run_child_with_pty(mut cmd: Command, program: &Path, pty_port: u32) -> Result
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn {} on PTY: {e}", program.display()))?;
+    // Release parent-held PTY slave fds immediately so master read receives EIO on child exit.
+    drop(cmd);
 
     // Slave fds moved into `Command` and are closed in the parent after `spawn()`.
     let out_handle = thread::spawn(move || {
