@@ -23,7 +23,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CMDLINE_BYTES: usize = 32 * 1024;
+/// Linux x86_64 `COMMAND_LINE_SIZE` limit (2048 bytes).
+const MAX_CMDLINE_BYTES: usize = 2048;
 const FIRST_DYNAMIC_VSOCK_CID: u32 = 100;
 
 pub const DEFAULT_EGRESS_VSOCK_PORT: u32 = 3128;
@@ -1131,6 +1132,10 @@ mod tests {
         let mut nul_cfg = sample_config();
         nul_cfg.command_override = vec!["/bin/sh".into(), "bad\0arg".into()];
         assert!(nul_cfg.validate().is_err());
+
+        let mut oversized_cmdline = sample_config();
+        oversized_cmdline.command_override = vec!["x".repeat(MAX_CMDLINE_BYTES / 2 + 64)];
+        assert!(oversized_cmdline.validate().is_err());
 
         let mut bad_limits = sample_config();
         bad_limits.limits = Some(ResourceLimits {
