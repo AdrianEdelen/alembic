@@ -178,15 +178,19 @@ in
       }
     ];
 
-    users.groups.${cfg.operatorGroup} = { };
-    users.groups.${cfg.plannerGroup} = { };
-    users.users.${cfg.plannerUser} = {
-      isSystemUser = true;
-      group = cfg.plannerGroup;
-      description = "Alembic untrusted planner";
-    }
-    // lib.optionalAttrs (cfg.plannerUid != null) {
-      uid = cfg.plannerUid;
+    users = {
+      groups = {
+        ${cfg.operatorGroup} = { };
+        ${cfg.plannerGroup} = { };
+      };
+      users.${cfg.plannerUser} = {
+        isSystemUser = true;
+        group = cfg.plannerGroup;
+        description = "Alembic untrusted planner";
+      }
+      // lib.optionalAttrs (cfg.plannerUid != null) {
+        uid = cfg.plannerUid;
+      };
     };
 
     systemd.services.alembicd = {

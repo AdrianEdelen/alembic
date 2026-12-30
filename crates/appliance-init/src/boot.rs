@@ -241,10 +241,7 @@ pub fn select_and_verify_slot(
             ))
         })?;
         let actual_seed_sha = sha256_file(&resolved_seed).map_err(|e| {
-            SlotVerifyError::Other(format!(
-                "hash seed binary {}: {e}",
-                resolved_seed.display()
-            ))
+            SlotVerifyError::Other(format!("hash seed binary {}: {e}", resolved_seed.display()))
         })?;
         if actual_seed_sha != seed_gen.image_sha256 {
             return Err(SlotVerifyError::Sha256Mismatch {
