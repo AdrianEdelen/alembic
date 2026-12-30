@@ -6,6 +6,7 @@
 compile_error!("alembic-control-api peer_cred requires Linux SO_PEERCRED");
 
 use std::ffi::{c_int, c_void};
+use std::fs;
 use std::io;
 use std::mem::size_of;
 use std::os::fd::AsRawFd;
@@ -136,6 +137,160 @@ pub fn install_shutdown_handler() -> &'static AtomicBool {
     &SHUTDOWN_FLAG
 }
 
+/// Parse `(uid, primary_gid)` for `user` from `/etc/passwd`-formatted text.
+pub fn parse_passwd_user(content: &str, user: &str) -> Result<(u32, u32), String> {
+    for line in content.lines() {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else { continue };
+        if name == user {
+            let _pw = fields.next();
+            let Some(uid_str) = fields.next() else {
+                return Err(format!("malformed /etc/passwd entry for '{user}'"));
+            };
+            let Some(gid_str) = fields.next() else {
+                return Err(format!("malformed /etc/passwd entry for '{user}'"));
+            };
+            let uid = uid_str
+                .parse::<u32>()
+                .map_err(|e| format!("invalid UID '{uid_str}' for user '{user}': {e}"))?;
+            let gid = gid_str
+                .parse::<u32>()
+                .map_err(|e| format!("invalid GID '{gid_str}' for user '{user}': {e}"))?;
+            return Ok((uid, gid));
+        }
+    }
+    Err(format!("user '{user}' not found in /etc/passwd"))
+}
+
+/// Resolve `(uid, primary_gid)` for a Unix username from `/etc/passwd`.
+pub fn resolve_user_from_passwd(user: &str) -> Result<(u32, u32), String> {
+    let content = fs::read_to_string("/etc/passwd")
+        .map_err(|e| format!("read /etc/passwd for user '{user}': {e}"))?;
+    parse_passwd_user(&content, user)
+}
+
+/// Parse the numeric GID for `group` from `/etc/group`-formatted text.
+pub fn parse_group_gid(content: &str, group: &str) -> Result<u32, String> {
+    for line in content.lines() {
+        let mut fields = line.split(':');
+        let Some(name) = fields.next() else { continue };
+        if name == group {
+            let _pw = fields.next();
+            let Some(gid_str) = fields.next() else {
+                return Err(format!("malformed /etc/group entry for '{group}'"));
+            };
+            return gid_str
+                .parse::<u32>()
+                .map_err(|e| format!("invalid GID '{gid_str}' for group '{group}': {e}"));
+        }
+    }
+    Err(format!("group '{group}' not found in /etc/group"))
+}
+
+/// Resolve the numeric GID for a Unix group name from `/etc/group`.
+pub fn resolve_group_gid_from_etc(group: &str) -> Result<u32, String> {
+    let content = fs::read_to_string("/etc/group")
+        .map_err(|e| format!("read /etc/group for group '{group}': {e}"))?;
+    parse_group_gid(&content, group)
+}
+
+/// Parse supplementary GIDs from `/proc/<pid>/status` only if effective UID matches `expected_euid`
+/// (defeating PID-reuse races).
+pub fn parse_proc_status_groups(content: &str, expected_euid: u32) -> Option<Vec<u32>> {
+    let mut euid_ok = false;
+    let mut groups = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let euid = rest.split_whitespace().nth(1)?.parse::<u32>().ok()?;
+            if euid != expected_euid {
+                return None;
+            }
+            euid_ok = true;
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            let mut list = Vec::new();
+            for tok in rest.split_whitespace() {
+                if let Ok(g) = tok.parse::<u32>() {
+                    list.push(g);
+                }
+            }
+            groups = Some(list);
+        }
+    }
+    if euid_ok { groups } else { None }
+}
+
+/// Check static `/etc/passwd` + `/etc/group` membership for `uid` against `allowed_gids`.
+pub fn static_uid_in_any_group(
+    passwd_content: &str,
+    group_content: &str,
+    uid: u32,
+    allowed_gids: &[u32],
+) -> bool {
+    let mut username = None;
+    for line in passwd_content.lines() {
+        let mut fields = line.split(':');
+        let (Some(name), Some(_pw), Some(uid_s), Some(gid_s)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if uid_s.parse::<u32>().ok() == Some(uid) {
+            if let Ok(pgid) = gid_s.parse::<u32>()
+                && allowed_gids.contains(&pgid)
+            {
+                return true;
+            }
+            username = Some(name);
+            break;
+        }
+    }
+    let Some(user) = username else {
+        return false;
+    };
+    for line in group_content.lines() {
+        let mut fields = line.split(':');
+        let (Some(_name), Some(_pw), Some(gid_s), Some(members)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Ok(gid) = gid_s.parse::<u32>() else {
+            continue;
+        };
+        if allowed_gids.contains(&gid) && members.split(',').any(|m| m.trim() == user) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return `true` if `cred` belongs to any group in `allowed_gids`.
+/// Checks `cred.gid` first, then live `/proc/<pid>/status` (verifying effective UID matches
+/// `cred.uid` to prevent PID-reuse races), falling back to `/etc/passwd` + `/etc/group` only
+/// if `/proc/<pid>/status` cannot be opened (e.g. short-lived peer already exited).
+pub fn peer_in_any_group(cred: PeerCred, allowed_gids: &[u32]) -> bool {
+    if allowed_gids.is_empty() {
+        return false;
+    }
+    if allowed_gids.contains(&cred.gid) {
+        return true;
+    }
+    let status_path = format!("/proc/{}/status", cred.pid);
+    match fs::read_to_string(&status_path) {
+        Ok(content) => parse_proc_status_groups(&content, cred.uid)
+            .is_some_and(|groups| groups.iter().any(|g| allowed_gids.contains(g))),
+        Err(_) => {
+            let (Ok(pw), Ok(gr)) = (
+                fs::read_to_string("/etc/passwd"),
+                fs::read_to_string("/etc/group"),
+            ) else {
+                return false;
+            };
+            static_uid_in_any_group(&pw, &gr, cred.uid, allowed_gids)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +301,30 @@ mod tests {
         let cred = peer_cred(&a).expect("query SO_PEERCRED");
         assert_eq!(cred.pid, std::process::id());
         assert_eq!(cred.uid, current_euid());
+        assert!(peer_in_any_group(cred, &[cred.gid]));
+        assert!(!peer_in_any_group(cred, &[]));
+    }
+
+    #[test]
+    fn passwd_group_and_proc_status_parsers_enforce_exact_matches() {
+        let pw = "root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000:Alice:/home/alice:/bin/sh\n";
+        let gr = "root:x:0:\nalembic:x:990:alice,carol\nother:x:991:bob\n";
+        assert_eq!(parse_passwd_user(pw, "alice").unwrap(), (1000, 1000));
+        assert!(parse_passwd_user(pw, "missing").is_err());
+        assert_eq!(parse_group_gid(gr, "alembic").unwrap(), 990);
+        assert!(parse_group_gid(gr, "missing").is_err());
+
+        let status = "Name:\talembicctl\nUid:\t1000\t1000\t1000\t1000\nGroups:\t1000 990 10\n";
+        assert_eq!(
+            parse_proc_status_groups(status, 1000),
+            Some(vec![1000, 990, 10])
+        );
+        // PID-reuse mismatch must fail closed.
+        assert_eq!(parse_proc_status_groups(status, 1001), None);
+
+        assert!(static_uid_in_any_group(pw, gr, 1000, &[990]));
+        assert!(static_uid_in_any_group(pw, gr, 1000, &[1000]));
+        assert!(!static_uid_in_any_group(pw, gr, 1000, &[991]));
+        assert!(!static_uid_in_any_group(pw, gr, 9999, &[990]));
     }
 }

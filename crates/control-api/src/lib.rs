@@ -2,15 +2,19 @@
 
 pub mod peer_cred;
 
-pub use peer_cred::{PeerCred, current_euid, install_shutdown_handler, peer_cred};
+pub use peer_cred::{
+    PeerCred, current_euid, install_shutdown_handler, peer_cred, peer_in_any_group,
+    resolve_group_gid_from_etc, resolve_user_from_passwd,
+};
 pub use server::{
     ACCEPT_ERROR_BACKOFF, ACCEPT_POLL_INTERVAL, BackendError, BoundSocketGuard,
     CLIENT_TIMEOUT_SLACK_SECS, ClientRole, ControlRequest, ControlResponse, ControlResult,
     ControlServer, DEFAULT_CONTROL_SOCKET, DEFAULT_PLANNER_SOCKET, EgressTarget, ErrorCode,
-    IMAGE_PULL_TIMEOUT_SECS, ImageManager, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-    MAX_RUN_TIMEOUT_SECS, MAX_SECRET_BYTES, PulledImageInfo, SHUTDOWN_DRAIN_TIMEOUT, SecretManager,
-    SecretSummary, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor, bind_unix_socket,
-    call_unix, call_unix_streaming, call_unix_with_timeout, handle_unix_stream_for_role,
+    IMAGE_PULL_TIMEOUT_SECS, ImageManager, ImportFrame, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    MAX_RUN_TIMEOUT_SECS, MAX_SECRET_BYTES, PulledImageInfo, SHUTDOWN_DRAIN_TIMEOUT,
+    STREAM_IO_TIMEOUT, SecretManager, SecretSummary, WorkspaceExecOutcome, WorkspaceExecRequest,
+    WorkspaceExecutor, bind_unix_socket, call_unix, call_unix_export, call_unix_import,
+    call_unix_streaming, call_unix_with_timeout, handle_unix_stream_for_role,
     serve_unix_listener_for_role, serve_unix_listener_while,
 };
 
@@ -28,7 +32,7 @@ mod server {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use alembic_gatekeeper::persist::decode_hex_vec;
+    use alembic_gatekeeper::persist::{decode_hex_vec, encode_hex};
     use alembic_gatekeeper::{
         ActiveLease, EgressClass, HostPolicy, HostPolicyError, Integrity, LeaseKind, MountIntent,
         OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec, VolumeSpec,
@@ -36,8 +40,9 @@ mod server {
     };
     use serde::{Deserialize, Serialize};
     use state_btrfs::{
-        Branch, BranchIntent, CoWDriver, DiffEntry, Lease, Snapshot, StateError, StateManager,
-        StatusReport, Volume, VolumeMode,
+        Branch, BranchIntent, CoWDriver, DiffEntry, ExportEvent, ImportStagingWriter, Lease,
+        Snapshot, StateError, StateManager, StatusReport, TransferLimits, Volume, VolumeMode,
+        walk_export_tree,
     };
     use zeroize::Zeroizing;
 
@@ -60,6 +65,7 @@ mod server {
     pub const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
     pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
     pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
     const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_CONCURRENT_CLIENTS: usize = 32;
@@ -136,7 +142,7 @@ mod server {
         pub branch_id: String,
         pub branch_path: PathBuf,
         pub workspace: WorkspaceReq,
-        pub rootfs: Option<PathBuf>,
+        pub rootfs: Option<String>,
         pub egress_allow: Vec<EgressTarget>,
         pub command: Vec<String>,
         pub timeout: Duration,
@@ -291,7 +297,15 @@ mod server {
         },
         ImportVolume {
             volume: String,
-            host_dir: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            max_bytes: Option<u64>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            max_entries: Option<usize>,
+        },
+        ExportVolume {
+            volume: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            snapshot: Option<String>,
         },
         DiffBranch {
             volume: String,
@@ -412,6 +426,14 @@ mod server {
         ImportVolume {
             volume: String,
             snapshot: String,
+            entries: usize,
+            bytes: u64,
+        },
+        ExportVolume {
+            volume: String,
+            snapshot: String,
+            entries: usize,
+            bytes: u64,
         },
         SecretList {
             secrets: Vec<SecretSummary>,
@@ -450,12 +472,39 @@ mod server {
         },
     }
 
+    /// Client-to-server streaming frame sent after `ControlRequest::ImportVolume` receives `Ready`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "frame", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum ImportFrame {
+        Dir { path: String, mode: u32 },
+        FileBegin { path: String, mode: u32, size: u64 },
+        FileChunk { data_hex: String },
+        FileEnd {},
+        Symlink { path: String, target: String },
+        Finish {},
+        Abort { reason: String },
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
     pub enum ControlResponse {
+        Ready {},
         Chunk {
             data: String,
         },
+        ExportDir {
+            path: String,
+            mode: u32,
+        },
+        ExportFileBegin {
+            path: String,
+            mode: u32,
+            size: u64,
+        },
+        ExportFileChunk {
+            data_hex: String,
+        },
+        ExportFileEnd {},
         Ok {
             result: ControlResult,
         },
@@ -528,6 +577,7 @@ mod server {
     pub struct ControlServer<D: CoWDriver> {
         backend: Mutex<Backend<D>>,
         operator_uids: Vec<u32>,
+        operator_gids: Vec<u32>,
         planner_uids: Vec<u32>,
         executor: Option<Arc<dyn WorkspaceExecutor>>,
         image_manager: Option<Arc<dyn ImageManager>>,
@@ -554,12 +604,20 @@ mod server {
                     planner_sessions: BTreeMap::new(),
                 }),
                 operator_uids,
+                operator_gids: Vec::new(),
                 planner_uids,
                 executor: None,
                 image_manager: None,
                 secret_manager: None,
                 planner_limits: PlannerLimits::default(),
             }
+        }
+
+        /// Authorize additional Unix groups (e.g. `alembic`) for `ClientRole::Operator` over `SO_PEERCRED`.
+        /// Any distinct UID listed in `planner_uids` (and not `operator_uids`) is always denied `Operator`.
+        pub fn with_operator_gids(mut self, gids: Vec<u32>) -> Self {
+            self.operator_gids = gids;
+            self
         }
 
         /// Attach a server-side `WorkspaceExecutor` for `ControlRequest::RunWorkspace`.
@@ -600,6 +658,27 @@ mod server {
             match role {
                 ClientRole::Operator => &self.operator_uids,
                 ClientRole::Planner => &self.planner_uids,
+            }
+        }
+
+        /// Return `true` if `cred` is authorized to act as `role`.
+        /// Distinct planner UIDs can never escalate to `Operator` via supplementary group membership.
+        pub fn is_peer_authorized(&self, role: ClientRole, cred: peer_cred::PeerCred) -> bool {
+            match role {
+                ClientRole::Planner => self.planner_uids.contains(&cred.uid),
+                ClientRole::Operator => {
+                    if self.operator_uids.contains(&cred.uid) {
+                        return true;
+                    }
+                    if self.planner_uids.contains(&cred.uid) {
+                        return false;
+                    }
+                    if self.operator_gids.contains(&cred.gid) {
+                        return true;
+                    }
+                    !self.operator_gids.is_empty()
+                        && peer_cred::peer_in_any_group(cred, &self.operator_gids)
+                }
             }
         }
 
@@ -874,13 +953,11 @@ mod server {
                     }
                     ControlResponse::ok(ControlResult::SecretRemove { id, removed })
                 }
-                ControlRequest::ImportVolume { volume, host_dir } => {
-                    match guard.state.import_dir(&volume, Path::new(&host_dir)) {
-                        Ok(snapshot) => {
-                            ControlResponse::ok(ControlResult::ImportVolume { volume, snapshot })
-                        }
-                        Err(e) => map_state_err(e),
-                    }
+                ControlRequest::ImportVolume { .. } | ControlRequest::ExportVolume { .. } => {
+                    ControlResponse::err(
+                        ErrorCode::InvalidJson,
+                        "ImportVolume/ExportVolume require a streaming Unix socket connection",
+                    )
                 }
                 ControlRequest::DiffBranchPatch { branch_id } => {
                     if role == ClientRole::Planner
@@ -1578,6 +1655,14 @@ mod server {
             }
             args.workspace.integrity = Integrity::Untrusted;
         }
+        if let Some(ref alias) = args.rootfs
+            && validate_id(alias).is_err()
+        {
+            return ControlResponse::err(
+                ErrorCode::PolicyDenied,
+                format!("rootfs {alias:?} must be a registered alias, not a host path"),
+            );
+        }
         let Some(executor) = executor else {
             return ControlResponse::err(
                 ErrorCode::Internal,
@@ -1648,7 +1733,7 @@ mod server {
             branch_id: args.branch_id.clone(),
             branch_path,
             workspace: args.workspace,
-            rootfs: args.rootfs.map(PathBuf::from),
+            rootfs: args.rootfs,
             egress_allow: args.egress_allow,
             command: args.command,
             timeout,
@@ -1808,8 +1893,253 @@ mod server {
         }
     }
 
+    struct StagingAbortGuard<'a, D: CoWDriver> {
+        backend: &'a Mutex<Backend<D>>,
+        staging_path: Option<PathBuf>,
+    }
+
+    impl<D: CoWDriver> StagingAbortGuard<'_, D> {
+        fn disarm(&mut self) -> Option<PathBuf> {
+            self.staging_path.take()
+        }
+    }
+
+    impl<D: CoWDriver> Drop for StagingAbortGuard<'_, D> {
+        fn drop(&mut self) {
+            if let Some(path) = self.staging_path.take()
+                && let Ok(guard) = self.backend.lock()
+            {
+                let _ = guard.state.abort_import_staging(&path);
+            }
+        }
+    }
+
+    fn handle_streamed_import<D: CoWDriver, R: BufRead, W: Write>(
+        server: &ControlServer<D>,
+        reader: &mut R,
+        writer: &mut W,
+        volume: String,
+        max_bytes: Option<u64>,
+        max_entries: Option<usize>,
+    ) -> io::Result<()> {
+        let (staging_path, limits) = {
+            let Ok(mut guard) = server.backend.lock() else {
+                let resp =
+                    ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
+                return write_response(writer, &resp);
+            };
+            let ceiling = guard.state.import_limits();
+            let req_limits = TransferLimits {
+                max_bytes: max_bytes.unwrap_or(ceiling.max_bytes),
+                max_entries: max_entries.unwrap_or(ceiling.max_entries),
+            }
+            .clamp_to(ceiling);
+            match guard.state.prepare_import_staging(&volume) {
+                Ok(path) => (path, req_limits),
+                Err(e) => {
+                    let resp = map_state_err(e);
+                    return write_response(writer, &resp);
+                }
+            }
+        };
+
+        let mut abort_guard = StagingAbortGuard {
+            backend: &server.backend,
+            staging_path: Some(staging_path.clone()),
+        };
+
+        let mut stager = match ImportStagingWriter::new(staging_path, limits) {
+            Ok(s) => s,
+            Err(e) => {
+                let resp = ControlResponse::err(
+                    ErrorCode::StateError,
+                    format!("initialize import staging: {e}"),
+                );
+                return write_response(writer, &resp);
+            }
+        };
+
+        write_response(writer, &ControlResponse::Ready {})?;
+
+        loop {
+            let line = match read_bounded_line(reader, MAX_REQUEST_BYTES)? {
+                ReadFrame::Eof => return Ok(()),
+                ReadFrame::TooLarge => {
+                    let resp = ControlResponse::err(
+                        ErrorCode::RequestTooLarge,
+                        format!("import frame exceeds {MAX_REQUEST_BYTES} byte limit"),
+                    );
+                    return write_response(writer, &resp);
+                }
+                ReadFrame::Line(line) => line,
+            };
+            let frame: ImportFrame = match serde_json::from_slice(&line) {
+                Ok(f) => f,
+                Err(err) => {
+                    let resp = ControlResponse::err(
+                        ErrorCode::InvalidJson,
+                        format!("invalid import frame: {err}"),
+                    );
+                    return write_response(writer, &resp);
+                }
+            };
+            match frame {
+                ImportFrame::Dir { path, mode } => {
+                    if let Err(err) = stager.add_dir(&path, mode) {
+                        let resp = ControlResponse::err(ErrorCode::PolicyDenied, err.to_string());
+                        return write_response(writer, &resp);
+                    }
+                }
+                ImportFrame::FileBegin { path, mode, size } => {
+                    if let Err(err) = stager.begin_file(&path, mode, size) {
+                        let resp = ControlResponse::err(ErrorCode::PolicyDenied, err.to_string());
+                        return write_response(writer, &resp);
+                    }
+                }
+                ImportFrame::FileChunk { data_hex } => {
+                    let bytes = match decode_hex_vec(&data_hex) {
+                        Ok(b) => b,
+                        Err(msg) => {
+                            let resp = ControlResponse::err(ErrorCode::InvalidJson, msg);
+                            return write_response(writer, &resp);
+                        }
+                    };
+                    if let Err(err) = stager.write_file_chunk(&bytes) {
+                        let resp = ControlResponse::err(ErrorCode::PolicyDenied, err.to_string());
+                        return write_response(writer, &resp);
+                    }
+                }
+                ImportFrame::FileEnd {} => {
+                    if let Err(err) = stager.end_file() {
+                        let resp = ControlResponse::err(ErrorCode::PolicyDenied, err.to_string());
+                        return write_response(writer, &resp);
+                    }
+                }
+                ImportFrame::Symlink { path, target } => {
+                    if let Err(err) = stager.add_symlink(&path, &target) {
+                        let resp = ControlResponse::err(ErrorCode::PolicyDenied, err.to_string());
+                        return write_response(writer, &resp);
+                    }
+                }
+                ImportFrame::Abort { reason } => {
+                    let resp = ControlResponse::err(
+                        ErrorCode::InvalidJson,
+                        format!("import aborted by client: {reason}"),
+                    );
+                    return write_response(writer, &resp);
+                }
+                ImportFrame::Finish {} => {
+                    let (entries, bytes) = match stager.finish() {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let resp =
+                                ControlResponse::err(ErrorCode::PolicyDenied, err.to_string());
+                            return write_response(writer, &resp);
+                        }
+                    };
+                    let Some(path) = abort_guard.disarm() else {
+                        let resp = ControlResponse::err(
+                            ErrorCode::Internal,
+                            "import staging path missing at commit",
+                        );
+                        return write_response(writer, &resp);
+                    };
+                    let Ok(mut guard) = server.backend.lock() else {
+                        let resp = ControlResponse::err(
+                            ErrorCode::Internal,
+                            "control backend lock poisoned",
+                        );
+                        return write_response(writer, &resp);
+                    };
+                    let resp = match guard.state.commit_import_staging(&volume, &path) {
+                        Ok(snapshot) => ControlResponse::ok(ControlResult::ImportVolume {
+                            volume,
+                            snapshot,
+                            entries,
+                            bytes,
+                        }),
+                        Err(e) => map_state_err(e),
+                    };
+                    return write_response(writer, &resp);
+                }
+            }
+        }
+    }
+
+    enum ExportWalkErr {
+        Io(io::Error),
+        Policy(String),
+    }
+
+    impl From<io::Error> for ExportWalkErr {
+        fn from(err: io::Error) -> Self {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+            ) {
+                Self::Policy(err.to_string())
+            } else {
+                Self::Io(err)
+            }
+        }
+    }
+
+    fn handle_streamed_export<D: CoWDriver, W: Write>(
+        server: &ControlServer<D>,
+        writer: &mut W,
+        volume: String,
+        snapshot: Option<String>,
+    ) -> io::Result<()> {
+        let (snap_id, snap_path, limits) = {
+            let Ok(mut guard) = server.backend.lock() else {
+                let resp =
+                    ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
+                return write_response(writer, &resp);
+            };
+            let limits = guard.state.import_limits();
+            match guard
+                .state
+                .resolve_export_snapshot(&volume, snapshot.as_deref())
+            {
+                Ok((id, path)) => (id, path, limits),
+                Err(e) => {
+                    let resp = map_state_err(e);
+                    return write_response(writer, &resp);
+                }
+            }
+        };
+
+        match walk_export_tree(&snap_path, limits, |ev| -> Result<(), ExportWalkErr> {
+            let frame = match ev {
+                ExportEvent::Dir { path, mode } => ControlResponse::ExportDir { path, mode },
+                ExportEvent::FileBegin { path, mode, size } => {
+                    ControlResponse::ExportFileBegin { path, mode, size }
+                }
+                ExportEvent::FileChunk(bytes) => ControlResponse::ExportFileChunk {
+                    data_hex: encode_hex(&bytes),
+                },
+                ExportEvent::FileEnd => ControlResponse::ExportFileEnd {},
+            };
+            write_response(writer, &frame).map_err(ExportWalkErr::Io)
+        }) {
+            Ok((entries, bytes)) => write_response(
+                writer,
+                &ControlResponse::ok(ControlResult::ExportVolume {
+                    volume,
+                    snapshot: snap_id,
+                    entries,
+                    bytes,
+                }),
+            ),
+            Err(ExportWalkErr::Policy(msg)) => {
+                write_response(writer, &ControlResponse::err(ErrorCode::PolicyDenied, msg))
+            }
+            Err(ExportWalkErr::Io(err)) => Err(err),
+        }
+    }
+
     /// Handle a single connected Unix domain socket client under `role`.
-    /// Enforces `SO_PEERCRED` peer-UID authorization for `role` before reading any request bytes.
+    /// Enforces `SO_PEERCRED` peer-UID/group authorization for `role` before reading any request bytes.
     pub fn handle_unix_stream_for_role<D: CoWDriver>(
         stream: UnixStream,
         server: &ControlServer<D>,
@@ -1819,15 +2149,14 @@ mod server {
         let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
         let mut writer = stream.try_clone()?;
 
-        let allowed = server.allowed_uids_for_role(role);
         let peer_uid = match peer_cred::peer_cred(&stream) {
-            Ok(cred) if allowed.contains(&cred.uid) => cred.uid,
+            Ok(cred) if server.is_peer_authorized(role, cred) => cred.uid,
             Ok(cred) => {
                 let resp = ControlResponse::err(
                     ErrorCode::Unauthorized,
                     format!(
-                        "peer uid {} is not authorized for {role:?} socket",
-                        cred.uid
+                        "peer uid {} (gid {}) is not authorized for {role:?} socket",
+                        cred.uid, cred.gid
                     ),
                 );
                 let _ = write_response(&mut writer, &resp);
@@ -1858,6 +2187,68 @@ mod server {
                     break;
                 }
                 ReadFrame::Line(line) => {
+                    if let Ok(req) = serde_json::from_slice::<ControlRequest>(&line) {
+                        match req {
+                            ControlRequest::ImportVolume {
+                                volume,
+                                max_bytes,
+                                max_entries,
+                            } => {
+                                if !ControlRequest::is_allowed_for(
+                                    &ControlRequest::ImportVolume {
+                                        volume: String::new(),
+                                        max_bytes: None,
+                                        max_entries: None,
+                                    },
+                                    role,
+                                ) {
+                                    write_response(
+                                        &mut writer,
+                                        &ControlResponse::err(
+                                            ErrorCode::Unauthorized,
+                                            "operation requires operator role",
+                                        ),
+                                    )?;
+                                    continue;
+                                }
+                                let _ = reader.get_ref().set_read_timeout(Some(STREAM_IO_TIMEOUT));
+                                let _ = writer.set_write_timeout(Some(STREAM_IO_TIMEOUT));
+                                handle_streamed_import(
+                                    server,
+                                    &mut reader,
+                                    &mut writer,
+                                    volume,
+                                    max_bytes,
+                                    max_entries,
+                                )?;
+                                // End connection after a streaming import so partial/aborted streams never desync.
+                                break;
+                            }
+                            ControlRequest::ExportVolume { volume, snapshot } => {
+                                if !ControlRequest::is_allowed_for(
+                                    &ControlRequest::ExportVolume {
+                                        volume: String::new(),
+                                        snapshot: None,
+                                    },
+                                    role,
+                                ) {
+                                    write_response(
+                                        &mut writer,
+                                        &ControlResponse::err(
+                                            ErrorCode::Unauthorized,
+                                            "operation requires operator role",
+                                        ),
+                                    )?;
+                                    continue;
+                                }
+                                let _ = reader.get_ref().set_read_timeout(Some(STREAM_IO_TIMEOUT));
+                                let _ = writer.set_write_timeout(Some(STREAM_IO_TIMEOUT));
+                                handle_streamed_export(server, &mut writer, volume, snapshot)?;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
                     let chunk_writer = Mutex::new(&mut writer);
                     let on_chunk = |data: &str| {
                         if let Ok(mut w) = chunk_writer.lock() {
@@ -2057,5 +2448,179 @@ mod server {
             default_timeout_for_request(req),
             Some(&mut on_chunk),
         )
+    }
+
+    fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
+        let mut payload = serde_json::to_vec(value).map_err(io::Error::other)?;
+        payload.push(b'\n');
+        writer.write_all(&payload)?;
+        writer.flush()
+    }
+
+    /// Perform a streaming `ImportVolume` RPC over `socket_path`.
+    /// Waits for `ControlResponse::Ready {}`, calls `stream_fn` to emit `ImportFrame`s, then sends
+    /// `Finish` (or `Abort` if `stream_fn` returns `Err`) and returns the server's terminal response.
+    pub fn call_unix_import<F>(
+        socket_path: &Path,
+        volume: &str,
+        max_bytes: Option<u64>,
+        max_entries: Option<usize>,
+        stream_fn: F,
+    ) -> io::Result<ControlResponse>
+    where
+        F: FnOnce(&mut dyn FnMut(&ImportFrame) -> io::Result<()>) -> io::Result<()>,
+    {
+        let mut stream = UnixStream::connect(socket_path)?;
+        let _ = stream.set_read_timeout(Some(STREAM_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(STREAM_IO_TIMEOUT));
+        let req = ControlRequest::ImportVolume {
+            volume: volume.to_string(),
+            max_bytes,
+            max_entries,
+        };
+        if let Err(err) = write_json_line(&mut stream, &req)
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            )
+        {
+            return Err(err);
+        }
+
+        let mut reader = BufReader::new(stream.try_clone()?);
+        match read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)? {
+            ReadFrame::Line(bytes) => {
+                let resp: ControlResponse =
+                    serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                match resp {
+                    ControlResponse::Ready {} => {}
+                    terminal => return Ok(terminal),
+                }
+            }
+            ReadFrame::Eof => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control server closed connection before import Ready",
+                ));
+            }
+            ReadFrame::TooLarge => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "import Ready response too large",
+                ));
+            }
+        }
+
+        let mut send_err: Option<io::Error> = None;
+        let stream_res = {
+            let mut emit = |frame: &ImportFrame| -> io::Result<()> {
+                if let Err(e) = write_json_line(&mut stream, frame) {
+                    send_err = Some(io::Error::new(e.kind(), e.to_string()));
+                    return Err(e);
+                }
+                Ok(())
+            };
+            stream_fn(&mut emit)
+        };
+
+        if let Err(err) = stream_res {
+            if send_err.is_none() {
+                let _ = write_json_line(
+                    &mut stream,
+                    &ImportFrame::Abort {
+                        reason: err.to_string(),
+                    },
+                );
+                let _ = read_bounded_line(&mut reader, MAX_RESPONSE_BYTES);
+                return Err(err);
+            }
+            if let Ok(ReadFrame::Line(bytes)) = read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)
+                && let Ok(resp) = serde_json::from_slice::<ControlResponse>(&bytes)
+            {
+                return Ok(resp);
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = write_json_line(&mut stream, &ImportFrame::Finish {})
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            )
+        {
+            return Err(err);
+        }
+
+        match read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)? {
+            ReadFrame::Line(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+            ReadFrame::Eof => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "control server closed connection without import result",
+            )),
+            ReadFrame::TooLarge => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "import terminal response too large",
+            )),
+        }
+    }
+
+    /// Perform a streaming `ExportVolume` RPC over `socket_path`, invoking `on_frame` for each
+    /// `ExportDir`/`ExportFileBegin`/`ExportFileChunk`/`ExportFileEnd` frame before returning the
+    /// terminal `Ok` or `Error` response.
+    pub fn call_unix_export<F>(
+        socket_path: &Path,
+        volume: &str,
+        snapshot: Option<&str>,
+        mut on_frame: F,
+    ) -> io::Result<ControlResponse>
+    where
+        F: FnMut(ControlResponse) -> io::Result<()>,
+    {
+        let mut stream = UnixStream::connect(socket_path)?;
+        let _ = stream.set_read_timeout(Some(STREAM_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(STREAM_IO_TIMEOUT));
+        let req = ControlRequest::ExportVolume {
+            volume: volume.to_string(),
+            snapshot: snapshot.map(str::to_owned),
+        };
+        if let Err(err) = write_json_line(&mut stream, &req)
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            )
+        {
+            return Err(err);
+        }
+
+        let mut reader = BufReader::new(stream);
+        loop {
+            match read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)? {
+                ReadFrame::Line(bytes) => {
+                    let resp: ControlResponse =
+                        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                    match resp {
+                        ControlResponse::ExportDir { .. }
+                        | ControlResponse::ExportFileBegin { .. }
+                        | ControlResponse::ExportFileChunk { .. }
+                        | ControlResponse::ExportFileEnd {} => {
+                            on_frame(resp)?;
+                        }
+                        terminal => return Ok(terminal),
+                    }
+                }
+                ReadFrame::Eof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "control server closed connection without export result",
+                    ));
+                }
+                ReadFrame::TooLarge => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export response frame too large",
+                    ));
+                }
+            }
+        }
     }
 }

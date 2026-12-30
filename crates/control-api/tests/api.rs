@@ -2254,7 +2254,8 @@ fn import_diff_patch_secrets_and_streaming_work_end_to_end() {
             ClientRole::Planner,
             ControlRequest::ImportVolume {
                 volume: "sens".into(),
-                host_dir: seed.display().to_string(),
+                max_bytes: None,
+                max_entries: None,
             }
         ),
         ControlResponse::Error {
@@ -2263,22 +2264,50 @@ fn import_diff_patch_secrets_and_streaming_work_end_to_end() {
         }
     ));
     assert!(matches!(
-        server.handle_request(ControlRequest::ImportVolume {
-            volume: "sens".into(),
-            host_dir: bad_seed.display().to_string(),
-        }),
+        server.handle_request_as(
+            ClientRole::Planner,
+            ControlRequest::ExportVolume {
+                volume: "sens".into(),
+                snapshot: None,
+            }
+        ),
         ControlResponse::Error {
-            code: ErrorCode::StateError,
+            code: ErrorCode::Unauthorized,
             ..
         }
     ));
     assert!(matches!(
-        server.handle_request(ControlRequest::ImportVolume {
-            volume: "sens".into(),
-            host_dir: seed.display().to_string(),
-        }),
+        alembic_control_api::call_unix_import(&op_sock, "sens", None, None, |emit| {
+            emit(&alembic_control_api::ImportFrame::Symlink {
+                path: "esc".into(),
+                target: "/etc/passwd".into(),
+            })
+        })
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        alembic_control_api::call_unix_import(&op_sock, "sens", None, None, |emit| {
+            emit(&alembic_control_api::ImportFrame::FileBegin {
+                path: "note.txt".into(),
+                mode: 0o644,
+                size: 6,
+            })?;
+            emit(&alembic_control_api::ImportFrame::FileChunk {
+                data_hex: alembic_gatekeeper::encode_hex(b"a\nB\nc\n"),
+            })?;
+            emit(&alembic_control_api::ImportFrame::FileEnd {})
+        })
+        .unwrap(),
         ControlResponse::Ok {
-            result: ControlResult::ImportVolume { .. }
+            result: ControlResult::ImportVolume {
+                entries: 1,
+                bytes: 6,
+                ..
+            }
         }
     ));
 
@@ -2533,6 +2562,311 @@ fn planner_image_list_is_rate_limited_and_64k_secret_round_trips() {
         *mgr.0.lock().unwrap(),
         alembic_control_api::MAX_SECRET_BYTES
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn streamed_import_export_redteam_and_operator_group_auth() {
+    use alembic_control_api::{ImportFrame, PeerCred, call_unix_export, call_unix_import};
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let root = temp_dir("stream-redteam");
+    let state_root = root.join("state");
+    let state = StateManager::open(&state_root, DirCopyDriver).unwrap();
+    let uid = current_euid();
+    let server = Arc::new(
+        ControlServer::with_uids(state, vec![uid], vec![uid + 500]).with_operator_gids(vec![990]),
+    );
+
+    // Operator group auth: distinct planner UID can NEVER escalate to Operator even with operator GID.
+    let planner_cred = PeerCred {
+        pid: std::process::id(),
+        uid: uid + 500,
+        gid: 990,
+    };
+    assert!(server.is_peer_authorized(ClientRole::Planner, planner_cred));
+    assert!(!server.is_peer_authorized(ClientRole::Operator, planner_cred));
+
+    // Non-planner peer with operator primary GID IS authorized as Operator (never Planner).
+    let op_group_cred = PeerCred {
+        pid: 999_999_999,
+        uid: uid + 777,
+        gid: 990,
+    };
+    assert!(server.is_peer_authorized(ClientRole::Operator, op_group_cred));
+    assert!(!server.is_peer_authorized(ClientRole::Planner, op_group_cred));
+
+    // Non-operator, non-group peer denied both roles.
+    let outsider = PeerCred {
+        pid: 999_999_999,
+        uid: uid + 888,
+        gid: 888,
+    };
+    assert!(!server.is_peer_authorized(ClientRole::Operator, outsider));
+    assert!(!server.is_peer_authorized(ClientRole::Planner, outsider));
+
+    let op_sock = root.join("op.sock");
+    let pl_sock = root.join("pl.sock");
+    let op_listener = UnixListener::bind(&op_sock).unwrap();
+    let pl_listener = UnixListener::bind(&pl_sock).unwrap();
+    let op_srv = Arc::clone(&server);
+    let pl_srv = Arc::clone(&server);
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(op_listener, op_srv, ClientRole::Operator);
+    });
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(pl_listener, pl_srv, ClientRole::Planner);
+    });
+
+    assert!(matches!(
+        server.handle_request(ControlRequest::InitVolume {
+            name: "work".into(),
+            mode: VolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Trusted,
+        }),
+        ControlResponse::Ok { .. }
+    ));
+
+    // Red-team: traversal, chained symlink escape, byte cap, entry cap, truncated file.
+    for (label, frame) in [
+        (
+            "dotdot",
+            ImportFrame::FileBegin {
+                path: "../evil".into(),
+                mode: 0o644,
+                size: 0,
+            },
+        ),
+        (
+            "abs",
+            ImportFrame::FileBegin {
+                path: "/etc/passwd".into(),
+                mode: 0o644,
+                size: 0,
+            },
+        ),
+        (
+            "setuid",
+            ImportFrame::FileBegin {
+                path: "suid".into(),
+                mode: 0o4755,
+                size: 0,
+            },
+        ),
+        (
+            "symlink-escape",
+            ImportFrame::Symlink {
+                path: "esc".into(),
+                target: "../../etc/shadow".into(),
+            },
+        ),
+    ] {
+        let resp = call_unix_import(&op_sock, "work", None, None, |emit| emit(&frame)).unwrap();
+        assert!(
+            matches!(
+                resp,
+                ControlResponse::Error {
+                    code: ErrorCode::PolicyDenied,
+                    ..
+                }
+            ),
+            "expected PolicyDenied for {label}, got {resp:?}"
+        );
+    }
+
+    // Chained symlink escape caught at commit_import_staging.
+    let chained = call_unix_import(&op_sock, "work", None, None, |emit| {
+        emit(&ImportFrame::Symlink {
+            path: "a/b/l1".into(),
+            target: "../..".into(),
+        })?;
+        emit(&ImportFrame::Symlink {
+            path: "x/l2".into(),
+            target: "../a/b/l1/../../..".into(),
+        })
+    })
+    .unwrap();
+    assert!(matches!(chained, ControlResponse::Error { .. }));
+
+    // Byte cap & entry cap & truncated file.
+    assert!(matches!(
+        call_unix_import(&op_sock, "work", Some(4), None, |emit| {
+            emit(&ImportFrame::FileBegin {
+                path: "big.bin".into(),
+                mode: 0o644,
+                size: 5,
+            })
+        })
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        call_unix_import(&op_sock, "work", None, Some(1), |emit| {
+            emit(&ImportFrame::Dir {
+                path: "d1".into(),
+                mode: 0o755,
+            })?;
+            emit(&ImportFrame::Dir {
+                path: "d2".into(),
+                mode: 0o755,
+            })
+        })
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        call_unix_import(&op_sock, "work", None, None, |emit| {
+            emit(&ImportFrame::FileBegin {
+                path: "short.txt".into(),
+                mode: 0o644,
+                size: 10,
+            })?;
+            emit(&ImportFrame::FileChunk {
+                data_hex: alembic_gatekeeper::encode_hex(b"hi"),
+            })?;
+            emit(&ImportFrame::FileEnd {})
+        })
+        .unwrap(),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+
+    // Mid-stream disconnect MUST clean up staging dir via StagingAbortGuard.
+    {
+        let mut raw = UnixStream::connect(&op_sock).unwrap();
+        let init = serde_json::to_vec(&ControlRequest::ImportVolume {
+            volume: "work".into(),
+            max_bytes: None,
+            max_entries: None,
+        })
+        .unwrap();
+        raw.write_all(&init).unwrap();
+        raw.write_all(b"\n").unwrap();
+        raw.flush().unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(raw.try_clone().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        assert!(line.contains("ready"));
+        let begin = serde_json::to_vec(&ImportFrame::FileBegin {
+            path: "partial.txt".into(),
+            mode: 0o644,
+            size: 100,
+        })
+        .unwrap();
+        raw.write_all(&begin).unwrap();
+        raw.write_all(b"\n").unwrap();
+        raw.flush().unwrap();
+    }
+    // Wait briefly for handler thread to observe EOF and drop StagingAbortGuard.
+    for _ in 0..40 {
+        let empty = fs::read_dir(state_root.join("staging"))
+            .unwrap()
+            .next()
+            .is_none();
+        if empty {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        fs::read_dir(state_root.join("staging"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "staging dir must be empty after mid-stream disconnect"
+    );
+
+    // Valid import -> export round-trip.
+    let imported = call_unix_import(&op_sock, "work", None, None, |emit| {
+        emit(&ImportFrame::Dir {
+            path: "sub".into(),
+            mode: 0o755,
+        })?;
+        emit(&ImportFrame::FileBegin {
+            path: "sub/hi.txt".into(),
+            mode: 0o640,
+            size: 5,
+        })?;
+        emit(&ImportFrame::FileChunk {
+            data_hex: alembic_gatekeeper::encode_hex(b"hello"),
+        })?;
+        emit(&ImportFrame::FileEnd {})
+    })
+    .unwrap();
+    assert!(matches!(
+        imported,
+        ControlResponse::Ok {
+            result: ControlResult::ImportVolume {
+                entries: 2,
+                bytes: 5,
+                ..
+            }
+        }
+    ));
+
+    let mut exported = Vec::new();
+    let exp_resp = call_unix_export(&op_sock, "work", None, |frame| {
+        exported.push(frame);
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        exp_resp,
+        ControlResponse::Ok {
+            result: ControlResult::ExportVolume {
+                entries: 2,
+                bytes: 5,
+                ..
+            }
+        }
+    ));
+    assert_eq!(exported.len(), 4);
+
+    // Raw host-path rootfs rejected at control-api layer.
+    let raw_rootfs = server.handle_request(ControlRequest::RunWorkspace {
+        volume: "work".into(),
+        branch_id: "b-raw".into(),
+        intent: BranchIntent::Commit,
+        workspace: WorkspaceReq {
+            id: "ws-raw".into(),
+            integrity: Integrity::Untrusted,
+            egress: EgressClass::None,
+            mounts: vec![MountSpec {
+                volume_id: "work".into(),
+                intent: MountIntent::BranchCommit,
+                branch_id: Some("b-raw".into()),
+            }],
+            secrets: vec![],
+        },
+        override_grant: None,
+        rootfs: Some("/opt/evil".into()),
+        egress_allow: vec![],
+        command: vec!["true".into()],
+        timeout_secs: Some(5),
+        stream: false,
+    });
+    assert!(matches!(
+        raw_rootfs,
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
 
     let _ = fs::remove_dir_all(&root);
 }
