@@ -3,13 +3,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alembic_control_api::{
@@ -17,29 +16,25 @@ use alembic_control_api::{
     WorkspaceExecRequest, WorkspaceExecutor,
 };
 use alembic_egress_proxy::{
-    AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer, build_tls_client_config,
-    normalize_domain_host,
+    AllowedTarget, DnsResolver, EgressPolicy, EgressProxyHandle, ProxyConfig, ProxyServer,
+    SystemDnsResolver, build_tls_client_config, normalize_domain_host,
 };
 use alembic_gatekeeper::{
     EgressClass, Integrity, Sensitivity, VolumeMode as GateVolumeMode, validate_id,
 };
 use alembic_oci_fetcher::{FetcherBoxHost, OciCacheStore, VmmFetcherRunner};
 use alembic_secret_broker::{
-    InjectedSecretDir, SecretVault, is_ram_backed_mount, sweep_stale_ram_dirs,
+    InjectedSecretDir, RAM_DIR_PREFIX, SecretVault, is_ram_backed_mount, sweep_stale_ram_dirs,
 };
 use alembic_vmm::{
-    BoxConfig, EgressVsockBridge, ResourceLimits, StateMount, cgroup::detect_cgroup_parent,
-    run_ephemeral_streaming,
+    BoxConfig, DEFAULT_BOX_CPUS, DEFAULT_BOX_MEMORY_MIB, DEFAULT_EGRESS_GUEST_LOCAL_PORT,
+    DEFAULT_EGRESS_VSOCK_PORT, EgressVsockBridge, ResourceLimits, StateMount,
+    cgroup::detect_cgroup_parent, create_private_run_dir, next_vsock_cid, run_ephemeral_streaming,
 };
 use serde::{Deserialize, Serialize};
 use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager, VolumeMode};
 
-use crate::{
-    EGRESS_GUEST_LOCAL_PORT, EGRESS_VSOCK_PORT, EgressProxyHandle, RunDirGuard, RuntimeAssets,
-    RuntimeAssetsConfig, next_egress_cid,
-};
-
-static DAEMON_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+use crate::{RuntimeAssets, RuntimeAssetsConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverKind {
@@ -404,7 +399,6 @@ impl VmmWorkspaceExecutor {
                 .map_err(|e| format!("invalid extra_ca_pem configuration: {e}"))?;
         }
 
-        let seq = DAEMON_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let injected_secrets: Option<InjectedSecretDir> = if req.workspace.secrets.is_empty() {
             None
         } else {
@@ -420,8 +414,11 @@ impl VmmWorkspaceExecutor {
                     ram_root.display()
                 ));
             }
-            let _ = sweep_stale_ram_dirs(ram_root, "alembic-sec-");
-            let ram_dir = ram_root.join(format!("alembic-sec-{}-{seq}", std::process::id()));
+            let _ = sweep_stale_ram_dirs(ram_root, RAM_DIR_PREFIX);
+            let ram_guard = create_private_run_dir(ram_root, "alembic-sec")
+                .map_err(|e| format!("create secret RAM dir: {e}"))?;
+            let ram_dir = ram_guard.path().to_path_buf();
+            drop(ram_guard);
             let injected = {
                 let guard = vault
                     .lock()
@@ -433,19 +430,9 @@ impl VmmWorkspaceExecutor {
             Some(injected)
         };
 
-        fs::create_dir_all(&self.runtime_dir)
-            .map_err(|e| format!("create runtime root {}: {e}", self.runtime_dir.display()))?;
-        let run_dir = self
-            .runtime_dir
-            .join(format!("run-{}-{seq}", std::process::id()));
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&run_dir)
-            .map_err(|e| format!("create run dir {}: {e}", run_dir.display()))?;
-        fs::set_permissions(&run_dir, Permissions::from_mode(0o700))
-            .map_err(|e| format!("chmod run dir {}: {e}", run_dir.display()))?;
-        let _run_guard = RunDirGuard(run_dir.clone());
+        let _run_guard = create_private_run_dir(&self.runtime_dir, "run")
+            .map_err(|e| format!("create run dir under {}: {e}", self.runtime_dir.display()))?;
+        let run_dir = _run_guard.path().to_path_buf();
 
         let mut egress_proxy_handle: Option<EgressProxyHandle> = None;
         let mut egress_bridge: Option<EgressVsockBridge> = None;
@@ -461,11 +448,13 @@ impl VmmWorkspaceExecutor {
             proxy_cfg.extra_ca_pem = self.extra_ca_pem.clone();
 
             let proxy = Arc::new(match &self.dns_resolver {
-                Some(resolver) => ProxyServer::new(proxy_cfg, Arc::clone(resolver)),
-                None => ProxyServer::with_system_dns(proxy_cfg),
+                Some(resolver) => ProxyServer::try_new(proxy_cfg, Arc::clone(resolver))
+                    .map_err(|e| format!("invalid egress proxy TLS config: {e}"))?,
+                None => ProxyServer::try_new(proxy_cfg, Arc::new(SystemDnsResolver))
+                    .map_err(|e| format!("invalid egress proxy TLS config: {e}"))?,
             });
 
-            let egress_sock = run_dir.join(format!("vsock.sock_{EGRESS_VSOCK_PORT}"));
+            let egress_sock = run_dir.join(format!("vsock.sock_{DEFAULT_EGRESS_VSOCK_PORT}"));
             let _ = fs::remove_file(&egress_sock);
             let listener = UnixListener::bind(&egress_sock)
                 .map_err(|e| format!("bind egress socket {}: {e}", egress_sock.display()))?;
@@ -473,13 +462,13 @@ impl VmmWorkspaceExecutor {
                 .map_err(|e| format!("chmod egress socket {}: {e}", egress_sock.display()))?;
             egress_proxy_handle = Some(EgressProxyHandle::spawn(listener, proxy));
             egress_bridge = Some(EgressVsockBridge {
-                cid: next_egress_cid(),
-                host_vsock_port: EGRESS_VSOCK_PORT,
-                guest_local_port: EGRESS_GUEST_LOCAL_PORT,
+                cid: next_vsock_cid(),
+                host_vsock_port: DEFAULT_EGRESS_VSOCK_PORT,
+                guest_local_port: DEFAULT_EGRESS_GUEST_LOCAL_PORT,
             });
         }
 
-        let mut limits = ResourceLimits::default_for_box(256);
+        let mut limits = ResourceLimits::default_for_box(DEFAULT_BOX_MEMORY_MIB);
         limits.strict =
             self.cgroup_strict || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
 
@@ -494,8 +483,8 @@ impl VmmWorkspaceExecutor {
             secrets_dir: injected_secrets.as_ref().map(|d| d.dir().to_path_buf()),
             vsock: None,
             egress_vsock: egress_bridge,
-            memory_mib: 256,
-            cpus: 1,
+            memory_mib: DEFAULT_BOX_MEMORY_MIB,
+            cpus: DEFAULT_BOX_CPUS,
             limits: Some(limits),
             runtime_dir: run_dir,
             command_override: req.command.clone(),
@@ -939,6 +928,7 @@ pub struct DaemonImageManager {
     pub extra_egress_targets: Vec<AllowedTarget>,
     pub extra_ca_pem: Option<Vec<u8>>,
     pub branch_quota_bytes: Option<u64>,
+    pub cgroup_strict: bool,
     #[cfg(feature = "test-hooks")]
     pub allow_private_ips_for_test: bool,
 }
@@ -961,6 +951,7 @@ impl DaemonImageManager {
             extra_egress_targets: Vec::new(),
             extra_ca_pem: None,
             branch_quota_bytes: None,
+            cgroup_strict: false,
             #[cfg(feature = "test-hooks")]
             allow_private_ips_for_test: false,
         }
@@ -1024,7 +1015,8 @@ impl DaemonImageManager {
             cloud_hypervisor_bin: self.assets.cloud_hypervisor_bin.clone(),
             virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
             memory_mib: 512,
-            cpus: 1,
+            cpus: DEFAULT_BOX_CPUS,
+            cgroup_strict: self.cgroup_strict,
         };
         let outcome = host
             .pull_cached_oci_via_microvm(

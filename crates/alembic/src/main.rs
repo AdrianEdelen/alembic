@@ -5,12 +5,8 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
-use alembic::{
-    CommitPolicy, RuntimeAssets, VmmEphemeralRunner, WorkspaceOutcome, format_diff_line,
-    run_gated_workspace, run_stage1_demo,
-};
+use alembic::{CommitPolicy, RuntimeAssets, WorkspaceOutcome, format_diff_line, run_stage1_demo};
 use alembic_gatekeeper::{SystemSpec, admit_workspace};
 use state_btrfs::{BtrfsDriver, DirCopyDriver, StateManager};
 
@@ -24,17 +20,13 @@ struct CliOpts {
     root: PathBuf,
     driver: String,
     policy: CommitPolicy,
-    spec: Option<String>,
-    command: Vec<String>,
 }
 
 fn parse_opts(args: &[String], default_policy: CommitPolicy) -> Result<CliOpts, String> {
     let mut opts = CliOpts {
         root: env_path("ALEMBIC_STATE_ROOT", "/var/lib/alembic"),
-        driver: env::var("ALEMBIC_STATE_DRIVER").unwrap_or_else(|_| "dir".into()),
+        driver: env::var("ALEMBIC_STATE_DRIVER").unwrap_or_else(|_| "auto".into()),
         policy: default_policy,
-        spec: None,
-        command: Vec::new(),
     };
     let mut i = 0;
     while i < args.len() {
@@ -47,10 +39,6 @@ fn parse_opts(args: &[String], default_policy: CommitPolicy) -> Result<CliOpts, 
                 opts.driver = args[i + 1].clone();
                 i += 2;
             }
-            "--spec" if i + 1 < args.len() => {
-                opts.spec = Some(args[i + 1].clone());
-                i += 2;
-            }
             "--commit" => {
                 opts.policy = CommitPolicy::Commit;
                 i += 1;
@@ -58,10 +46,6 @@ fn parse_opts(args: &[String], default_policy: CommitPolicy) -> Result<CliOpts, 
             "--discard" => {
                 opts.policy = CommitPolicy::Discard;
                 i += 1;
-            }
-            "--" => {
-                opts.command = args[i + 1..].to_vec();
-                break;
             }
             other => return Err(format!("unknown flag: {other}")),
         }
@@ -75,7 +59,6 @@ fn print_usage() {
          Usage:\n\
          \x20 alembic demo [--root <dir>] [--driver btrfs|dir] [--discard]\n\
          \x20 alembic check <spec.json>\n\
-         \x20 alembic run-workspace --spec <spec.json> [--root <dir>] [--driver btrfs|dir] [--commit|--discard] -- <cmd...>\n\
          \x20 alembic shell [--root <dir>] [--driver btrfs|dir]"
     );
 }
@@ -242,94 +225,6 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "run-workspace" => {
-            let opts = match parse_opts(rest, CommitPolicy::Discard) {
-                Ok(o) => o,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            let Some(sp) = opts.spec else {
-                eprintln!("--spec <file.json> is required");
-                return ExitCode::from(1);
-            };
-            let spec: SystemSpec = match fs::read_to_string(&sp)
-                .map_err(|e| format!("read {sp}: {e}"))
-                .and_then(|r| serde_json::from_str(&r).map_err(|e| format!("parse {sp}: {e}")))
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            let runner = VmmEphemeralRunner {
-                assets: RuntimeAssets::from_env(),
-                runtime_dir: opts.root.join("runtime-workspace"),
-                read_only_state: false,
-            };
-            let outcome = match opts.driver.as_str() {
-                "btrfs" => StateManager::open(&opts.root, BtrfsDriver)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut s| {
-                        run_gated_workspace(
-                            &mut s,
-                            &runner,
-                            &spec,
-                            &opts.command,
-                            opts.policy,
-                            Duration::from_secs(30),
-                        )
-                        .map_err(|e| e.to_string())
-                    }),
-                "dir" => StateManager::open(&opts.root, DirCopyDriver)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut s| {
-                        run_gated_workspace(
-                            &mut s,
-                            &runner,
-                            &spec,
-                            &opts.command,
-                            opts.policy,
-                            Duration::from_secs(30),
-                        )
-                        .map_err(|e| e.to_string())
-                    }),
-                other => Err(format!("unknown driver {other:?}")),
-            };
-            match outcome {
-                Ok(WorkspaceOutcome::Denied(d)) => {
-                    println!("DENY spec_hash={}", d.spec_hash);
-                    for r in d.reasons {
-                        println!("  - {r}");
-                    }
-                    ExitCode::from(2)
-                }
-                Ok(WorkspaceOutcome::Committed {
-                    new_snapshot, diff, ..
-                }) => {
-                    println!("COMMITTED {new_snapshot}");
-                    for d in diff {
-                        println!("{}", format_diff_line(&d));
-                    }
-                    ExitCode::SUCCESS
-                }
-                Ok(WorkspaceOutcome::Discarded {
-                    branch_id, diff, ..
-                }) => {
-                    println!("DISCARDED {branch_id}");
-                    for d in diff {
-                        println!("{}", format_diff_line(&d));
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
         "shell" => match parse_opts(rest, CommitPolicy::Commit)
             .and_then(|o| run_shell(&o.root, &o.driver))
         {

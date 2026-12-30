@@ -265,6 +265,7 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         oci_cache,
     );
     image_manager_inner.branch_quota_bytes = quota_bytes;
+    image_manager_inner.cgroup_strict = executor.cgroup_strict;
     image_manager_inner.extra_ca_pem = extra_ca_pem;
     let image_manager = Arc::new(image_manager_inner);
 

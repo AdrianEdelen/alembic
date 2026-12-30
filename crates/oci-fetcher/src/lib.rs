@@ -18,19 +18,18 @@ pub mod test_registry;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::thread;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use alembic_egress_proxy::{
-    AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer, normalize_domain_host,
-    serve_unix_listener_until,
+    AllowedTarget, DnsResolver, EgressPolicy, EgressProxyHandle, ProxyConfig, ProxyServer,
+    normalize_domain_host,
 };
 use alembic_gatekeeper::persist::{AtomicFileLock, atomic_write_json, lock_path_for};
 use alembic_gatekeeper::{
@@ -39,8 +38,9 @@ use alembic_gatekeeper::{
     validate_id,
 };
 use alembic_vmm::{
-    BoxConfig, EgressVsockBridge, EphemeralResult, ResourceLimits, StateMount, VmmError,
-    run_ephemeral,
+    BoxConfig, DEFAULT_BOX_CPUS, DEFAULT_BOX_MEMORY_MIB, DEFAULT_EGRESS_GUEST_LOCAL_PORT,
+    DEFAULT_EGRESS_VSOCK_PORT, EgressVsockBridge, EphemeralResult, ResourceLimits, RunDirGuard,
+    StateMount, VmmError, create_private_run_dir, next_vsock_cid, run_ephemeral_streaming,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -60,17 +60,23 @@ pub use tar::{
 #[cfg(any(test, feature = "test-hooks"))]
 pub use tar::{TarEntry, TarEntryKind, write_ustar_archive};
 
-const EGRESS_VSOCK_PORT: u32 = 3128;
-const EGRESS_GUEST_LOCAL_PORT: u16 = 3128;
 const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(180);
 const DEFAULT_FETCH_PROXY_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
-static RUNTIME_SEQ: AtomicU64 = AtomicU64::new(0);
-static FETCHER_VSOCK_CID: AtomicU32 = AtomicU32::new(200);
+static OCI_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn next_fetcher_cid() -> u32 {
-    let cid = FETCHER_VSOCK_CID.fetch_add(1, Ordering::Relaxed);
-    if cid < 3 { 200 } else { cid }
+fn next_oci_unique_id(prefix: &str, existing: &BTreeSet<String>) -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    loop {
+        let seq = OCI_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!("{prefix}-{ms:x}-{seq}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+    }
 }
 
 /// Computes lowercase 64-character hex SHA-256 digest of `bytes`.
@@ -430,6 +436,28 @@ pub trait FetcherBoxRunner {
             ))
         }
     }
+
+    /// Variant notifying `on_vmm_pid` once the child microVM PID is known.
+    #[allow(clippy::too_many_arguments)]
+    fn run_fetcher_box_with_pid_hook(
+        &self,
+        run_dir: &Path,
+        state_branch_dir: &Path,
+        egress_bridge: &EgressVsockBridge,
+        image_ref: &str,
+        extra_args: &[String],
+        timeout: Duration,
+        _on_vmm_pid: &dyn Fn(u32),
+    ) -> Result<EphemeralResult, OciError> {
+        self.run_fetcher_box_with_args(
+            run_dir,
+            state_branch_dir,
+            egress_bridge,
+            image_ref,
+            extra_args,
+            timeout,
+        )
+    }
 }
 
 /// Real Cloud Hypervisor + `virtiofsd` zero-NIC Fetcher Box runner.
@@ -443,6 +471,23 @@ pub struct VmmFetcherRunner {
     pub virtiofsd_bin: PathBuf,
     pub memory_mib: u32,
     pub cpus: u32,
+    pub cgroup_strict: bool,
+}
+
+impl Default for VmmFetcherRunner {
+    fn default() -> Self {
+        Self {
+            kernel: PathBuf::new(),
+            initramfs: None,
+            fetcher_rootfs: PathBuf::new(),
+            runtime_dir: PathBuf::new(),
+            cloud_hypervisor_bin: PathBuf::from("cloud-hypervisor"),
+            virtiofsd_bin: PathBuf::from("virtiofsd"),
+            memory_mib: DEFAULT_BOX_MEMORY_MIB,
+            cpus: DEFAULT_BOX_CPUS,
+            cgroup_strict: false,
+        }
+    }
 }
 
 impl VmmFetcherRunner {
@@ -464,13 +509,14 @@ impl FetcherBoxRunner for VmmFetcherRunner {
         image_ref: &str,
         timeout: Duration,
     ) -> Result<EphemeralResult, OciError> {
-        self.run_fetcher_box_with_args(
+        self.run_fetcher_box_with_pid_hook(
             run_dir,
             state_branch_dir,
             egress_bridge,
             image_ref,
             &[],
             timeout,
+            &|_| {},
         )
     }
 
@@ -483,8 +529,30 @@ impl FetcherBoxRunner for VmmFetcherRunner {
         extra_args: &[String],
         timeout: Duration,
     ) -> Result<EphemeralResult, OciError> {
+        self.run_fetcher_box_with_pid_hook(
+            run_dir,
+            state_branch_dir,
+            egress_bridge,
+            image_ref,
+            extra_args,
+            timeout,
+            &|_| {},
+        )
+    }
+
+    fn run_fetcher_box_with_pid_hook(
+        &self,
+        run_dir: &Path,
+        state_branch_dir: &Path,
+        egress_bridge: &EgressVsockBridge,
+        image_ref: &str,
+        extra_args: &[String],
+        timeout: Duration,
+        on_vmm_pid: &dyn Fn(u32),
+    ) -> Result<EphemeralResult, OciError> {
         let mut limits = ResourceLimits::default_for_box(self.memory_mib);
-        limits.strict = std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
+        limits.strict =
+            self.cgroup_strict || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
         let mut command_override = vec![
             "/bin/alembic-oci-fetch".to_string(),
             "--image".to_string(),
@@ -512,7 +580,7 @@ impl FetcherBoxRunner for VmmFetcherRunner {
             cloud_hypervisor_bin: self.cloud_hypervisor_bin.clone(),
             virtiofsd_bin: self.virtiofsd_bin.clone(),
         };
-        Ok(run_ephemeral(&cfg, timeout)?)
+        Ok(run_ephemeral_streaming(&cfg, timeout, on_vmm_pid, |_| {})?)
     }
 }
 
@@ -612,134 +680,32 @@ impl FetcherBoxHost {
             })?;
         let base_head = vol.head.clone();
 
-        // 2. Prepare run dir and start host egress-proxy allowlisting ONLY the registry host:port.
-        let run_dir = runner.prepare_run_dir()?;
-        let _run_dir_guard = RunDirGuard(run_dir.clone());
-
-        #[cfg(any(test, feature = "test-hooks"))]
-        let proxy_cfg = {
-            let mut cfg = ProxyConfig::new(egress_policy);
-            cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
-            cfg.io_timeout = DEFAULT_FETCH_PROXY_IO_TIMEOUT;
-            cfg.extra_ca_pem = self.extra_ca_pem.clone();
-            cfg.allow_private_ips_for_test = self.allow_private_ips_for_test;
-            cfg
-        };
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let proxy_cfg = {
-            let mut cfg = ProxyConfig::new(egress_policy);
-            cfg.max_resp_bytes = DEFAULT_MAX_BYTES;
-            cfg.io_timeout = DEFAULT_FETCH_PROXY_IO_TIMEOUT;
-            cfg.extra_ca_pem = self.extra_ca_pem.clone();
-            cfg
-        };
-
-        let proxy = Arc::new(match &self.dns_resolver {
-            Some(resolver) => ProxyServer::new(proxy_cfg, Arc::clone(resolver)),
-            None => ProxyServer::with_system_dns(proxy_cfg),
-        });
-
-        let egress_sock = run_dir.join(format!("vsock.sock_{EGRESS_VSOCK_PORT}"));
-        let _ = fs::remove_file(&egress_sock);
-        let listener = UnixListener::bind(&egress_sock)?;
-        fs::set_permissions(&egress_sock, Permissions::from_mode(0o600))?;
-        let mut egress_proxy_handle = Some(EgressProxyHandle::spawn(listener, proxy));
-
-        let egress_bridge = EgressVsockBridge {
-            cid: next_fetcher_cid(),
-            host_vsock_port: EGRESS_VSOCK_PORT,
-            guest_local_port: EGRESS_GUEST_LOCAL_PORT,
-        };
-
-        // 3. Branch Public cache volume in StateManager, mark tainted, attach branch, and launch zero-NIC VM.
-        let branch_dir = state.branch_rw_with_intent(
+        // 2-4. Run isolated Fetcher Box using shared branch/proxy/cleanup helper.
+        self.run_fetcher_branch(
+            state,
+            runner,
             cache_volume,
             &base_head,
             branch_id,
             BranchIntent::Commit,
-        )?;
-        // Network-fetched bytes are always untrusted; persist taint before VM launch and commit.
-        if let Err(err) = state.set_branch_tainted(branch_id, true) {
-            drop(egress_proxy_handle.take());
-            let _ = state.discard_branch(branch_id);
-            return Err(err.into());
-        }
-        if let Err(err) = state.attach_branch(branch_id, std::process::id()) {
-            drop(egress_proxy_handle.take());
-            let _ = state.discard_branch(branch_id);
-            return Err(err.into());
-        }
-
-        let exec_res = (|| -> Result<FetchedOciSnapshot, OciError> {
-            let vm_res = runner.run_fetcher_box(
-                &run_dir,
-                &branch_dir,
-                &egress_bridge,
-                &image_ref.raw,
-                self.timeout,
-            );
-
-            // Shut down host egress-proxy immediately after VM exits and before inspecting state.
-            drop(egress_proxy_handle.take());
-
-            // 4. Always detach branch after VM exit before checking or committing.
-            let detach_res = state.detach_branch(branch_id);
-            let vm_out = vm_res?;
-            detach_res?;
-
-            if vm_out.exit_code != 0 {
-                return Err(OciError::FetcherBoxFailed {
-                    exit_code: vm_out.exit_code,
+            &egress_policy,
+            &image_ref.raw,
+            &[],
+            false,
+            |state, branch_dir, vm_out| {
+                let (meta, _) = validate_fetcher_rootfs_output(branch_dir)?;
+                let snapshot_id = state.commit_branch(cache_volume, branch_id)?;
+                let snapshot_dir = state.snapshot_path(&snapshot_id);
+                let rootfs_dir = snapshot_dir.join("rootfs");
+                Ok(FetchedOciSnapshot {
+                    snapshot_id,
+                    snapshot_dir,
+                    rootfs_dir,
+                    meta,
                     serial_log: vm_out.serial_log,
-                });
-            }
-
-            // Explicit host-side hostile entry scan before commit (defense-in-depth with seal_ro).
-            let hostile = find_hostile_entries(&branch_dir)?;
-            if !hostile.is_empty() {
-                return Err(OciError::HostileEntries(hostile));
-            }
-
-            let rootfs_candidate = branch_dir.join("rootfs");
-            let rootfs_meta = fs::symlink_metadata(&rootfs_candidate).map_err(|e| {
-                OciError::InvalidConfig(format!(
-                    "Fetcher Box did not produce expected rootfs directory: {e}"
-                ))
-            })?;
-            if rootfs_meta.file_type().is_symlink() || !rootfs_meta.file_type().is_dir() {
-                return Err(OciError::InvalidConfig(
-                    "Fetcher Box rootfs output is not a real directory".to_string(),
-                ));
-            }
-
-            let meta_bytes =
-                read_file_no_follow(&branch_dir, Path::new("oci-meta.json")).map_err(|e| {
-                    OciError::InvalidConfig(format!(
-                        "Fetcher Box did not produce readable oci-meta.json: {e}"
-                    ))
-                })?;
-            let meta: OciImageMeta = serde_json::from_slice(&meta_bytes)?;
-
-            // CAS-commit unpacked OCI rootfs into an immutable RO snapshot.
-            let snapshot_id = state.commit_branch(cache_volume, branch_id)?;
-            let snapshot_dir = state.snapshot_path(&snapshot_id);
-            let rootfs_dir = snapshot_dir.join("rootfs");
-
-            Ok(FetchedOciSnapshot {
-                snapshot_id,
-                snapshot_dir,
-                rootfs_dir,
-                meta,
-                serial_log: vm_out.serial_log,
-            })
-        })();
-
-        drop(egress_proxy_handle);
-        if exec_res.is_err() {
-            let _ = state.detach_branch(branch_id);
-            let _ = state.discard_branch(branch_id);
-        }
-        exec_res
+                })
+            },
+        )
     }
 
     /// Pulls an OCI image using content-addressed RO layer chain caching backed by
@@ -775,7 +741,9 @@ impl FetcherBoxHost {
             .clone();
 
         // 1. Resolve manifest & config inside a throwaway Discard Fetcher Box (no layer downloads).
-        let resolve_branch = format!("oci-res-{}", next_fetcher_cid());
+        let live_branches: BTreeSet<String> =
+            status.branches.iter().map(|b| b.id.clone()).collect();
+        let resolve_branch = next_oci_unique_id("oci-res", &live_branches);
         let workspace_req = build_fetcher_workspace_req(&resolve_branch, cache_volume, policy_id);
         let active_leases = collect_live_leases(host_policy, &status);
         let spec =
@@ -791,7 +759,7 @@ impl FetcherBoxHost {
             &self.extra_egress_targets,
         )?;
 
-        let meta_bytes = self.run_fetcher_step(
+        let meta_bytes = self.run_fetcher_branch(
             state,
             runner,
             cache_volume,
@@ -801,7 +769,14 @@ impl FetcherBoxHost {
             &egress_policy,
             &image_ref.raw,
             &["--resolve-only".to_string()],
-            "resolved-manifest.json",
+            true,
+            |_state, branch_dir, _vm_out| {
+                read_file_no_follow(branch_dir, Path::new("resolved-manifest.json")).map_err(|e| {
+                    OciError::InvalidConfig(format!(
+                        "Fetcher Box missing readable resolved-manifest.json: {e}"
+                    ))
+                })
+            },
         )?;
         let meta: OciImageMeta = serde_json::from_slice(&meta_bytes)?;
         let chain_ids = compute_chain_ids(&meta.layer_digests);
@@ -873,7 +848,7 @@ impl FetcherBoxHost {
             _ if total > 1 => {
                 let c0 = &chain_ids[0];
                 let snap0_id = format!("oci-chain-{}", &c0[..16]);
-                let b0 = format!("oci-l0-{}", next_fetcher_cid());
+                let b0 = next_oci_unique_id("oci-l0", &live_branches);
                 let extra0 = vec![
                     "--layer-start".to_string(),
                     "0".to_string(),
@@ -890,6 +865,7 @@ impl FetcherBoxHost {
                     &egress_policy,
                     &image_ref.raw,
                     &extra0,
+                    false,
                 )?;
                 let _ = snap0_dir;
                 cache.update(|idx| {
@@ -902,11 +878,13 @@ impl FetcherBoxHost {
         };
 
         let final_chain = &chain_ids[total - 1];
-        let mut final_snap_id = format!("oci-chain-{}", &final_chain[..16]);
-        if live_snaps.contains(&final_snap_id) {
-            final_snap_id = format!("oci-chain-{}-{}", &final_chain[..16], next_fetcher_cid());
-        }
-        let bf = format!("oci-lf-{}", next_fetcher_cid());
+        let base_final_snap = format!("oci-chain-{}", &final_chain[..16]);
+        let final_snap_id = if live_snaps.contains(&base_final_snap) {
+            next_oci_unique_id(&base_final_snap, &live_snaps)
+        } else {
+            base_final_snap
+        };
+        let bf = next_oci_unique_id("oci-lf", &live_branches);
         let extra_final = vec![
             "--layer-start".to_string(),
             start_layer.to_string(),
@@ -923,6 +901,7 @@ impl FetcherBoxHost {
             &egress_policy,
             &image_ref.raw,
             &extra_final,
+            true,
         )?;
         let rootfs_dir = final_snap_dir.join("rootfs");
         let image = CachedOciImage {
@@ -946,73 +925,6 @@ impl FetcherBoxHost {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_fetcher_step<D: CoWDriver, R: FetcherBoxRunner>(
-        &self,
-        state: &mut StateManager<D>,
-        runner: &R,
-        cache_volume: &str,
-        base_snap: &str,
-        branch_id: &str,
-        intent: BranchIntent,
-        egress_policy: &EgressPolicy,
-        image_ref: &str,
-        extra_args: &[String],
-        read_rel_file: &str,
-    ) -> Result<Vec<u8>, OciError> {
-        let run_dir = runner.prepare_run_dir()?;
-        let _run_dir_guard = RunDirGuard(run_dir.clone());
-        let mut egress_proxy_handle = Some(self.spawn_proxy(&run_dir, egress_policy)?);
-        let egress_bridge = EgressVsockBridge {
-            cid: next_fetcher_cid(),
-            host_vsock_port: EGRESS_VSOCK_PORT,
-            guest_local_port: EGRESS_GUEST_LOCAL_PORT,
-        };
-
-        let branch_dir = state.branch_rw_with_intent(cache_volume, base_snap, branch_id, intent)?;
-        if let Err(err) = state.set_branch_tainted(branch_id, true) {
-            drop(egress_proxy_handle.take());
-            let _ = state.discard_branch(branch_id);
-            return Err(err.into());
-        }
-        if let Err(err) = state.attach_branch(branch_id, std::process::id()) {
-            drop(egress_proxy_handle.take());
-            let _ = state.discard_branch(branch_id);
-            return Err(err.into());
-        }
-
-        let res = (|| -> Result<Vec<u8>, OciError> {
-            let vm_res = runner.run_fetcher_box_with_args(
-                &run_dir,
-                &branch_dir,
-                &egress_bridge,
-                image_ref,
-                extra_args,
-                self.timeout,
-            );
-            drop(egress_proxy_handle.take());
-            let detach_res = state.detach_branch(branch_id);
-            let vm_out = vm_res?;
-            detach_res?;
-            if vm_out.exit_code != 0 {
-                return Err(OciError::FetcherBoxFailed {
-                    exit_code: vm_out.exit_code,
-                    serial_log: vm_out.serial_log,
-                });
-            }
-            read_file_no_follow(&branch_dir, Path::new(read_rel_file)).map_err(|e| {
-                OciError::InvalidConfig(format!(
-                    "Fetcher Box missing readable {read_rel_file}: {e}"
-                ))
-            })
-        })();
-
-        drop(egress_proxy_handle);
-        let _ = state.detach_branch(branch_id);
-        let _ = state.discard_branch(branch_id);
-        res
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn run_and_seal_retained<D: CoWDriver, R: FetcherBoxRunner>(
         &self,
         state: &mut StateManager<D>,
@@ -1024,22 +936,63 @@ impl FetcherBoxHost {
         egress_policy: &EgressPolicy,
         image_ref: &str,
         extra_args: &[String],
+        require_oci_meta: bool,
     ) -> Result<PathBuf, OciError> {
-        let run_dir = runner.prepare_run_dir()?;
-        let _run_dir_guard = RunDirGuard(run_dir.clone());
-        let mut egress_proxy_handle = Some(self.spawn_proxy(&run_dir, egress_policy)?);
-        let egress_bridge = EgressVsockBridge {
-            cid: next_fetcher_cid(),
-            host_vsock_port: EGRESS_VSOCK_PORT,
-            guest_local_port: EGRESS_GUEST_LOCAL_PORT,
-        };
-
-        let branch_dir = state.branch_rw_with_intent(
+        self.run_fetcher_branch(
+            state,
+            runner,
             cache_volume,
             base_snap,
             branch_id,
             BranchIntent::Commit,
-        )?;
+            egress_policy,
+            image_ref,
+            extra_args,
+            false,
+            |state, branch_dir, _vm_out| {
+                if require_oci_meta {
+                    let _ = validate_fetcher_rootfs_output(branch_dir)?;
+                } else {
+                    let hostile = find_hostile_entries(branch_dir)?;
+                    if !hostile.is_empty() {
+                        return Err(OciError::HostileEntries(hostile));
+                    }
+                    validate_fetcher_rootfs_dir(branch_dir)?;
+                }
+                Ok(state.seal_branch_retained(branch_id, snap_id)?)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fetcher_branch<D: CoWDriver, R: FetcherBoxRunner, T, F>(
+        &self,
+        state: &mut StateManager<D>,
+        runner: &R,
+        cache_volume: &str,
+        base_snap: &str,
+        branch_id: &str,
+        intent: BranchIntent,
+        egress_policy: &EgressPolicy,
+        image_ref: &str,
+        extra_args: &[String],
+        always_discard: bool,
+        on_success: F,
+    ) -> Result<T, OciError>
+    where
+        F: FnOnce(&mut StateManager<D>, &Path, EphemeralResult) -> Result<T, OciError>,
+    {
+        let run_dir = runner.prepare_run_dir()?;
+        let _run_dir_guard = RunDirGuard(run_dir.clone());
+        let mut egress_proxy_handle = Some(self.spawn_proxy(&run_dir, egress_policy)?);
+        let egress_bridge = EgressVsockBridge {
+            cid: next_vsock_cid(),
+            host_vsock_port: DEFAULT_EGRESS_VSOCK_PORT,
+            guest_local_port: DEFAULT_EGRESS_GUEST_LOCAL_PORT,
+        };
+
+        let branch_dir = state.branch_rw_with_intent(cache_volume, base_snap, branch_id, intent)?;
+        // Network-fetched bytes are always untrusted; persist taint before VM launch.
         if let Err(err) = state.set_branch_tainted(branch_id, true) {
             drop(egress_proxy_handle.take());
             let _ = state.discard_branch(branch_id);
@@ -1051,15 +1004,20 @@ impl FetcherBoxHost {
             return Err(err.into());
         }
 
-        let res = (|| -> Result<PathBuf, OciError> {
-            let vm_res = runner.run_fetcher_box_with_args(
+        let res = (|| -> Result<T, OciError> {
+            let pid_state = std::cell::RefCell::new(&mut *state);
+            let vm_res = runner.run_fetcher_box_with_pid_hook(
                 &run_dir,
                 &branch_dir,
                 &egress_bridge,
                 image_ref,
                 extra_args,
                 self.timeout,
+                &|vmm_pid| {
+                    let _ = pid_state.borrow_mut().attach_branch(branch_id, vmm_pid);
+                },
             );
+            drop(pid_state);
             drop(egress_proxy_handle.take());
             let detach_res = state.detach_branch(branch_id);
             let vm_out = vm_res?;
@@ -1070,15 +1028,11 @@ impl FetcherBoxHost {
                     serial_log: vm_out.serial_log,
                 });
             }
-            let hostile = find_hostile_entries(&branch_dir)?;
-            if !hostile.is_empty() {
-                return Err(OciError::HostileEntries(hostile));
-            }
-            Ok(state.seal_branch_retained(branch_id, snap_id)?)
+            on_success(state, &branch_dir, vm_out)
         })();
 
         drop(egress_proxy_handle);
-        if res.is_err() {
+        if always_discard || res.is_err() {
             let _ = state.detach_branch(branch_id);
             let _ = state.discard_branch(branch_id);
         }
@@ -1109,15 +1063,48 @@ impl FetcherBoxHost {
         };
 
         let proxy = Arc::new(match &self.dns_resolver {
-            Some(resolver) => ProxyServer::new(proxy_cfg, Arc::clone(resolver)),
-            None => ProxyServer::with_system_dns(proxy_cfg),
+            Some(resolver) => ProxyServer::try_new(proxy_cfg, Arc::clone(resolver))?,
+            None => ProxyServer::try_new(
+                proxy_cfg,
+                Arc::new(alembic_egress_proxy::SystemDnsResolver),
+            )?,
         });
-        let egress_sock = run_dir.join(format!("vsock.sock_{EGRESS_VSOCK_PORT}"));
+        let egress_sock = run_dir.join(format!("vsock.sock_{DEFAULT_EGRESS_VSOCK_PORT}"));
         let _ = fs::remove_file(&egress_sock);
         let listener = UnixListener::bind(&egress_sock)?;
         fs::set_permissions(&egress_sock, Permissions::from_mode(0o600))?;
         Ok(EgressProxyHandle::spawn(listener, proxy))
     }
+}
+
+fn validate_fetcher_rootfs_dir(branch_dir: &Path) -> Result<(), OciError> {
+    let rootfs_candidate = branch_dir.join("rootfs");
+    let rootfs_meta = fs::symlink_metadata(&rootfs_candidate).map_err(|e| {
+        OciError::InvalidConfig(format!(
+            "Fetcher Box did not produce expected rootfs directory: {e}"
+        ))
+    })?;
+    if rootfs_meta.file_type().is_symlink() || !rootfs_meta.file_type().is_dir() {
+        return Err(OciError::InvalidConfig(
+            "Fetcher Box rootfs output is not a real directory".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_fetcher_rootfs_output(branch_dir: &Path) -> Result<(OciImageMeta, ()), OciError> {
+    let hostile = find_hostile_entries(branch_dir)?;
+    if !hostile.is_empty() {
+        return Err(OciError::HostileEntries(hostile));
+    }
+    validate_fetcher_rootfs_dir(branch_dir)?;
+    let meta_bytes = read_file_no_follow(branch_dir, Path::new("oci-meta.json")).map_err(|e| {
+        OciError::InvalidConfig(format!(
+            "Fetcher Box did not produce readable oci-meta.json: {e}"
+        ))
+    })?;
+    let meta: OciImageMeta = serde_json::from_slice(&meta_bytes)?;
+    Ok((meta, ()))
 }
 
 /// Top-level convenience wrapper delegating to [`FetcherBoxHost::fetch_oci_via_microvm`].
@@ -1144,14 +1131,10 @@ pub fn fetch_oci_via_microvm<D: CoWDriver, R: FetcherBoxRunner>(
 }
 
 pub fn allocate_private_run_dir(base_dir: &Path, prefix: &str) -> Result<PathBuf, OciError> {
-    let seq = RUNTIME_SEQ.fetch_add(1, Ordering::Relaxed);
-    let run_dir = base_dir.join(format!("{prefix}-{}-{seq}", std::process::id()));
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&run_dir)?;
-    fs::set_permissions(&run_dir, Permissions::from_mode(0o700))?;
-    Ok(run_dir)
+    let guard = create_private_run_dir(base_dir, prefix)?;
+    let path = guard.path().to_path_buf();
+    std::mem::forget(guard);
+    Ok(path)
 }
 
 fn current_epoch_s() -> u64 {
@@ -1255,40 +1238,4 @@ fn collect_live_leases(
         }
     }
     leases
-}
-
-struct RunDirGuard(PathBuf);
-
-impl Drop for RunDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct EgressProxyHandle {
-    shutdown: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl EgressProxyHandle {
-    fn spawn(listener: UnixListener, proxy: Arc<ProxyServer>) -> Self {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&shutdown);
-        let handle = thread::spawn(move || {
-            let _ = serve_unix_listener_until(listener, proxy, flag);
-        });
-        Self {
-            shutdown,
-            thread: Some(handle),
-        }
-    }
-}
-
-impl Drop for EgressProxyHandle {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
 }

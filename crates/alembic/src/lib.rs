@@ -7,28 +7,25 @@ pub mod demo;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, DirBuilder, Permissions};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alembic_egress_proxy::{
-    DnsResolver, EgressPolicy, ProxyConfig, ProxyServer, serve_unix_listener_until,
-};
+use alembic_egress_proxy::{DnsResolver, EgressPolicy, EgressProxyHandle, ProxyConfig, ProxyServer};
 use alembic_gatekeeper::{
-    ActiveLease, AdmissionDecision, EgressClass, LeaseKind, MountIntent, SystemSpec,
+    ActiveLease, AdmissionDecision, EgressClass, Integrity, LeaseKind, MountIntent, SystemSpec,
     VolumeMode as GateVolumeMode, admit_workspace_with_keys,
 };
 use alembic_secret_broker::{
-    InjectedSecretDir, SecretVault, is_ram_backed_mount, sweep_stale_ram_dirs,
+    InjectedSecretDir, RAM_DIR_PREFIX, SecretVault, is_ram_backed_mount, sweep_stale_ram_dirs,
 };
 use alembic_vmm::{
-    BoxConfig, EgressVsockBridge, EphemeralResult, ResourceLimits, StateMount, VmmError,
-    run_ephemeral,
+    BoxConfig, DEFAULT_BOX_CPUS, DEFAULT_BOX_MEMORY_MIB, DEFAULT_EGRESS_GUEST_LOCAL_PORT,
+    DEFAULT_EGRESS_VSOCK_PORT, EgressVsockBridge, EphemeralResult, ResourceLimits, RunDirGuard,
+    StateMount, VmmError, create_private_run_dir, next_vsock_cid, run_ephemeral_streaming,
 };
 use state_btrfs::{
     BranchIntent, CoWDriver, DiffEntry, DiffKind, Lease, StateError, StateManager,
@@ -36,17 +33,6 @@ use state_btrfs::{
 };
 
 pub use demo::{DemoReport, run_stage1_demo, wait_for_vsock_http};
-
-pub(crate) const EGRESS_VSOCK_PORT: u32 = 3128;
-pub(crate) const EGRESS_GUEST_LOCAL_PORT: u16 = 3128;
-
-static RUNTIME_SEQ: AtomicU64 = AtomicU64::new(0);
-static EGRESS_VSOCK_CID: AtomicU32 = AtomicU32::new(100);
-
-pub(crate) fn next_egress_cid() -> u32 {
-    let cid = EGRESS_VSOCK_CID.fetch_add(1, Ordering::Relaxed);
-    if cid < 3 { 100 } else { cid }
-}
 
 #[derive(Debug)]
 pub enum AlembicError {
@@ -242,42 +228,6 @@ impl RuntimeAssets {
     }
 }
 
-pub(crate) struct RunDirGuard(pub(crate) PathBuf);
-
-impl Drop for RunDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-pub(crate) struct EgressProxyHandle {
-    shutdown: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl EgressProxyHandle {
-    pub(crate) fn spawn(listener: UnixListener, proxy: Arc<ProxyServer>) -> Self {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&shutdown);
-        let handle = thread::spawn(move || {
-            let _ = serve_unix_listener_until(listener, proxy, flag);
-        });
-        Self {
-            shutdown,
-            thread: Some(handle),
-        }
-    }
-}
-
-impl Drop for EgressProxyHandle {
-    fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
 /// Narrow execution hook so unit tests can verify Gatekeeper-before-launch invariants without KVM.
 pub trait EphemeralRunner {
     fn run(
@@ -323,6 +273,27 @@ pub trait EphemeralRunner {
         let _ = run_dir;
         self.run_with_caps(state_dir, secrets_dir, egress_vsock, command, timeout)
     }
+    /// Variant that notifies `on_vmm_pid` once the child microVM PID is known.
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_caps_in_dir_pid_hook(
+        &self,
+        run_dir: Option<&Path>,
+        state_dir: &Path,
+        secrets_dir: Option<&Path>,
+        egress_vsock: Option<&EgressVsockBridge>,
+        command: &[String],
+        timeout: Duration,
+        _on_vmm_pid: &dyn Fn(u32),
+    ) -> Result<EphemeralResult> {
+        self.run_with_caps_in_dir(
+            run_dir,
+            state_dir,
+            secrets_dir,
+            egress_vsock,
+            command,
+            timeout,
+        )
+    }
 }
 
 /// Real Cloud Hypervisor + virtiofsd runner (zero virtual NICs) with per-run unique runtime dirs.
@@ -335,18 +306,13 @@ pub struct VmmEphemeralRunner {
 impl VmmEphemeralRunner {
     /// Allocates a unique `0o700` per-run directory under `self.runtime_dir`.
     pub fn allocate_run_dir(&self) -> Result<PathBuf> {
-        let seq = RUNTIME_SEQ.fetch_add(1, Ordering::Relaxed);
-        let run_dir = self
-            .runtime_dir
-            .join(format!("run-{}-{seq}", std::process::id()));
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&run_dir)?;
-        fs::set_permissions(&run_dir, Permissions::from_mode(0o700))?;
-        Ok(run_dir)
+        let guard = create_private_run_dir(&self.runtime_dir, "run")?;
+        let path = guard.path().to_path_buf();
+        std::mem::forget(guard);
+        Ok(path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_in_dir(
         &self,
         run_dir: &Path,
@@ -355,8 +321,9 @@ impl VmmEphemeralRunner {
         egress_vsock: Option<&EgressVsockBridge>,
         command: &[String],
         timeout: Duration,
+        on_vmm_pid: &dyn Fn(u32),
     ) -> Result<EphemeralResult> {
-        let mut limits = ResourceLimits::default_for_box(256);
+        let mut limits = ResourceLimits::default_for_box(DEFAULT_BOX_MEMORY_MIB);
         limits.strict = std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
         let cfg = BoxConfig {
             kernel: self.assets.kernel.clone(),
@@ -369,15 +336,15 @@ impl VmmEphemeralRunner {
             secrets_dir: secrets_dir.map(Path::to_path_buf),
             vsock: None,
             egress_vsock: egress_vsock.cloned(),
-            memory_mib: 256,
-            cpus: 1,
+            memory_mib: DEFAULT_BOX_MEMORY_MIB,
+            cpus: DEFAULT_BOX_CPUS,
             limits: Some(limits),
             runtime_dir: run_dir.to_path_buf(),
             command_override: command.to_vec(),
             cloud_hypervisor_bin: self.assets.cloud_hypervisor_bin.clone(),
             virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
         };
-        Ok(run_ephemeral(&cfg, timeout)?)
+        Ok(run_ephemeral_streaming(&cfg, timeout, on_vmm_pid, |_| {})?)
     }
 }
 
@@ -415,10 +382,37 @@ impl EphemeralRunner for VmmEphemeralRunner {
         command: &[String],
         timeout: Duration,
     ) -> Result<EphemeralResult> {
+        self.run_with_caps_in_dir_pid_hook(
+            run_dir,
+            state_dir,
+            secrets_dir,
+            egress_vsock,
+            command,
+            timeout,
+            &|_| {},
+        )
+    }
+
+    fn run_with_caps_in_dir_pid_hook(
+        &self,
+        run_dir: Option<&Path>,
+        state_dir: &Path,
+        secrets_dir: Option<&Path>,
+        egress_vsock: Option<&EgressVsockBridge>,
+        command: &[String],
+        timeout: Duration,
+        on_vmm_pid: &dyn Fn(u32),
+    ) -> Result<EphemeralResult> {
         match run_dir {
-            Some(dir) => {
-                self.run_in_dir(dir, state_dir, secrets_dir, egress_vsock, command, timeout)
-            }
+            Some(dir) => self.run_in_dir(
+                dir,
+                state_dir,
+                secrets_dir,
+                egress_vsock,
+                command,
+                timeout,
+                on_vmm_pid,
+            ),
             None => {
                 let owned = self.allocate_run_dir()?;
                 let _guard = RunDirGuard(owned.clone());
@@ -429,6 +423,7 @@ impl EphemeralRunner for VmmEphemeralRunner {
                     egress_vsock,
                     command,
                     timeout,
+                    on_vmm_pid,
                 )
             }
         }
@@ -703,9 +698,10 @@ pub fn run_gated_workspace_with_runtime<D: CoWDriver, R: EphemeralRunner>(
                     ram_root.display()
                 )));
             }
-            let _ = sweep_stale_ram_dirs(ram_root, "alembic-sec-");
-            let seq = RUNTIME_SEQ.fetch_add(1, Ordering::Relaxed);
-            let ram_dir = ram_root.join(format!("alembic-sec-{}-{seq}", std::process::id()));
+            let _ = sweep_stale_ram_dirs(ram_root, RAM_DIR_PREFIX);
+            let ram_guard = create_private_run_dir(ram_root, "alembic-sec")?;
+            let ram_dir = ram_guard.path().to_path_buf();
+            drop(ram_guard);
             let injected = vault
                 .inject_many_into_ram_dir(
                     &ram_dir,
@@ -727,6 +723,13 @@ pub fn run_gated_workspace_with_runtime<D: CoWDriver, R: EphemeralRunner>(
     }
     let branch_dir =
         state.branch_rw_with_intent(&mount.volume_id, &base_head, &branch_id, intent)?;
+    if checked_spec.workspace.integrity == Integrity::Untrusted
+        && let Err(err) = state.set_branch_tainted(&branch_id, true)
+    {
+        drop(injected_secrets);
+        let _ = state.discard_branch(&branch_id);
+        return Err(err.into());
+    }
     if let Err(err) = state.attach_branch(&branch_id, std::process::id()) {
         drop(injected_secrets);
         let _ = state.discard_branch(&branch_id);
@@ -745,12 +748,10 @@ pub fn run_gated_workspace_with_runtime<D: CoWDriver, R: EphemeralRunner>(
             let run_dir = match runner.prepare_run_dir()? {
                 Some(dir) => dir,
                 None => {
-                    let seq = RUNTIME_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let dir = std::env::temp_dir()
-                        .join(format!("alembic-egress-run-{}-{seq}", std::process::id()));
-                    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-                    fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
-                    dir
+                    let g = create_private_run_dir(&std::env::temp_dir(), "alembic-egress-run")?;
+                    let p = g.path().to_path_buf();
+                    std::mem::forget(g);
+                    p
                 }
             };
             run_dir_guard = Some(RunDirGuard(run_dir.clone()));
@@ -765,32 +766,40 @@ pub fn run_gated_workspace_with_runtime<D: CoWDriver, R: EphemeralRunner>(
             let mut proxy_cfg = ProxyConfig::new(egress_pol.clone());
             proxy_cfg.extra_ca_pem = runtime.extra_ca_pem.clone();
             let proxy = Arc::new(match &runtime.dns_resolver {
-                Some(resolver) => ProxyServer::new(proxy_cfg, Arc::clone(resolver)),
-                None => ProxyServer::with_system_dns(proxy_cfg),
+                Some(resolver) => ProxyServer::try_new(proxy_cfg, Arc::clone(resolver))?,
+                None => ProxyServer::try_new(
+                    proxy_cfg,
+                    Arc::new(alembic_egress_proxy::SystemDnsResolver),
+                )?,
             });
 
-            let egress_sock = run_dir.join(format!("vsock.sock_{EGRESS_VSOCK_PORT}"));
+            let egress_sock = run_dir.join(format!("vsock.sock_{DEFAULT_EGRESS_VSOCK_PORT}"));
             let _ = fs::remove_file(&egress_sock);
             let listener = UnixListener::bind(&egress_sock)?;
             fs::set_permissions(&egress_sock, Permissions::from_mode(0o600))?;
             egress_proxy_handle = Some(EgressProxyHandle::spawn(listener, proxy));
 
             egress_bridge = Some(EgressVsockBridge {
-                cid: next_egress_cid(),
-                host_vsock_port: EGRESS_VSOCK_PORT,
-                guest_local_port: EGRESS_GUEST_LOCAL_PORT,
+                cid: next_vsock_cid(),
+                host_vsock_port: DEFAULT_EGRESS_VSOCK_PORT,
+                guest_local_port: DEFAULT_EGRESS_GUEST_LOCAL_PORT,
             });
             preallocated_run_dir = Some(run_dir);
         }
 
-        let run_res = runner.run_with_caps_in_dir(
+        let pid_state = std::cell::RefCell::new(&mut *state);
+        let run_res = runner.run_with_caps_in_dir_pid_hook(
             preallocated_run_dir.as_deref(),
             &branch_dir,
             injected_secrets.as_ref().map(InjectedSecretDir::dir),
             egress_bridge.as_ref(),
             command,
             timeout,
+            &|vmm_pid| {
+                let _ = pid_state.borrow_mut().attach_branch(&branch_id, vmm_pid);
+            },
         );
+        drop(pid_state);
 
         // Wipe RAM secrets, shut down egress proxy thread/FD, and remove run dir once VM exits.
         drop(injected_secrets.take());
@@ -853,7 +862,12 @@ mod tests {
         WorkspaceReq,
     };
     use state_btrfs::{DirCopyDriver, VolumeMode as StateVolumeMode};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::fs::DirBuilder;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::thread;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct CountingRunner {
         calls: AtomicUsize,
@@ -1280,7 +1294,7 @@ mod tests {
         let test_shm = shm_base.join(format!(
             "alembic-test-shm-fc-{}-{}",
             std::process::id(),
-            RUNTIME_SEQ.fetch_add(1, Ordering::Relaxed)
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&test_shm).unwrap();
         let _shm_guard = RunDirGuard(test_shm.clone());
@@ -1396,7 +1410,7 @@ mod tests {
             }
 
             fn prepare_run_dir(&self) -> Result<Option<PathBuf>> {
-                let seq = RUNTIME_SEQ.fetch_add(1, Ordering::Relaxed);
+                let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
                 let dir = self.base_run_dir.join(format!("cap-run-{seq}"));
                 DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
                 Ok(Some(dir))
@@ -1495,7 +1509,7 @@ mod tests {
         let test_shm = Path::new("/dev/shm").join(format!(
             "alembic-test-shm-wired-{}-{}",
             std::process::id(),
-            RUNTIME_SEQ.fetch_add(1, Ordering::Relaxed)
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&test_shm).unwrap();
         let _shm_guard = RunDirGuard(test_shm.clone());

@@ -159,6 +159,7 @@ pub fn run_oci_verify<D: CoWDriver>(
         virtiofsd_bin: assets.virtiofsd_bin.clone(),
         memory_mib: 256,
         cpus: 1,
+        cgroup_strict: false,
     };
 
     // 2. Red-Team: Gatekeeper must deny Fetcher Box targeting a Sensitive volume before launch.

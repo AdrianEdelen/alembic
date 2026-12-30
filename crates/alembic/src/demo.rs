@@ -112,6 +112,8 @@ pub fn run_stage1_demo<D: CoWDriver>(
         state.commit_branch("notes", "seed-init")?
     };
 
+    let svc_run_guard =
+        alembic_vmm::create_private_run_dir(state_root, "runtime-notes-svc")?;
     let svc_cfg = BoxConfig {
         kernel: assets.kernel.clone(),
         initramfs: assets.initramfs.clone(),
@@ -127,10 +129,12 @@ pub fn run_stage1_demo<D: CoWDriver>(
             app_port: 8080,
         }),
         egress_vsock: None,
-        memory_mib: 256,
-        cpus: 1,
-        limits: Some(ResourceLimits::default_for_box(256)),
-        runtime_dir: state_root.join("runtime-notes-svc"),
+        memory_mib: alembic_vmm::DEFAULT_BOX_MEMORY_MIB,
+        cpus: alembic_vmm::DEFAULT_BOX_CPUS,
+        limits: Some(ResourceLimits::default_for_box(
+            alembic_vmm::DEFAULT_BOX_MEMORY_MIB,
+        )),
+        runtime_dir: svc_run_guard.path().to_path_buf(),
         command_override: vec![],
         cloud_hypervisor_bin: assets.cloud_hypervisor_bin.clone(),
         virtiofsd_bin: assets.virtiofsd_bin.clone(),
@@ -150,9 +154,11 @@ pub fn run_stage1_demo<D: CoWDriver>(
         .to_string();
 
     let bad_spec = build_demo_spec("bad-exfil-ws", "bad-branch", EgressClass::Unrestricted);
+    let ws_run_guard =
+        alembic_vmm::create_private_run_dir(state_root, "runtime-ephemeral")?;
     let ws_runner = VmmEphemeralRunner {
         assets: assets.clone(),
-        runtime_dir: state_root.join("runtime-ephemeral"),
+        runtime_dir: ws_run_guard.path().to_path_buf(),
         read_only_state: false,
     };
     let bad_outcome = run_gated_workspace(
