@@ -13,15 +13,21 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 pub use alembic_gatekeeper::VolumeMode;
 pub use diff::{
-    BranchPatch, DiffEntry, DiffKind, MAX_IMPORT_BYTES, MAX_PATCH_FILE_BYTES,
-    MAX_PATCH_TOTAL_BYTES, copy_tree_safe, diff_trees, diff_trees_patch, find_hostile_entries,
-    read_file_no_follow, read_file_no_follow_bounded,
+    BranchPatch, DiffEntry, DiffKind, ExportEvent, ImportStagingWriter, MAX_IMPORT_BYTES,
+    MAX_IMPORT_ENTRIES, MAX_PATCH_FILE_BYTES, MAX_PATCH_TOTAL_BYTES, STREAM_CHUNK_BYTES,
+    TransferLimits, copy_tree_safe, diff_trees, diff_trees_patch, find_hostile_entries,
+    open_regular_nofollow, read_file_no_follow, read_file_no_follow_bounded,
+    validate_rel_path_strict, walk_export_tree,
 };
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 use driver::fsync_tree;
 pub use driver::{
     BtrfsDriver, CoWDriver, DirCopyDriver, MAX_TREE_DEPTH, build_btrfs_qgroup_destroy_args,
@@ -192,6 +198,7 @@ pub struct StateManager<D: CoWDriver> {
     driver: D,
     catalog: Catalog,
     branch_quota_bytes: Option<u64>,
+    import_limits: TransferLimits,
 }
 
 impl<D: CoWDriver> StateManager<D> {
@@ -199,12 +206,14 @@ impl<D: CoWDriver> StateManager<D> {
         let root = root.into();
         fs::create_dir_all(root.join("snapshots"))?;
         fs::create_dir_all(root.join("branches"))?;
+        fs::create_dir_all(root.join("staging"))?;
         let catalog = read_catalog(&root)?;
         Ok(Self {
             root,
             driver,
             catalog,
             branch_quota_bytes: None,
+            import_limits: TransferLimits::default(),
         })
     }
 
@@ -212,6 +221,15 @@ impl<D: CoWDriver> StateManager<D> {
     /// created by `branch_rw` / `branch_rw_with_intent`.
     pub fn set_branch_quota(&mut self, max_bytes: Option<u64>) {
         self.branch_quota_bytes = max_bytes;
+    }
+
+    /// Configures ceiling byte/entry limits for streamed volume imports and exports.
+    pub fn set_import_limits(&mut self, limits: TransferLimits) {
+        self.import_limits = limits;
+    }
+
+    pub fn import_limits(&self) -> TransferLimits {
+        self.import_limits
     }
 
     pub fn root(&self) -> &Path {
@@ -840,6 +858,140 @@ impl<D: CoWDriver> StateManager<D> {
         Ok(snap_id)
     }
 
+    /// Allocates a fresh writable staging subvolume under `<root>/staging/` for a streamed import.
+    pub fn prepare_import_staging(&mut self, vol: &str) -> Result<PathBuf> {
+        validate_id(vol)?;
+        let _lock = CatalogLock::acquire(&self.root)?;
+        self.reload()?;
+        let volume = self.volume(vol)?;
+        if volume.lease != Lease::None {
+            return Err(StateError::LeaseConflict {
+                volume: vol.to_string(),
+                active: volume.lease.clone(),
+            });
+        }
+        let staging_root = self.root.join("staging");
+        fs::create_dir_all(&staging_root)?;
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() % 1_000_000_000);
+        let path = staging_root.join(format!("imp-{}-{ms}-{seq}", std::process::id()));
+        self.driver.create_subvol(&path)?;
+        fsync_dir(&staging_root)?;
+        Ok(path)
+    }
+
+    /// Deletes a previously prepared staging subvolume under `<root>/staging/` if still present.
+    pub fn abort_import_staging(&self, staging_path: &Path) -> Result<()> {
+        let staging_root = self.root.join("staging");
+        if staging_path.parent() != Some(staging_root.as_path()) {
+            return Err(StateError::PolicyViolation(format!(
+                "refusing to abort path outside staging dir: {}",
+                staging_path.display()
+            )));
+        }
+        if fs::symlink_metadata(staging_path).is_ok() {
+            self.driver.delete_subvol(&self.root, staging_path)?;
+            let _ = fsync_dir(&staging_root);
+        }
+        Ok(())
+    }
+
+    /// Verifies and seals a populated staging subvolume as a new RO snapshot and advances `vol`'s HEAD.
+    /// Deletes `staging_path` on any error.
+    pub fn commit_import_staging(&mut self, vol: &str, staging_path: &Path) -> Result<String> {
+        let res = (|| -> Result<String> {
+            validate_id(vol)?;
+            let staging_root = self.root.join("staging");
+            if staging_path.parent() != Some(staging_root.as_path()) {
+                return Err(StateError::PolicyViolation(format!(
+                    "staging path outside staging dir: {}",
+                    staging_path.display()
+                )));
+            }
+            let _lock = CatalogLock::acquire(&self.root)?;
+            self.reload()?;
+            let volume = self.volume(vol)?.clone();
+            if volume.lease != Lease::None {
+                return Err(StateError::LeaseConflict {
+                    volume: vol.to_string(),
+                    active: volume.lease,
+                });
+            }
+            let hostile = find_hostile_entries(staging_path)?;
+            if !hostile.is_empty() {
+                return Err(StateError::PolicyViolation(format!(
+                    "refusing to commit staged import with hostile entries: {}",
+                    hostile.join(", ")
+                )));
+            }
+            let snap_id = self.next_snap_id(vol, "import");
+            let dst = self.snapshot_path(&snap_id);
+            fsync_tree(staging_path)?;
+            fs::rename(staging_path, &dst)?;
+            if let Err(err) = self
+                .driver
+                .seal_ro(&dst)
+                .and_then(|()| fsync_dir(&self.root.join("snapshots")).map_err(StateError::Io))
+                .and_then(|()| fsync_dir(&staging_root).map_err(StateError::Io))
+            {
+                let _ = self.driver.delete_subvol(&self.root, &dst);
+                return Err(err);
+            }
+            self.catalog.snapshots.insert(
+                snap_id.clone(),
+                Snapshot {
+                    id: snap_id.clone(),
+                    volume: vol.to_string(),
+                    parent: Some(volume.head),
+                    retained_conflict: false,
+                    tainted: false,
+                },
+            );
+            self.volume_mut(vol)?.head = snap_id.clone();
+            self.persist()?;
+            Ok(snap_id)
+        })();
+        if res.is_err() {
+            let _ = self.abort_import_staging(staging_path);
+        }
+        res
+    }
+
+    /// Resolve a snapshot ID and directory path for host-side export (defaulting to volume HEAD).
+    pub fn resolve_export_snapshot(
+        &mut self,
+        vol: &str,
+        snapshot: Option<&str>,
+    ) -> Result<(String, PathBuf)> {
+        validate_id(vol)?;
+        if let Some(s) = snapshot {
+            validate_id(s)?;
+        }
+        self.reload()?;
+        let volume = self.volume(vol)?;
+        let snap_id = snapshot.unwrap_or(&volume.head).to_string();
+        let snap = self.snapshot(&snap_id)?;
+        if snap.volume != vol {
+            return Err(StateError::PolicyViolation(format!(
+                "snapshot {snap_id:?} belongs to {:?}, not {vol:?}",
+                snap.volume
+            )));
+        }
+        let path = self.snapshot_path(&snap_id);
+        if !fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+        {
+            return Err(StateError::NotFound(format!(
+                "snapshot directory {}",
+                path.display()
+            )));
+        }
+        Ok((snap_id, path))
+    }
+
     /// Diffs a branch (writable or sealed) against its base snapshot.
     pub fn diff_branch(&mut self, vol: &str, branch_id: &str) -> Result<Vec<DiffEntry>> {
         validate_id(vol)?;
@@ -1154,6 +1306,7 @@ impl<D: CoWDriver> StateManager<D> {
         self.reap_orphans(&self.root.join("snapshots"), &mut removed_orphans, |name| {
             !known_snaps.contains_key(name)
         })?;
+        self.reap_orphans(&self.root.join("staging"), &mut removed_orphans, |_| true)?;
         removed_orphans.sort();
 
         let mut released_leases = Vec::new();
@@ -1632,5 +1785,55 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staging_import_commit_abort_export_and_orphan_sweep() {
+        let root = temp_dir("staging-lifecycle");
+        let mut mgr = StateManager::open(&root, DirCopyDriver).unwrap();
+        mgr.init_volume("repo", VolumeMode::Branchable).unwrap();
+
+        let st = mgr.prepare_import_staging("repo").unwrap();
+        let mut w = ImportStagingWriter::new(st.clone(), TransferLimits::default()).unwrap();
+        w.add_dir("src", 0o755).unwrap();
+        w.begin_file("src/app.rs", 0o644, 12).unwrap();
+        w.write_file_chunk(b"fn main() {}").unwrap();
+        w.end_file().unwrap();
+        w.finish().unwrap();
+
+        let snap = mgr.commit_import_staging("repo", &st).unwrap();
+        assert!(!st.exists());
+        let (resolved_id, resolved_path) = mgr.resolve_export_snapshot("repo", None).unwrap();
+        assert_eq!(resolved_id, snap);
+        assert_eq!(
+            fs::read(resolved_path.join("src/app.rs")).unwrap(),
+            b"fn main() {}"
+        );
+
+        // Chained escaping symlink caught by commit_import_staging and staging cleaned up.
+        let bad_st = mgr.prepare_import_staging("repo").unwrap();
+        let mut bw = ImportStagingWriter::new(bad_st.clone(), TransferLimits::default()).unwrap();
+        bw.add_symlink("a/b/l1", "../..").unwrap();
+        bw.add_symlink("x/l2", "../a/b/l1/../../..").unwrap();
+        bw.finish().unwrap();
+        assert!(matches!(
+            mgr.commit_import_staging("repo", &bad_st),
+            Err(StateError::PolicyViolation(_))
+        ));
+        assert!(!bad_st.exists());
+
+        // Abort cleans up staging cleanly; orphan sweep removes leftover staging dirs.
+        let ab = mgr.prepare_import_staging("repo").unwrap();
+        mgr.abort_import_staging(&ab).unwrap();
+        assert!(!ab.exists());
+
+        let orphan = mgr.prepare_import_staging("repo").unwrap();
+        let report = mgr.cleanup_dead_uncommitted().unwrap();
+        assert!(!orphan.exists());
+        assert!(
+            report
+                .removed_orphans
+                .contains(&orphan.file_name().unwrap().to_string_lossy().into_owned())
+        );
     }
 }
