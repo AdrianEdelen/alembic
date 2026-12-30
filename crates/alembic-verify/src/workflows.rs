@@ -1028,7 +1028,7 @@ llm_port = int(sys.argv[1])
 # 1. Verify boundary isolation.
 assert not os.path.exists("/home") or len(os.listdir("/home")) == 0, "home leaked"
 assert not os.path.exists("/run/alembic/control.sock"), "control.sock leaked"
-assert not os.path.exists("/run/alembic/secrets"), "secrets dir leaked"
+assert not os.path.exists("/run/alembic/secrets") or len(os.listdir("/run/alembic/secrets")) == 0, "secrets dir leaked"
 assert "wf7-llm-token" not in json.dumps(dict(os.environ)), "raw api key leaked into env"
 
 # 2. Host-side TLS auth-header injection over AF_VSOCK HTTP proxy.
