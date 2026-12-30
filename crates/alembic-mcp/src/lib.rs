@@ -263,11 +263,11 @@ fn map_control_response(resp: ControlResponse) -> Value {
                 "reasons": reasons,
             }),
         ),
-        ControlResponse::Chunk { .. } => tool_err(
-            "unexpected streaming Chunk response from planner socket",
+        _ => tool_err(
+            "unexpected streaming response frame from planner socket",
             json!({
                 "code": "internal",
-                "message": "unexpected streaming Chunk response from planner socket",
+                "message": "unexpected streaming response frame from planner socket",
             }),
         ),
     }

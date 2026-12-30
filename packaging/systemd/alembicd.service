@@ -6,8 +6,7 @@ ConditionPathExists=/dev/kvm
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/alembicd --root /var/lib/alembic --driver auto --config /etc/alembic/alembicd.json
-Group=alembic-planner
+ExecStart=/usr/bin/alembicd --root /var/lib/alembic --driver auto --config /etc/alembic/alembicd.json --operator-group alembic --planner-user alembic-planner --planner-group alembic-planner
 SupplementaryGroups=kvm
 Delegate=yes
 DelegateControllers=cpu memory pids
@@ -21,7 +20,7 @@ DeviceAllow=/dev/vhost-vsock rw
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_VSOCK
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 LockPersonality=yes

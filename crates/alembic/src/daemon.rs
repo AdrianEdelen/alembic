@@ -32,7 +32,9 @@ use alembic_vmm::{
     cgroup::detect_cgroup_parent, create_private_run_dir, next_vsock_cid, run_ephemeral_streaming,
 };
 use serde::{Deserialize, Serialize};
-use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager, VolumeMode};
+use state_btrfs::{
+    BtrfsDriver, CoWDriver, DirCopyDriver, StateManager, TransferLimits, VolumeMode,
+};
 
 use crate::{RuntimeAssets, RuntimeAssetsConfig};
 
@@ -138,9 +140,13 @@ pub fn detect_driver(root: &Path, requested: &str) -> Result<DriverKind, String>
     }
 }
 
-/// Bind a role socket (`0o600` when restricted to owner UID, `0o660` when a distinct
-/// group-isolated `--planner-uid` connects and `SO_PEERCRED` enforces the exact UID allowlist).
-pub fn bind_role_socket(path: &Path, same_uid_only: bool) -> io::Result<UnixListener> {
+/// Bind a role socket restricted initially to `0o600`; when `group_gid` is `Some(gid)`,
+/// `chown`s the socket group to `gid` first and only then relaxes permissions to `0o660`
+/// (eliminating any world/wrong-group race window).
+pub fn bind_role_socket_with_group(
+    path: &Path,
+    group_gid: Option<u32>,
+) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -148,8 +154,11 @@ pub fn bind_role_socket(path: &Path, same_uid_only: bool) -> io::Result<UnixList
     }
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
-    let mode = if same_uid_only { 0o600 } else { 0o660 };
-    fs::set_permissions(path, Permissions::from_mode(mode))?;
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    if let Some(gid) = group_gid {
+        std::os::unix::fs::chown(path, None, Some(gid))?;
+        fs::set_permissions(path, Permissions::from_mode(0o660))?;
+    }
     Ok(listener)
 }
 
@@ -170,35 +179,27 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub extra_ca_cert: Option<PathBuf>,
     #[serde(default)]
+    pub operator_group: Option<String>,
+    #[serde(default)]
+    pub operator_gid: Option<u32>,
+    #[serde(default)]
     pub planner_uid: Option<u32>,
     #[serde(default)]
     pub planner_user: Option<String>,
     #[serde(default)]
+    pub planner_group: Option<String>,
+    #[serde(default)]
+    pub planner_gid: Option<u32>,
+    #[serde(default)]
     pub branch_quota_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_import_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_import_entries: Option<usize>,
     #[serde(default)]
     pub cgroup_strict: Option<bool>,
     #[serde(default)]
     pub assets: RuntimeAssetsConfig,
-}
-
-/// Resolve a Unix username to its numeric UID from `/etc/passwd` (pure safe Rust).
-pub fn resolve_planner_uid_from_passwd(user: &str) -> Result<u32, String> {
-    let content = fs::read_to_string("/etc/passwd")
-        .map_err(|e| format!("read /etc/passwd for planner_user '{user}': {e}"))?;
-    for line in content.lines() {
-        let mut fields = line.split(':');
-        let Some(name) = fields.next() else { continue };
-        if name == user {
-            let _pw = fields.next();
-            let Some(uid_str) = fields.next() else {
-                return Err(format!("malformed /etc/passwd entry for '{user}'"));
-            };
-            return uid_str
-                .parse::<u32>()
-                .map_err(|e| format!("invalid UID '{uid_str}' for planner_user '{user}': {e}"));
-        }
-    }
-    Err(format!("planner_user '{user}' not found in /etc/passwd"))
 }
 
 impl DaemonConfig {
@@ -254,6 +255,12 @@ impl DaemonConfig {
         if self.branch_quota_bytes == Some(0) {
             return Err("branch_quota_bytes must be > 0".into());
         }
+        if self.max_import_bytes == Some(0) {
+            return Err("max_import_bytes must be > 0".into());
+        }
+        if self.max_import_entries == Some(0) {
+            return Err("max_import_entries must be > 0".into());
+        }
         Ok(())
     }
 }
@@ -290,35 +297,25 @@ impl VmmWorkspaceExecutor {
         }
     }
 
-    pub fn resolve_rootfs(&self, requested: Option<&Path>) -> Result<PathBuf, BackendError> {
-        let Some(req_path) = requested else {
+    pub fn resolve_rootfs(&self, requested: Option<&str>) -> Result<PathBuf, BackendError> {
+        let Some(alias) = requested else {
             return Ok(self.assets.workspace_rootfs.clone());
         };
-        if let Some(key) = req_path.to_str() {
-            if let Some(registered) = self.allowed_rootfs.get(key) {
-                return Ok(registered.clone());
-            }
-            if let Some(cache) = &self.oci_cache
-                && let Ok(Some(img)) = cache.get_image(key)
-            {
-                return Ok(img.rootfs_dir);
-            }
+        if let Err(detail) = validate_id(alias) {
+            return Err(BackendError::PolicyDenied(format!(
+                "requested rootfs {alias:?} must be a registered alias, not a host path: {detail}"
+            )));
         }
-        if req_path == self.assets.workspace_rootfs {
-            return Ok(self.assets.workspace_rootfs.clone());
-        }
-        if self.allowed_rootfs.values().any(|v| v == req_path) {
-            return Ok(req_path.to_path_buf());
+        if let Some(registered) = self.allowed_rootfs.get(alias) {
+            return Ok(registered.clone());
         }
         if let Some(cache) = &self.oci_cache
-            && let Ok(images) = cache.list_images()
-            && images.iter().any(|img| img.rootfs_dir == req_path)
+            && let Ok(Some(img)) = cache.get_image(alias)
         {
-            return Ok(req_path.to_path_buf());
+            return Ok(img.rootfs_dir);
         }
         Err(BackendError::PolicyDenied(format!(
-            "requested rootfs {} is not in daemon allowed_rootfs registry or pulled OCI cache (fail closed)",
-            req_path.display()
+            "requested rootfs alias {alias:?} is not in daemon allowed_rootfs registry or pulled OCI cache (fail closed)"
         )))
     }
 
@@ -1106,6 +1103,14 @@ impl ImageManager for DaemonImageManager {
     }
 }
 
+pub fn default_transfer_limits(cfg: &DaemonConfig) -> TransferLimits {
+    let base = TransferLimits::default();
+    TransferLimits {
+        max_bytes: cfg.max_import_bytes.unwrap_or(base.max_bytes),
+        max_entries: cfg.max_import_entries.unwrap_or(base.max_entries),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,6 +1227,8 @@ mod tests {
             r#"{ "unknown_field": true }"#,
             r#"{ "secrets_vault": "/tmp/v.json" }"#,
             r#"{ "branch_quota_bytes": 0 }"#,
+            r#"{ "max_import_bytes": 0 }"#,
+            r#"{ "max_import_entries": 0 }"#,
             r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [] } ] }"#,
             r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [ { "host": "127.0.0.1", "port": 80 } ] } ] }"#,
             r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [ { "host": "a.example", "port": 0 } ] } ] }"#,
@@ -1259,23 +1266,27 @@ mod tests {
         );
         // Empty allowed_rootfs now fails closed on arbitrary host paths.
         assert!(matches!(
-            exec.resolve_rootfs(Some(Path::new("/tmp/custom"))).unwrap_err(),
-            BackendError::PolicyDenied(ref m) if m.contains("fail closed")
+            exec.resolve_rootfs(Some("/tmp/custom")).unwrap_err(),
+            BackendError::PolicyDenied(ref m) if m.contains("alias")
         ));
 
         exec.allowed_rootfs
             .insert("alpine".into(), PathBuf::from("/opt/oci-alpine"));
         assert_eq!(
-            exec.resolve_rootfs(Some(Path::new("alpine"))).unwrap(),
+            exec.resolve_rootfs(Some("alpine")).unwrap(),
             PathBuf::from("/opt/oci-alpine")
         );
-        assert_eq!(
-            exec.resolve_rootfs(Some(Path::new("/opt/oci-alpine")))
-                .unwrap(),
-            PathBuf::from("/opt/oci-alpine")
-        );
+        // Even raw paths matching registered entries or default rootfs must fail closed.
         assert!(matches!(
-            exec.resolve_rootfs(Some(Path::new("/tmp/evil"))).unwrap_err(),
+            exec.resolve_rootfs(Some("/opt/oci-alpine")).unwrap_err(),
+            BackendError::PolicyDenied(ref m) if m.contains("alias")
+        ));
+        assert!(matches!(
+            exec.resolve_rootfs(Some("/opt/default-ws")).unwrap_err(),
+            BackendError::PolicyDenied(ref m) if m.contains("alias")
+        ));
+        assert!(matches!(
+            exec.resolve_rootfs(Some("unknown")).unwrap_err(),
             BackendError::PolicyDenied(ref m) if m.contains("fail closed")
         ));
     }

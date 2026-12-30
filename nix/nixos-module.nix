@@ -13,6 +13,14 @@ let
     cgroup_strict = cfg.cgroupStrict;
     egress_policies = cfg.egressPolicies;
     allowed_rootfs = cfg.allowedRootfs;
+    operator_group = cfg.operatorGroup;
+    planner_group = cfg.plannerGroup;
+  }
+  // lib.optionalAttrs (cfg.maxImportBytes != null) {
+    max_import_bytes = cfg.maxImportBytes;
+  }
+  // lib.optionalAttrs (cfg.maxImportEntries != null) {
+    max_import_entries = cfg.maxImportEntries;
   }
   // lib.optionalAttrs (cfg.plannerUid != null) {
     planner_uid = cfg.plannerUid;
@@ -67,6 +75,12 @@ in
       description = "Storage driver selection for alembicd.";
     };
 
+    operatorGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "alembic";
+      description = "Non-root-equivalent Unix group owning control.sock (0o660 root:alembic).";
+    };
+
     plannerUser = lib.mkOption {
       type = lib.types.str;
       default = "alembic-planner";
@@ -95,6 +109,18 @@ in
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
       description = "Optional per-branch Btrfs qgroup/squota byte limit.";
+    };
+
+    maxImportBytes = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional maximum byte cap for streamed volume imports and exports.";
+    };
+
+    maxImportEntries = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional maximum entry count cap for streamed volume imports and exports.";
     };
 
     egressPolicies = lib.mkOption {
@@ -146,8 +172,13 @@ in
         assertion = (cfg.secretsVault == null) == (cfg.secretsKeyFile == null);
         message = "services.alembic.secretsVault and services.alembic.secretsKeyFile must both be set together.";
       }
+      {
+        assertion = cfg.operatorGroup != cfg.plannerGroup;
+        message = "services.alembic.operatorGroup and services.alembic.plannerGroup must be distinct.";
+      }
     ];
 
+    users.groups.${cfg.operatorGroup} = { };
     users.groups.${cfg.plannerGroup} = { };
     users.users.${cfg.plannerUser} = {
       isSystemUser = true;
@@ -166,7 +197,6 @@ in
       serviceConfig = {
         Type = "simple";
         ExecStart = "${lib.getExe' cfg.package "alembicd"} --root ${cfg.stateDir} --driver ${cfg.driver} --config ${configFile}";
-        Group = cfg.plannerGroup;
         SupplementaryGroups = [ "kvm" ];
         Delegate = true;
         DelegateControllers = [
@@ -199,7 +229,7 @@ in
         ];
         NoNewPrivileges = true;
         ProtectSystem = "strict";
-        ProtectHome = "read-only";
+        ProtectHome = true;
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
         LockPersonality = true;

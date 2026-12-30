@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use alembic::RuntimeAssets;
-use alembic::daemon::{VmmWorkspaceExecutor, bind_role_socket};
+use alembic::daemon::{VmmWorkspaceExecutor, bind_role_socket_with_group};
 use alembic_control_api::{
     ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, ErrorCode,
     call_unix, current_euid, serve_unix_listener_for_role,
@@ -159,8 +159,8 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
 
     let op_sock = root.join("control.sock");
     let pl_sock = root.join("planner.sock");
-    let op_listener = bind_role_socket(&op_sock, true).map_err(|e| e.to_string())?;
-    let pl_listener = bind_role_socket(&pl_sock, true).map_err(|e| e.to_string())?;
+    let op_listener = bind_role_socket_with_group(&op_sock, None).map_err(|e| e.to_string())?;
+    let pl_listener = bind_role_socket_with_group(&pl_sock, None).map_err(|e| e.to_string())?;
 
     let pl_srv = Arc::clone(&server);
     thread::spawn(move || {
@@ -636,8 +636,8 @@ pub fn run_workstation_dogfooding<D: CoWDriver + Send + 'static>(
     );
     let op_sock = root.join("control.sock");
     let pl_sock = root.join("planner.sock");
-    let op_listener = bind_role_socket(&op_sock, true).map_err(|e| e.to_string())?;
-    let pl_listener = bind_role_socket(&pl_sock, true).map_err(|e| e.to_string())?;
+    let op_listener = bind_role_socket_with_group(&op_sock, None).map_err(|e| e.to_string())?;
+    let pl_listener = bind_role_socket_with_group(&pl_sock, None).map_err(|e| e.to_string())?;
 
     let op_srv = Arc::clone(&server);
     thread::spawn(move || {

@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
@@ -77,7 +77,9 @@ fn write_test_config() -> Result<(), String> {
     fs::set_permissions(KEY_PATH, fs::Permissions::from_mode(0o400)).map_err(|e| e.to_string())?;
 
     let cfg = serde_json::json!({
+        "operator_group": "alembic",
         "planner_uid": PLANNER_UID,
+        "planner_group": "alembic-planner",
         "cgroup_strict": true,
         "branch_quota_bytes": 4_194_304u64,
         "secrets_vault": format!("{STATE_ROOT}/vault.json"),
@@ -131,7 +133,8 @@ fn run_planner_phase() -> Result<(), String> {
             "ImportVolume",
             ControlRequest::ImportVolume {
                 volume: "work".into(),
-                host_dir: "/tmp/seed-repo".into(),
+                max_bytes: None,
+                max_entries: None,
             },
         ),
         (
@@ -259,6 +262,97 @@ fn run_planner_phase() -> Result<(), String> {
     Ok(())
 }
 
+fn run_operator_phase() -> Result<(), String> {
+    // Non-root operator in `alembic` (gid 990) must import (.gitignore honored), export
+    // files owned by 1000:1000, and be blocked from raw host-path --rootfs without sudo.
+    let src = "/tmp/alice/proj";
+    let dst = "/tmp/alice/export";
+    fs::create_dir_all(src).map_err(|e| e.to_string())?;
+    fs::write(format!("{src}/.gitignore"), "ignored.secret\n").map_err(|e| e.to_string())?;
+    fs::write(format!("{src}/app.txt"), "nonroot-ok\n").map_err(|e| e.to_string())?;
+    fs::write(format!("{src}/ignored.secret"), "should-not-import\n").map_err(|e| e.to_string())?;
+
+    run_ctl(
+        CONTROL_SOCK,
+        &[
+            "volumes",
+            "init",
+            "alice-vol",
+            "--mode",
+            "branchable",
+            "--sensitivity",
+            "public",
+            "--integrity",
+            "trusted",
+        ],
+        None,
+    )?;
+    let imp_out = run_ctl(CONTROL_SOCK, &["volumes", "import", "alice-vol", src], None)?;
+    if !imp_out.contains("Imported 'alice-vol'") {
+        return Err(format!("unexpected alice import output: {imp_out}"));
+    }
+    run_ctl(CONTROL_SOCK, &["volumes", "export", "alice-vol", dst], None)?;
+
+    let exported_file = Path::new("/tmp/alice/export/app.txt");
+    let meta = fs::metadata(exported_file).map_err(|e| format!("stat exported app.txt: {e}"))?;
+    if meta.uid() != 1000 || meta.gid() != 1000 {
+        return Err(format!(
+            "expected exported file owned by 1000:1000, got {}:{}",
+            meta.uid(),
+            meta.gid()
+        ));
+    }
+    let body = fs::read_to_string(exported_file).map_err(|e| e.to_string())?;
+    if body != "nonroot-ok\n" {
+        return Err(format!("unexpected exported body: {body:?}"));
+    }
+    if Path::new("/tmp/alice/export/ignored.secret").exists() {
+        return Err("gitignored file leaked into exported volume".into());
+    }
+
+    // Raw host path --rootfs must fail closed.
+    let (rc, out) = run_cmd(
+        "/bin/alembicctl",
+        &[
+            "--socket",
+            CONTROL_SOCK,
+            "run",
+            "--volume",
+            "alice-vol",
+            "--rootfs",
+            "/opt/alembic/ffi-workspace-busybox",
+            "--no",
+            "--",
+            "/bin/busybox",
+            "true",
+        ],
+        None,
+    )?;
+    if rc == 0 {
+        return Err(format!(
+            "expected raw host --rootfs rejection, got rc=0: {out}"
+        ));
+    }
+    Ok(())
+}
+
+fn run_outsider_phase() -> Result<(), String> {
+    for (label, sock) in [
+        ("control.sock", CONTROL_SOCK),
+        ("planner.sock", PLANNER_SOCK),
+    ] {
+        match call_unix(Path::new(sock), &ControlRequest::Status {}) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            other => {
+                return Err(format!(
+                    "expected PermissionDenied for outsider uid 1001 on {label}, got {other:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_root_suite() -> Result<(), String> {
     // 1. Move PID 1 out of root cgroup and delegate cpu/memory/pids into /sys/fs/cgroup/boxes.
     let boxes_dir =
@@ -280,7 +374,8 @@ fn run_root_suite() -> Result<(), String> {
     }
     println!("ALEMBIC_RUNTIME_DOCTOR=PASS");
 
-    // 3. Start stock `alembicd` and isolate planner.sock to group 65534 (0o660).
+    // 3. Start stock `alembicd` (daemon itself binds control.sock 0o660 root:alembic
+    //    and planner.sock 0o660 root:alembic-planner).
     let mut daemon: Child = Command::new("/bin/alembicd")
         .args(["--root", STATE_ROOT, "--config", CONFIG_PATH])
         .stdin(Stdio::null())
@@ -291,9 +386,21 @@ fn run_root_suite() -> Result<(), String> {
 
     let suite_res = (|| -> Result<(), String> {
         wait_for_sockets(Duration::from_secs(10))?;
-        let (ch_code, ch_out) = run_cmd("/bin/busybox", &["chgrp", "65534", PLANNER_SOCK], None)?;
-        if ch_code != 0 {
-            return Err(format!("chgrp planner.sock failed: {ch_out}"));
+        let op_meta = fs::metadata(CONTROL_SOCK).map_err(|e| e.to_string())?;
+        let pl_meta = fs::metadata(PLANNER_SOCK).map_err(|e| e.to_string())?;
+        if op_meta.mode() & 0o777 != 0o660 || op_meta.gid() != 990 {
+            return Err(format!(
+                "expected control.sock mode=0o660 gid=990, got mode=0o{:o} gid={}",
+                op_meta.mode() & 0o777,
+                op_meta.gid()
+            ));
+        }
+        if pl_meta.mode() & 0o777 != 0o660 || pl_meta.gid() != PLANNER_UID {
+            return Err(format!(
+                "expected planner.sock mode=0o660 gid={PLANNER_UID}, got mode=0o{:o} gid={}",
+                pl_meta.mode() & 0o777,
+                pl_meta.gid()
+            ));
         }
 
         // 4. Init volume, import seed dir, set/list secret via stdin.
@@ -402,7 +509,51 @@ fn run_root_suite() -> Result<(), String> {
         }
         println!("ALEMBIC_RUNTIME_SQUOTA_ENOSPC=PASS");
 
-        // 7. Cross-UID (65534:65534) planner isolation check.
+        // 7. Non-root `alembic` operator group (uid 1000, supp gid 990) + outsider (uid 1001).
+        fs::create_dir_all("/tmp/alice").map_err(|e| e.to_string())?;
+        let (ch_alice_code, ch_alice_out) =
+            run_cmd("/bin/busybox", &["chown", "1000:1000", "/tmp/alice"], None)?;
+        if ch_alice_code != 0 {
+            return Err(format!("chown /tmp/alice failed: {ch_alice_out}"));
+        }
+        let (op_code, op_out) = run_cmd(
+            "/bin/setpriv",
+            &[
+                "--reuid",
+                "1000",
+                "--regid",
+                "1000",
+                "--groups",
+                "990",
+                "/bin/alembic-runtime-selftest",
+                "operator-phase",
+            ],
+            None,
+        )?;
+        if op_code != 0 {
+            return Err(format!("operator-phase failed (exit {op_code}):\n{op_out}"));
+        }
+        let (out_code, out_out) = run_cmd(
+            "/bin/setpriv",
+            &[
+                "--reuid",
+                "1001",
+                "--regid",
+                "1001",
+                "--clear-groups",
+                "/bin/alembic-runtime-selftest",
+                "outsider-phase",
+            ],
+            None,
+        )?;
+        if out_code != 0 {
+            return Err(format!(
+                "outsider-phase failed (exit {out_code}):\n{out_out}"
+            ));
+        }
+        println!("ALEMBIC_RUNTIME_NONROOT_OPERATOR=PASS");
+
+        // 8. Cross-UID (65534:65534) planner isolation check.
         let (pl_code, pl_out) = run_cmd(
             "/bin/setpriv",
             &[
@@ -440,6 +591,8 @@ fn run_root_suite() -> Result<(), String> {
 pub fn run_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.first().map(String::as_str) {
+        Some("operator-phase") => run_operator_phase(),
+        Some("outsider-phase") => run_outsider_phase(),
         Some("planner-phase") => run_planner_phase(),
         _ => run_root_suite(),
     };

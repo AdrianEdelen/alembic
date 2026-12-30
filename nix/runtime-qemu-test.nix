@@ -68,8 +68,8 @@ let
         }/store-paths
 
         cp -a ${binDir}/bin/. "$work/bin/"
-        printf 'root:x:0:0:root:/root:/bin/sh\nalembic-planner:x:65534:65534:Alembic planner:/:/bin/false\n' > "$work/etc/passwd"
-        printf 'root:x:0:\nalembic-planner:x:65534:\n' > "$work/etc/group"
+        printf 'root:x:0:0:root:/root:/bin/sh\nalice:x:1000:1000:Alembic operator:/tmp/alice:/bin/sh\nbob:x:1001:1001:Unprivileged:/tmp/bob:/bin/sh\nalembic-planner:x:65534:65534:Alembic planner:/:/bin/false\n' > "$work/etc/passwd"
+        printf 'root:x:0:\nalembic:x:990:alice\nalice:x:1000:\nbob:x:1001:\nalembic-planner:x:65534:\n' > "$work/etc/group"
 
         cp ${kernel}/bzImage "$work/opt/alembic/bzImage"
         cp ${guestInitramfs} "$work/opt/alembic/guest-initramfs.cpio.gz"
@@ -151,6 +151,7 @@ let
         "ALEMBIC_RUNTIME_DOCTOR=PASS" \
         "ALEMBIC_RUNTIME_CGROUP_SECRET=PASS" \
         "ALEMBIC_RUNTIME_SQUOTA_ENOSPC=PASS" \
+        "ALEMBIC_RUNTIME_NONROOT_OPERATOR=PASS" \
         "ALEMBIC_RUNTIME_CROSS_UID=PASS" \
         "ALEMBIC_RUNTIME_QEMU_TEST=PASS"; do
         if ! grep -Fq "$marker" "$LOG"; then

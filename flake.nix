@@ -377,6 +377,8 @@
             builtins.toJSON {
               execStart = eval.config.systemd.services.alembicd.serviceConfig.ExecStart;
               delegate = eval.config.systemd.services.alembicd.serviceConfig.Delegate;
+              protectHome = eval.config.systemd.services.alembicd.serviceConfig.ProtectHome;
+              inherit (eval.config.services.alembic) operatorGroup;
               plannerUid = eval.config.users.users.alembic-planner.uid;
             }
           );

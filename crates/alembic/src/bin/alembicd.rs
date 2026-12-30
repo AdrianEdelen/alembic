@@ -13,11 +13,12 @@ use std::thread;
 use alembic::RuntimeAssets;
 use alembic::daemon::{
     DaemonConfig, DaemonImageManager, DaemonSecretManager, DriverKind, VmmWorkspaceExecutor,
-    bind_role_socket, detect_driver, format_doctor_report, resolve_planner_uid_from_passwd,
+    bind_role_socket_with_group, default_transfer_limits, detect_driver, format_doctor_report,
     run_doctor,
 };
 use alembic_control_api::{
-    ClientRole, ControlServer, current_euid, install_shutdown_handler, serve_unix_listener_while,
+    ClientRole, ControlServer, current_euid, install_shutdown_handler, resolve_group_gid_from_etc,
+    resolve_user_from_passwd, serve_unix_listener_while,
 };
 use alembic_egress_proxy::build_tls_client_config;
 use alembic_gatekeeper::SecretSpec;
@@ -42,9 +43,13 @@ struct DaemonOpts {
     root: PathBuf,
     driver: String,
     operator_sock: PathBuf,
+    operator_group: Option<String>,
+    operator_gid: Option<u32>,
     planner_sock: PathBuf,
     planner_uid: Option<u32>,
     planner_user: Option<String>,
+    planner_group: Option<String>,
+    planner_gid: Option<u32>,
     dev_same_uid_planner: bool,
     extra_ca_cert: Option<PathBuf>,
     config_path: Option<PathBuf>,
@@ -61,9 +66,13 @@ fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
         root: env_path("ALEMBIC_STATE_ROOT", DEFAULT_ROOT),
         driver: env::var("ALEMBIC_STATE_DRIVER").unwrap_or_else(|_| "auto".into()),
         operator_sock: env_path("ALEMBIC_CONTROL_SOCK", DEFAULT_OPERATOR_SOCK),
+        operator_group: None,
+        operator_gid: None,
         planner_sock: env_path("ALEMBIC_PLANNER_SOCK", DEFAULT_PLANNER_SOCK),
         planner_uid: None,
         planner_user: None,
+        planner_group: None,
+        planner_gid: None,
         dev_same_uid_planner: false,
         extra_ca_cert: env::var_os("ALEMBIC_EXTRA_CA_CERT").map(PathBuf::from),
         config_path: env::var_os("ALEMBIC_CONFIG").map(PathBuf::from),
@@ -90,6 +99,18 @@ fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
                 opts.operator_sock = PathBuf::from(&rest[i + 1]);
                 i += 2;
             }
+            "--operator-group" if i + 1 < rest.len() => {
+                opts.operator_group = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--operator-gid" if i + 1 < rest.len() => {
+                let raw = &rest[i + 1];
+                opts.operator_gid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --operator-gid '{raw}': {e}"))?,
+                );
+                i += 2;
+            }
             "--planner-sock" if i + 1 < rest.len() => {
                 opts.planner_sock = PathBuf::from(&rest[i + 1]);
                 i += 2;
@@ -104,6 +125,18 @@ fn parse_opts(args: &[String]) -> Result<Option<DaemonOpts>, String> {
             }
             "--planner-user" if i + 1 < rest.len() => {
                 opts.planner_user = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--planner-group" if i + 1 < rest.len() => {
+                opts.planner_group = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--planner-gid" if i + 1 < rest.len() => {
+                let raw = &rest[i + 1];
+                opts.planner_gid = Some(
+                    raw.parse::<u32>()
+                        .map_err(|e| format!("invalid --planner-gid '{raw}': {e}"))?,
+                );
                 i += 2;
             }
             "--dev-same-uid-planner" => {
@@ -129,7 +162,8 @@ fn print_usage() {
         "alembicd — Alembic Host Capability Runtime Daemon\n\
          Usage:\n\
          \x20 alembicd [--root <dir>] [--driver auto|btrfs|dir] [--config <json>]\n\
-         \x20          [--operator-sock <path>] [--planner-sock <path>]\n\
+         \x20          [--operator-sock <path>] [--operator-group <name> | --operator-gid <gid>]\n\
+         \x20          [--planner-sock <path>] [--planner-group <name> | --planner-gid <gid>]\n\
          \x20          [--planner-uid <uid> | --planner-user <name> | --dev-same-uid-planner]\n\
          \x20          [--extra-ca-cert <pem>]\n\
          \x20 alembicd doctor [--root <dir>] [--driver auto|btrfs|dir] [--config <json>] [--json]"
@@ -155,6 +189,7 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
             .filter(|&b| b > 0)
     });
     state.set_branch_quota(quota_bytes);
+    state.set_import_limits(default_transfer_limits(&cfg));
     let report = state
         .cleanup_dead_uncommitted()
         .map_err(|e| e.to_string())?;
@@ -270,22 +305,51 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     let image_manager = Arc::new(image_manager_inner);
 
     let op_uid = current_euid();
-    let planner_uid = if let Some(uid) = opts.planner_uid.or(cfg.planner_uid) {
-        uid
-    } else if let Some(ref user) = opts.planner_user.or(cfg.planner_user) {
-        resolve_planner_uid_from_passwd(user)?
+    let operator_gid = if let Some(gid) = opts.operator_gid.or(cfg.operator_gid) {
+        Some(gid)
+    } else if let Some(ref group) = opts.operator_group.or(cfg.operator_group) {
+        Some(resolve_group_gid_from_etc(group)?)
+    } else {
+        None
+    };
+
+    let planner_user_resolved = opts.planner_user.as_deref().or(cfg.planner_user.as_deref());
+    let (planner_uid, planner_primary_gid) = if let Some(uid) = opts.planner_uid.or(cfg.planner_uid)
+    {
+        (uid, None)
+    } else if let Some(user) = planner_user_resolved {
+        let (uid, pgid) = resolve_user_from_passwd(user)?;
+        (uid, Some(pgid))
     } else if opts.dev_same_uid_planner {
         eprintln!(
             "alembicd: warning: --dev-same-uid-planner active; planner.sock shares operator UID {op_uid}"
         );
-        op_uid
+        (op_uid, None)
     } else {
         return Err(
-            "planner identity required: pass --planner-uid <uid>, --planner-user <name>, set planner_uid/planner_user in config, or pass --dev-same-uid-planner for local dev"
+                "planner identity required: pass --planner-uid <uid>, --planner-user <name>, set planner_uid/planner_user in config, or pass --dev-same-uid-planner for local dev"
+                    .into(),
+            );
+    };
+    let planner_gid = if planner_uid == op_uid {
+        None
+    } else if let Some(gid) = opts.planner_gid.or(cfg.planner_gid) {
+        Some(gid)
+    } else if let Some(ref group) = opts.planner_group.or(cfg.planner_group) {
+        Some(resolve_group_gid_from_etc(group)?)
+    } else {
+        planner_primary_gid
+    };
+
+    if planner_uid != op_uid && operator_gid.is_some() && operator_gid == planner_gid {
+        return Err(
+            "operator_group and planner_group must be distinct when planner_uid != operator_uid (fail closed)"
                 .into(),
         );
-    };
+    }
+
     let mut ctl = ControlServer::with_uids(state, vec![op_uid], vec![planner_uid])
+        .with_operator_gids(operator_gid.into_iter().collect())
         .with_executor(Arc::new(executor))
         .with_image_manager(image_manager);
     if let Some(sm) = secret_manager {
@@ -294,14 +358,14 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     let server = Arc::new(ctl);
     server.reconcile_policy()?;
 
-    let op_listener = bind_role_socket(&opts.operator_sock, true)
+    let op_listener = bind_role_socket_with_group(&opts.operator_sock, operator_gid)
         .map_err(|e| format!("bind operator socket {}: {e}", opts.operator_sock.display()))?;
-    let pl_listener = bind_role_socket(&opts.planner_sock, planner_uid == op_uid)
+    let pl_listener = bind_role_socket_with_group(&opts.planner_sock, planner_gid)
         .map_err(|e| format!("bind planner socket {}: {e}", opts.planner_sock.display()))?;
 
     let shutdown = install_shutdown_handler();
     eprintln!(
-        "alembicd: ready (root={}, driver={driver_name}, operator={}, planner={}, planner_uid={planner_uid})",
+        "alembicd: ready (root={}, driver={driver_name}, operator={} (gid={operator_gid:?}), planner={} (uid={planner_uid}, gid={planner_gid:?}))",
         opts.root.display(),
         opts.operator_sock.display(),
         opts.planner_sock.display(),
