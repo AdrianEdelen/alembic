@@ -348,9 +348,13 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         );
     }
 
+    let executor = Arc::new(executor);
+    let ws_exec: Arc<dyn alembic_control_api::WorkspaceExecutor> = executor.clone();
+    let ag_exec: Arc<dyn alembic_control_api::AgentSessionExecutor> = executor;
     let mut ctl = ControlServer::with_uids(state, vec![op_uid], vec![planner_uid])
         .with_operator_gids(operator_gid.into_iter().collect())
-        .with_executor(Arc::new(executor))
+        .with_executor(ws_exec)
+        .with_agent_executor(ag_exec)
         .with_image_manager(image_manager);
     if let Some(sm) = secret_manager {
         ctl = ctl.with_secret_manager(sm);

@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alembic_control_api::{
     ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, ImportFrame,
-    MAX_SECRET_BYTES, SecretSummary, call_unix, call_unix_export, call_unix_import,
-    call_unix_streaming,
+    MAX_SECRET_BYTES, SecretSummary, call_unix, call_unix_agent, call_unix_export,
+    call_unix_import, call_unix_streaming,
 };
 use alembic_gatekeeper::persist::{O_NOFOLLOW, atomic_write_bytes};
 use alembic_gatekeeper::{
@@ -151,6 +151,13 @@ pub enum Command {
         alias: Option<String>,
     },
     ImageList,
+    Agent {
+        volumes: Vec<String>,
+        rootfs: String,
+        egress: EgressClass,
+        ttl_secs: Option<u64>,
+        command: Vec<String>,
+    },
     OverrideSign {
         spec_hash: String,
         egress: EgressClass,
@@ -197,6 +204,7 @@ pub fn usage_text() -> &'static str {
        secret rm <id>\n\
        image pull <ref> [--name <alias>]\n\
        image ls\n\
+       agent --volume <vol>... --rootfs <alias> [--egress none|restricted:<policy>] [--ttl <secs>] [-- <cmd...>]\n\
        override sign --spec-hash <sha256> --egress none|restricted:<policy>|unrestricted\n\
            --expires-in <secs> --reason <text> --principal <name> --signing-key-file <path> [--out <grant.json>]\n\
        override trust-key (--pubkey-hex <hex> | --signing-key-file <path>)\n"
@@ -356,6 +364,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, CliError> {
         "discard" => parse_discard_cmd(&rest[1..])?,
         "secret" => parse_secret_cmd(&rest[1..])?,
         "image" => parse_image_cmd(&rest[1..])?,
+        "agent" => parse_agent_cmd(&rest[1..])?,
         "override" => parse_override_cmd(&rest[1..])?,
         other => {
             return Err(CliError::Usage(format!(
@@ -813,6 +822,63 @@ fn default_image_alias(image_ref: &str) -> String {
     let trimmed = out.trim_matches(|c| c == '-' || c == '.');
     let chosen = if trimmed.is_empty() { "image" } else { trimmed };
     chosen.chars().take(MAX_ID_LEN).collect()
+}
+
+fn parse_agent_cmd(args: &[String]) -> Result<Command, CliError> {
+    let mut volumes = Vec::new();
+    let mut rootfs: Option<String> = None;
+    let mut egress = EgressClass::None;
+    let mut ttl_secs: Option<u64> = None;
+    let mut command = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            command.extend_from_slice(&args[i + 1..]);
+            break;
+        }
+        if a == "--volume" || a.starts_with("--volume=") {
+            volumes.push(take_opt_value(args, &mut i, "--volume")?);
+        } else if a == "--rootfs" || a.starts_with("--rootfs=") {
+            rootfs = Some(take_opt_value(args, &mut i, "--rootfs")?);
+        } else if a == "--egress" || a.starts_with("--egress=") {
+            egress = parse_egress(&take_opt_value(args, &mut i, "--egress")?)?;
+        } else if a == "--ttl" || a.starts_with("--ttl=") {
+            let raw = take_opt_value(args, &mut i, "--ttl")?;
+            let secs = raw
+                .parse::<u64>()
+                .map_err(|e| CliError::Usage(format!("invalid --ttl '{raw}': {e}")))?;
+            if secs == 0 {
+                return Err(CliError::Usage("--ttl must be > 0".into()));
+            }
+            ttl_secs = Some(secs);
+        } else {
+            return Err(CliError::Usage(format!("unknown flag for agent: {a}")));
+        }
+    }
+    if volumes.is_empty() {
+        return Err(CliError::Usage(
+            "agent requires at least one --volume <vol>".into(),
+        ));
+    }
+    for v in &volumes {
+        validate_id(v).map_err(|e| CliError::Usage(format!("invalid --volume {v:?}: {e}")))?;
+    }
+    let rootfs = rootfs.ok_or_else(|| CliError::Usage("agent requires --rootfs <alias>".into()))?;
+    validate_id(&rootfs)
+        .map_err(|e| CliError::Usage(format!("invalid --rootfs alias {rootfs:?}: {e}")))?;
+    if egress == EgressClass::Unrestricted {
+        return Err(CliError::Usage(
+            "agent forbids --egress unrestricted (use 'none' or 'restricted:<policy>')".into(),
+        ));
+    }
+    Ok(Command::Agent {
+        volumes,
+        rootfs,
+        egress,
+        ttl_secs,
+        command,
+    })
 }
 
 fn parse_override_cmd(args: &[String]) -> Result<Command, CliError> {
@@ -2723,6 +2789,75 @@ fn handle_override_trust_key<W: Write>(
     .map_err(|e| CliError::Io(e.to_string()))
 }
 
+/// Launch an interactive Planner Box session streaming `stdin_reader` directly to the guest PTY.
+#[allow(clippy::too_many_arguments)]
+pub fn run_agent_with_stdin<R: Read + Send + 'static, W1: Write, W2: Write>(
+    global: &GlobalOpts,
+    stdin_reader: R,
+    stdout: &mut W1,
+    stderr: &mut W2,
+    volumes: Vec<String>,
+    rootfs: String,
+    egress: EgressClass,
+    ttl_secs: Option<u64>,
+    command: Vec<String>,
+) -> Result<(), CliError> {
+    let req = ControlRequest::StartAgentSession {
+        volumes,
+        rootfs,
+        egress,
+        command,
+        ttl_secs,
+    };
+    let resp = call_unix_agent(&global.socket, &req, stdin_reader, |bytes| {
+        if global.json {
+            stderr.write_all(bytes)?;
+            stderr.flush()
+        } else {
+            stdout.write_all(bytes)?;
+            stdout.flush()
+        }
+    })
+    .map_err(|e| CliError::Io(format!("connect {}: {e}", global.socket.display())))?;
+
+    match unwrap_response(resp)? {
+        ControlResult::AgentSession {
+            session_id,
+            exit_code,
+            timed_out,
+        } => {
+            if global.json {
+                #[derive(Serialize)]
+                struct AgentOut {
+                    session_id: String,
+                    exit_code: i32,
+                    timed_out: bool,
+                }
+                write_json(
+                    stdout,
+                    &AgentOut {
+                        session_id: session_id.clone(),
+                        exit_code,
+                        timed_out,
+                    },
+                )?;
+            } else if timed_out {
+                writeln!(stderr, "alembicctl: agent session {session_id} timed out")
+                    .map_err(|e| CliError::Io(e.to_string()))?;
+            }
+            if exit_code != 0 {
+                return Err(CliError::Io(format!(
+                    "agent session {session_id} exited with code {exit_code}"
+                )));
+            }
+            Ok(())
+        }
+        other => Err(CliError::Io(format!(
+            "unexpected StartAgentSession response: {other:?}"
+        ))),
+    }
+}
+
 /// Parse and execute an `alembicctl` invocation using caller-provided I/O (delegating VM execution to `alembicd`).
 pub fn execute<R: BufRead, W1: Write, W2: Write>(
     args: &[String],
@@ -2819,6 +2954,29 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             handle_image_pull(&parsed.global, stdout, image_ref, alias)
         }
         Command::ImageList => handle_image_ls(&parsed.global, stdout),
+        Command::Agent {
+            volumes,
+            rootfs,
+            egress,
+            ttl_secs,
+            command,
+        } => {
+            let mut input_buf = Vec::new();
+            stdin
+                .read_to_end(&mut input_buf)
+                .map_err(|e| CliError::Io(e.to_string()))?;
+            run_agent_with_stdin(
+                &parsed.global,
+                io::Cursor::new(input_buf),
+                stdout,
+                stderr,
+                volumes,
+                rootfs,
+                egress,
+                ttl_secs,
+                command,
+            )
+        }
         Command::OverrideSign {
             spec_hash,
             egress,

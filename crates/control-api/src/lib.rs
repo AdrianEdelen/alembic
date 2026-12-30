@@ -7,15 +7,17 @@ pub use peer_cred::{
     resolve_group_gid_from_etc, resolve_user_from_passwd,
 };
 pub use server::{
-    ACCEPT_ERROR_BACKOFF, ACCEPT_POLL_INTERVAL, BackendError, BoundSocketGuard,
+    ACCEPT_ERROR_BACKOFF, ACCEPT_POLL_INTERVAL, AgentFrame, AgentIoEvent, AgentSessionExecutor,
+    AgentSessionOutcome, AgentSessionRequest, BackendError, BoundSocketGuard,
     CLIENT_TIMEOUT_SLACK_SECS, ClientRole, ControlRequest, ControlResponse, ControlResult,
-    ControlServer, DEFAULT_CONTROL_SOCKET, DEFAULT_PLANNER_SOCKET, EgressTarget, ErrorCode,
-    IMAGE_PULL_TIMEOUT_SECS, ImageManager, ImportFrame, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-    MAX_RUN_TIMEOUT_SECS, MAX_SECRET_BYTES, PulledImageInfo, SHUTDOWN_DRAIN_TIMEOUT,
-    STREAM_IO_TIMEOUT, SecretManager, SecretSummary, WorkspaceExecOutcome, WorkspaceExecRequest,
-    WorkspaceExecutor, bind_unix_socket, call_unix, call_unix_export, call_unix_import,
-    call_unix_streaming, call_unix_with_timeout, handle_unix_stream_for_role,
-    serve_unix_listener_for_role, serve_unix_listener_while,
+    ControlServer, DEFAULT_AGENT_TTL_SECS, DEFAULT_CONTROL_SOCKET, DEFAULT_PLANNER_SOCKET,
+    EgressTarget, ErrorCode, IMAGE_PULL_TIMEOUT_SECS, ImageManager, ImportFrame,
+    MAX_AGENT_TTL_SECS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_RUN_TIMEOUT_SECS,
+    MAX_SECRET_BYTES, PulledImageInfo, SHUTDOWN_DRAIN_TIMEOUT, STREAM_IO_TIMEOUT, SecretManager,
+    SecretSummary, SpawnPlannerListenerFn, WorkspaceExecOutcome, WorkspaceExecRequest,
+    WorkspaceExecutor, bind_unix_socket, call_unix, call_unix_agent, call_unix_export,
+    call_unix_import, call_unix_streaming, call_unix_with_timeout, handle_unix_stream_for_role,
+    serve_unix_listener_for_agent_session, serve_unix_listener_for_role, serve_unix_listener_while,
 };
 
 #[forbid(unsafe_code)]
@@ -24,11 +26,12 @@ mod server {
     use std::fmt;
     use std::fs::{self};
     use std::io::{self, BufRead, BufReader, Write};
+    use std::net::Shutdown;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,12 +63,16 @@ mod server {
     pub const MAX_SECRET_BYTES: usize = 64 * 1024;
     pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 60;
     pub const MAX_RUN_TIMEOUT_SECS: u64 = 570;
+    pub const DEFAULT_AGENT_TTL_SECS: u64 = 1800;
+    pub const MAX_AGENT_TTL_SECS: u64 = 7200;
     pub const IMAGE_PULL_TIMEOUT_SECS: u64 = 300;
     pub const CLIENT_TIMEOUT_SLACK_SECS: u64 = 30;
     pub const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
     pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
     pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
     pub const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+    static AGENT_SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 
     const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_CONCURRENT_CLIENTS: usize = 32;
@@ -219,6 +226,47 @@ mod server {
         fn list(&self) -> Result<Vec<PulledImageInfo>, BackendError>;
     }
 
+    /// Operator-to-guest interactive I/O event sent over `control.sock`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum AgentIoEvent {
+        Input(Vec<u8>),
+        StdinEof,
+    }
+
+    /// Server-side launch specification for an interactive zero-NIC Planner Box session.
+    #[derive(Debug, Clone)]
+    pub struct AgentSessionRequest {
+        pub session_id: String,
+        pub volumes: Vec<String>,
+        pub rootfs: String,
+        pub egress: EgressClass,
+        pub command: Vec<String>,
+        pub ttl: Duration,
+    }
+
+    /// Terminal outcome returned by an [`AgentSessionExecutor`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AgentSessionOutcome {
+        pub exit_code: i32,
+        pub timed_out: bool,
+    }
+
+    /// Callback supplied by `ControlServer` to serve a session-scoped `planner.sock` listener.
+    pub type SpawnPlannerListenerFn =
+        Box<dyn FnOnce(UnixListener, Arc<AtomicBool>) -> thread::JoinHandle<()> + Send>;
+
+    /// Pluggable server-side interactive Planner Box runner.
+    pub trait AgentSessionExecutor: Send + Sync {
+        fn run_agent_session(
+            &self,
+            req: &AgentSessionRequest,
+            input_rx: mpsc::Receiver<AgentIoEvent>,
+            on_output: &(dyn Fn(&[u8]) -> bool + Sync),
+            cancel: Arc<AtomicBool>,
+            spawn_planner_listener: SpawnPlannerListenerFn,
+        ) -> Result<AgentSessionOutcome, BackendError>;
+    }
+
     /// Caller privilege tier enforced at the Unix socket boundary (`SO_PEERCRED` + op gating).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ClientRole {
@@ -348,6 +396,15 @@ mod server {
             image_ref: String,
         },
         ImageList {},
+        StartAgentSession {
+            volumes: Vec<String>,
+            rootfs: String,
+            egress: EgressClass,
+            #[serde(default)]
+            command: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            ttl_secs: Option<u64>,
+        },
     }
 
     impl ControlRequest {
@@ -470,6 +527,20 @@ mod server {
         ImageList {
             images: Vec<PulledImageInfo>,
         },
+        AgentSession {
+            session_id: String,
+            exit_code: i32,
+            timed_out: bool,
+        },
+    }
+
+    /// Client-to-server streaming frame sent after `ControlResponse::AgentStarted`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "frame", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum AgentFrame {
+        Input { data_hex: String },
+        StdinEof {},
+        Close {},
     }
 
     /// Client-to-server streaming frame sent after `ControlRequest::ImportVolume` receives `Ready`.
@@ -505,6 +576,12 @@ mod server {
             data_hex: String,
         },
         ExportFileEnd {},
+        AgentStarted {
+            session_id: String,
+        },
+        AgentOutput {
+            data_hex: String,
+        },
         Ok {
             result: ControlResult,
         },
@@ -546,6 +623,12 @@ mod server {
         }
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum SessionKey {
+        PeerUid(u32),
+        AgentSession(String),
+    }
+
     #[derive(Default)]
     struct PlannerSession {
         read_sensitive: bool,
@@ -573,7 +656,7 @@ mod server {
 
     struct Backend<D: CoWDriver> {
         state: StateManager<D>,
-        planner_sessions: BTreeMap<u32, PlannerSession>,
+        planner_sessions: BTreeMap<SessionKey, PlannerSession>,
     }
 
     /// Thread-safe Layer 3 Control API server backing the unified atomic `StateManager` store.
@@ -583,6 +666,7 @@ mod server {
         operator_gids: Vec<u32>,
         planner_uids: Vec<u32>,
         executor: Option<Arc<dyn WorkspaceExecutor>>,
+        agent_executor: Option<Arc<dyn AgentSessionExecutor>>,
         image_manager: Option<Arc<dyn ImageManager>>,
         secret_manager: Option<Arc<dyn SecretManager>>,
         planner_limits: PlannerLimits,
@@ -610,6 +694,7 @@ mod server {
                 operator_gids: Vec::new(),
                 planner_uids,
                 executor: None,
+                agent_executor: None,
                 image_manager: None,
                 secret_manager: None,
                 planner_limits: PlannerLimits::default(),
@@ -626,6 +711,12 @@ mod server {
         /// Attach a server-side `WorkspaceExecutor` for `ControlRequest::RunWorkspace`.
         pub fn with_executor(mut self, executor: Arc<dyn WorkspaceExecutor>) -> Self {
             self.executor = Some(executor);
+            self
+        }
+
+        /// Attach a server-side `AgentSessionExecutor` for `ControlRequest::StartAgentSession`.
+        pub fn with_agent_executor(mut self, executor: Arc<dyn AgentSessionExecutor>) -> Self {
+            self.agent_executor = Some(executor);
             self
         }
 
@@ -667,7 +758,10 @@ mod server {
         /// Bind an ephemeral in-memory `SessionGrant` to `peer_uid` for `ClientRole::Planner`.
         pub fn bind_planner_session(&self, peer_uid: u32, grant: SessionGrant) {
             if let Ok(mut guard) = self.backend.lock() {
-                let sess = guard.planner_sessions.entry(peer_uid).or_default();
+                let sess = guard
+                    .planner_sessions
+                    .entry(SessionKey::PeerUid(peer_uid))
+                    .or_default();
                 sess.session_grant = Some(grant);
             }
         }
@@ -675,8 +769,36 @@ mod server {
         /// Immediately revoke any in-memory `SessionGrant` and taint state for `peer_uid`.
         pub fn revoke_planner_session(&self, peer_uid: u32) {
             if let Ok(mut guard) = self.backend.lock() {
-                guard.planner_sessions.remove(&peer_uid);
+                guard
+                    .planner_sessions
+                    .remove(&SessionKey::PeerUid(peer_uid));
             }
+        }
+
+        /// Bind an ephemeral in-memory `SessionGrant` to an interactive Planner Box session ID.
+        pub fn bind_agent_session(&self, grant: SessionGrant) {
+            if let Ok(mut guard) = self.backend.lock() {
+                let key = SessionKey::AgentSession(grant.session_id.clone());
+                let sess = guard.planner_sessions.entry(key).or_default();
+                sess.session_grant = Some(grant);
+            }
+        }
+
+        /// Immediately revoke an interactive Planner Box session's `SessionGrant` and taint state.
+        pub fn revoke_agent_session(&self, session_id: &str) {
+            if let Ok(mut guard) = self.backend.lock() {
+                guard
+                    .planner_sessions
+                    .remove(&SessionKey::AgentSession(session_id.to_string()));
+            }
+        }
+
+        /// Return `true` if `session_id` currently holds an active in-memory `SessionGrant`.
+        pub fn has_agent_session(&self, session_id: &str) -> bool {
+            self.backend.lock().is_ok_and(|g| {
+                g.planner_sessions
+                    .contains_key(&SessionKey::AgentSession(session_id.to_string()))
+            })
         }
 
         /// Return `true` if `cred` is authorized to act as `role`.
@@ -786,10 +908,54 @@ mod server {
             req: ControlRequest,
             on_chunk: &dyn Fn(&str),
         ) -> ControlResponse {
+            self.handle_request_with_session(role, &SessionKey::PeerUid(peer_uid), req, on_chunk)
+        }
+
+        fn handle_raw_line_with_session(
+            &self,
+            role: ClientRole,
+            session_key: &SessionKey,
+            raw: &[u8],
+            on_chunk: &dyn Fn(&str),
+        ) -> ControlResponse {
+            if raw.len() > MAX_REQUEST_BYTES {
+                return ControlResponse::err(
+                    ErrorCode::RequestTooLarge,
+                    format!("request exceeds {MAX_REQUEST_BYTES} byte limit"),
+                );
+            }
+            let req: ControlRequest = match serde_json::from_slice(raw) {
+                Ok(req) => req,
+                Err(err) => {
+                    return ControlResponse::err(
+                        ErrorCode::InvalidJson,
+                        format!("invalid JSON: {err}"),
+                    );
+                }
+            };
+            self.handle_request_with_session(role, session_key, req, on_chunk)
+        }
+
+        fn handle_request_with_session(
+            &self,
+            role: ClientRole,
+            session_key: &SessionKey,
+            req: ControlRequest,
+            on_chunk: &dyn Fn(&str),
+        ) -> ControlResponse {
             if !req.is_allowed_for(role) {
                 return ControlResponse::err(
                     ErrorCode::Unauthorized,
                     "operation requires operator role",
+                );
+            }
+
+            if let SessionKey::AgentSession(ref sid) = *session_key
+                && !self.has_agent_session(sid)
+            {
+                return ControlResponse::err(
+                    ErrorCode::Unauthorized,
+                    format!("agent session '{sid}' has been revoked"),
                 );
             }
 
@@ -818,7 +984,7 @@ mod server {
                         );
                     };
                     if let Some(resp) =
-                        check_planner_rate_limit(&mut guard, peer_uid, &self.planner_limits)
+                        check_planner_rate_limit(&mut guard, session_key, &self.planner_limits)
                     {
                         return resp;
                     }
@@ -854,7 +1020,7 @@ mod server {
                     self.executor.as_deref(),
                     &self.planner_limits,
                     role,
-                    peer_uid,
+                    session_key,
                     RunWorkspaceArgs {
                         volume,
                         branch_id,
@@ -876,7 +1042,7 @@ mod server {
 
             if role == ClientRole::Planner
                 && let Some(resp) =
-                    check_planner_rate_limit(&mut guard, peer_uid, &self.planner_limits)
+                    check_planner_rate_limit(&mut guard, session_key, &self.planner_limits)
             {
                 return resp;
             }
@@ -885,6 +1051,10 @@ mod server {
                 ControlRequest::RunWorkspace { .. }
                 | ControlRequest::ImagePull { .. }
                 | ControlRequest::ImageList {} => unreachable!(),
+                ControlRequest::StartAgentSession { .. } => ControlResponse::err(
+                    ErrorCode::InvalidJson,
+                    "StartAgentSession requires a streaming Unix socket connection",
+                ),
                 ControlRequest::SecretList {} => {
                     let Some(mgr) = self.secret_manager.as_deref() else {
                         return ControlResponse::err(
@@ -987,12 +1157,12 @@ mod server {
                         {
                             let vol_name = br.volume.clone();
                             if let Some(resp) =
-                                check_planner_volume_scope(&guard, peer_uid, &[&vol_name])
+                                check_planner_volume_scope(&guard, session_key, &[&vol_name])
                             {
                                 return resp;
                             }
                             if let Some(resp) =
-                                check_planner_taint_volume_read(&mut guard, peer_uid, &vol_name)
+                                check_planner_taint_volume_read(&mut guard, session_key, &vol_name)
                             {
                                 return resp;
                             }
@@ -1008,7 +1178,7 @@ mod server {
                                 } else {
                                     Vec::new()
                                 };
-                                record_planner_taint(&mut guard, peer_uid, &sens_vols, untr);
+                                record_planner_taint(&mut guard, session_key, &sens_vols, untr);
                             }
                             ControlResponse::ok(ControlResult::DiffBranchPatch {
                                 volume: bp.volume,
@@ -1044,16 +1214,17 @@ mod server {
                             .iter()
                             .map(|m| m.volume_id.as_str())
                             .collect();
-                        if let Some(resp) = check_planner_volume_scope(&guard, peer_uid, &vol_refs)
+                        if let Some(resp) =
+                            check_planner_volume_scope(&guard, session_key, &vol_refs)
                         {
                             return resp;
                         }
                         if let Some(resp) =
-                            check_planner_taint_workspace(&mut guard, peer_uid, &workspace)
+                            check_planner_taint_workspace(&mut guard, session_key, &workspace)
                         {
                             return resp;
                         }
-                        worker_session = planner_worker_grant(&guard, peer_uid);
+                        worker_session = planner_worker_grant(&guard, session_key);
                     }
                     handle_check_workspace(&mut guard, workspace, override_grant, worker_session)
                 }
@@ -1147,12 +1318,13 @@ mod server {
                             .map(|m| m.volume_id.as_str())
                             .collect();
                         vol_refs.push(&volume);
-                        if let Some(resp) = check_planner_volume_scope(&guard, peer_uid, &vol_refs)
+                        if let Some(resp) =
+                            check_planner_volume_scope(&guard, session_key, &vol_refs)
                         {
                             return resp;
                         }
                         if let Some(resp) =
-                            check_planner_taint_workspace(&mut guard, peer_uid, &workspace)
+                            check_planner_taint_workspace(&mut guard, session_key, &workspace)
                         {
                             return resp;
                         }
@@ -1161,12 +1333,12 @@ mod server {
                         {
                             return resp;
                         }
-                        worker_session = planner_worker_grant(&guard, peer_uid);
+                        worker_session = planner_worker_grant(&guard, session_key);
                     }
                     handle_branch_volume(
                         &mut guard,
                         role,
-                        peer_uid,
+                        session_key,
                         &volume,
                         &branch_id,
                         intent,
@@ -1180,12 +1352,13 @@ mod server {
                         if let Some(resp) = check_planner_branch_owner(&mut guard, &branch_id) {
                             return resp;
                         }
-                        if let Some(resp) = check_planner_volume_scope(&guard, peer_uid, &[&volume])
+                        if let Some(resp) =
+                            check_planner_volume_scope(&guard, session_key, &[&volume])
                         {
                             return resp;
                         }
                         if let Some(resp) =
-                            check_planner_taint_volume_read(&mut guard, peer_uid, &volume)
+                            check_planner_taint_volume_read(&mut guard, session_key, &volume)
                         {
                             return resp;
                         }
@@ -1200,7 +1373,7 @@ mod server {
                                 } else {
                                     Vec::new()
                                 };
-                                record_planner_taint(&mut guard, peer_uid, &sens_vols, untr);
+                                record_planner_taint(&mut guard, session_key, &sens_vols, untr);
                             }
                             ControlResponse::ok(ControlResult::DiffBranch {
                                 volume,
@@ -1302,12 +1475,15 @@ mod server {
 
     fn check_planner_rate_limit<D: CoWDriver>(
         backend: &mut Backend<D>,
-        peer_uid: u32,
+        session_key: &SessionKey,
         limits: &PlannerLimits,
     ) -> Option<ControlResponse> {
         let now = Instant::now();
         let window = limits.rate_limit_window;
-        let session = backend.planner_sessions.entry(peer_uid).or_default();
+        let session = backend
+            .planner_sessions
+            .entry(session_key.clone())
+            .or_default();
         while let Some(&front) = session.requests.front() {
             if now.saturating_duration_since(front) >= window {
                 session.requests.pop_front();
@@ -1331,11 +1507,11 @@ mod server {
 
     fn planner_worker_grant<D: CoWDriver>(
         backend: &Backend<D>,
-        peer_uid: u32,
+        session_key: &SessionKey,
     ) -> Option<SessionGrant> {
         backend
             .planner_sessions
-            .get(&peer_uid)
+            .get(session_key)
             .and_then(|s| s.session_grant.clone())
             .map(|mut g| {
                 g.is_worker = true;
@@ -1345,12 +1521,12 @@ mod server {
 
     fn check_planner_volume_scope<D: CoWDriver>(
         backend: &Backend<D>,
-        peer_uid: u32,
+        session_key: &SessionKey,
         volumes: &[&str],
     ) -> Option<ControlResponse> {
         let grant = backend
             .planner_sessions
-            .get(&peer_uid)
+            .get(session_key)
             .and_then(|s| s.session_grant.as_ref())?;
         for vol in volumes {
             if !grant.attached_volumes.iter().any(|v| v == *vol) {
@@ -1368,12 +1544,12 @@ mod server {
 
     fn check_planner_taint_volume_read<D: CoWDriver>(
         backend: &mut Backend<D>,
-        peer_uid: u32,
+        session_key: &SessionKey,
         volume: &str,
     ) -> Option<ControlResponse> {
         let (read_sensitive, read_untrusted, already_read) = backend
             .planner_sessions
-            .get(&peer_uid)
+            .get(session_key)
             .map(|s| {
                 (
                     s.read_sensitive,
@@ -1406,12 +1582,12 @@ mod server {
 
     fn check_planner_taint_workspace<D: CoWDriver>(
         backend: &mut Backend<D>,
-        peer_uid: u32,
+        session_key: &SessionKey,
         workspace: &WorkspaceReq,
     ) -> Option<ControlResponse> {
         let read_sensitive = backend
             .planner_sessions
-            .get(&peer_uid)
+            .get(session_key)
             .is_some_and(|s| s.read_sensitive);
         if workspace.egress != EgressClass::None && read_sensitive {
             return Some(ControlResponse::err(
@@ -1421,7 +1597,8 @@ mod server {
         }
         for m in &workspace.mounts {
             if m.intent.reads_volume()
-                && let Some(resp) = check_planner_taint_volume_read(backend, peer_uid, &m.volume_id)
+                && let Some(resp) =
+                    check_planner_taint_volume_read(backend, session_key, &m.volume_id)
             {
                 return Some(resp);
             }
@@ -1502,14 +1679,17 @@ mod server {
 
     fn record_planner_taint<D: CoWDriver>(
         backend: &mut Backend<D>,
-        peer_uid: u32,
+        session_key: &SessionKey,
         sensitive_vols: &[String],
         untrusted: bool,
     ) {
         if sensitive_vols.is_empty() && !untrusted {
             return;
         }
-        let sess = backend.planner_sessions.entry(peer_uid).or_default();
+        let sess = backend
+            .planner_sessions
+            .entry(session_key.clone())
+            .or_default();
         if !sensitive_vols.is_empty() {
             sess.read_sensitive = true;
             for v in sensitive_vols {
@@ -1791,7 +1971,7 @@ mod server {
     fn handle_branch_volume<D: CoWDriver>(
         backend: &mut Backend<D>,
         role: ClientRole,
-        peer_uid: u32,
+        session_key: &SessionKey,
         volume: &str,
         branch_id: &str,
         intent: BranchIntent,
@@ -1811,7 +1991,7 @@ mod server {
         ) {
             Ok((path, sens_vols, reads_untrusted)) => {
                 if role == ClientRole::Planner {
-                    record_planner_taint(backend, peer_uid, &sens_vols, reads_untrusted);
+                    record_planner_taint(backend, session_key, &sens_vols, reads_untrusted);
                 }
                 ControlResponse::ok(ControlResult::BranchVolume {
                     volume: volume.to_string(),
@@ -1850,7 +2030,7 @@ mod server {
         executor: Option<&dyn WorkspaceExecutor>,
         planner_limits: &PlannerLimits,
         role: ClientRole,
-        peer_uid: u32,
+        session_key: &SessionKey,
         mut args: RunWorkspaceArgs,
         on_chunk: &dyn Fn(&str),
     ) -> ControlResponse {
@@ -1909,7 +2089,9 @@ mod server {
 
             let mut worker_session = None;
             if role == ClientRole::Planner {
-                if let Some(resp) = check_planner_rate_limit(&mut guard, peer_uid, planner_limits) {
+                if let Some(resp) =
+                    check_planner_rate_limit(&mut guard, session_key, planner_limits)
+                {
                     return resp;
                 }
                 let mut vol_refs: Vec<&str> = args
@@ -1919,18 +2101,18 @@ mod server {
                     .map(|m| m.volume_id.as_str())
                     .collect();
                 vol_refs.push(&args.volume);
-                if let Some(resp) = check_planner_volume_scope(&guard, peer_uid, &vol_refs) {
+                if let Some(resp) = check_planner_volume_scope(&guard, session_key, &vol_refs) {
                     return resp;
                 }
                 if let Some(resp) =
-                    check_planner_taint_workspace(&mut guard, peer_uid, &args.workspace)
+                    check_planner_taint_workspace(&mut guard, session_key, &args.workspace)
                 {
                     return resp;
                 }
                 if let Some(resp) = check_planner_branch_cap(&mut guard, planner_limits) {
                     return resp;
                 }
-                worker_session = planner_worker_grant(&guard, peer_uid);
+                worker_session = planner_worker_grant(&guard, session_key);
             }
 
             let (path, sens_vols, reads_untrusted) = match admit_and_branch(
@@ -1956,7 +2138,7 @@ mod server {
             // Record planner taint BEFORE releasing the lock to prevent concurrent requests
             // from racing ahead while this workload runs.
             if role == ClientRole::Planner {
-                record_planner_taint(&mut guard, peer_uid, &sens_vols, reads_untrusted);
+                record_planner_taint(&mut guard, session_key, &sens_vols, reads_untrusted);
             }
             path
         };
@@ -2371,11 +2553,341 @@ mod server {
         }
     }
 
+    struct AgentSessionGuard<'a, D: CoWDriver> {
+        server: &'a ControlServer<D>,
+        session_id: String,
+    }
+
+    impl<D: CoWDriver> Drop for AgentSessionGuard<'_, D> {
+        fn drop(&mut self) {
+            self.server.revoke_agent_session(&self.session_id);
+        }
+    }
+
+    struct StartAgentArgs {
+        volumes: Vec<String>,
+        rootfs: String,
+        egress: EgressClass,
+        command: Vec<String>,
+        ttl_secs: Option<u64>,
+    }
+
+    fn handle_start_agent_session<D: CoWDriver + Send + 'static, R: BufRead + Send>(
+        server: &ControlServer<D>,
+        server_arc: Option<&Arc<ControlServer<D>>>,
+        reader: &mut R,
+        raw_stream: &UnixStream,
+        writer: &mut UnixStream,
+        args: StartAgentArgs,
+    ) -> io::Result<()> {
+        let Some(agent_executor) = server.agent_executor.as_deref() else {
+            return write_response(
+                writer,
+                &ControlResponse::err(
+                    ErrorCode::Internal,
+                    "control server has no AgentSessionExecutor configured",
+                ),
+            );
+        };
+        let Some(srv_arc) = server_arc else {
+            return write_response(
+                writer,
+                &ControlResponse::err(
+                    ErrorCode::Internal,
+                    "StartAgentSession requires serve_unix_listener_while server handle",
+                ),
+            );
+        };
+        if args.volumes.is_empty() {
+            return write_response(
+                writer,
+                &ControlResponse::err(
+                    ErrorCode::InvalidJson,
+                    "StartAgentSession requires at least one --volume",
+                ),
+            );
+        }
+        if let Err(detail) = validate_id(&args.rootfs) {
+            return write_response(
+                writer,
+                &ControlResponse::err(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "rootfs {:?} must be a registered alias: {detail}",
+                        args.rootfs
+                    ),
+                ),
+            );
+        }
+        let allowed_egress_policy = match &args.egress {
+            EgressClass::None => None,
+            EgressClass::Restricted { policy_id } => {
+                if let Err(detail) = validate_id(policy_id) {
+                    return write_response(
+                        writer,
+                        &ControlResponse::err(
+                            ErrorCode::PolicyDenied,
+                            format!("invalid egress policy_id {policy_id:?}: {detail}"),
+                        ),
+                    );
+                }
+                Some(policy_id.clone())
+            }
+            EgressClass::Unrestricted => {
+                return write_response(
+                    writer,
+                    &ControlResponse::err(
+                        ErrorCode::PolicyDenied,
+                        "unrestricted egress is forbidden for Planner Box sessions",
+                    ),
+                );
+            }
+        };
+
+        let seq = AGENT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let session_id = format!("agent-{}-{seq}", std::process::id());
+        let ttl = Duration::from_secs(
+            args.ttl_secs
+                .unwrap_or(DEFAULT_AGENT_TTL_SECS)
+                .clamp(1, MAX_AGENT_TTL_SECS),
+        );
+
+        let mut dedup_vols = Vec::new();
+        for v in &args.volumes {
+            if let Err(detail) = validate_id(v) {
+                return write_response(
+                    writer,
+                    &map_policy_err(HostPolicyError::InvalidId {
+                        kind: "volume",
+                        detail,
+                    }),
+                );
+            }
+            if !dedup_vols.contains(v) {
+                dedup_vols.push(v.clone());
+            }
+        }
+
+        let grant = SessionGrant {
+            session_id: session_id.clone(),
+            allowed_egress_policy,
+            attached_volumes: dedup_vols.clone(),
+            allowed_secrets: Vec::new(),
+            is_worker: false,
+            expires_at: current_epoch_s().saturating_add(ttl.as_secs()),
+        };
+
+        {
+            let Ok(mut guard) = server.backend.lock() else {
+                return write_response(
+                    writer,
+                    &ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned"),
+                );
+            };
+            let status = match guard.state.status() {
+                Ok(s) => s,
+                Err(e) => return write_response(writer, &map_state_err(e)),
+            };
+            for vol in &dedup_vols {
+                if !status.volumes.iter().any(|v| v.name == *vol) {
+                    return write_response(
+                        writer,
+                        &map_state_err(StateError::NotFound(format!("volume {vol}"))),
+                    );
+                }
+            }
+            if let Err(e) = guard.state.reconcile_policy() {
+                return write_response(
+                    writer,
+                    &ControlResponse::err(ErrorCode::StateError, e.to_string()),
+                );
+            }
+            let policy = match guard.state.policy() {
+                Ok(p) => p,
+                Err(e) => return write_response(writer, &map_state_err(e)),
+            };
+            let ws_req = WorkspaceReq {
+                id: session_id.clone(),
+                integrity: Integrity::Untrusted,
+                egress: args.egress.clone(),
+                mounts: Vec::new(),
+                secrets: Vec::new(),
+            };
+            let assembled = match assemble_authoritative_spec(
+                &policy,
+                &status,
+                ws_req,
+                None,
+                Some(grant.clone()),
+            ) {
+                Ok(v) => v,
+                Err((code, msg)) => {
+                    return write_response(writer, &ControlResponse::err(code, msg));
+                }
+            };
+            let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
+            if !decision.admitted {
+                let reasons: Vec<String> =
+                    decision.reasons.iter().map(ToString::to_string).collect();
+                return write_response(
+                    writer,
+                    &ControlResponse::policy_denied(
+                        format!(
+                            "gatekeeper denied agent session '{session_id}': {}",
+                            reasons.join("; ")
+                        ),
+                        decision.spec_hash,
+                        reasons,
+                    ),
+                );
+            }
+        }
+
+        server.bind_agent_session(grant);
+        let _session_guard = AgentSessionGuard {
+            server,
+            session_id: session_id.clone(),
+        };
+
+        let _ = raw_stream.set_read_timeout(None);
+        let _ = writer.set_write_timeout(Some(STREAM_IO_TIMEOUT));
+        write_response(
+            writer,
+            &ControlResponse::AgentStarted {
+                session_id: session_id.clone(),
+            },
+        )?;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (input_tx, input_rx) = mpsc::channel::<AgentIoEvent>();
+        let writer_mtx = Mutex::new(writer);
+
+        let srv_for_listener = Arc::clone(srv_arc);
+        let sid_for_listener = session_id.clone();
+        let spawn_planner_listener: SpawnPlannerListenerFn =
+            Box::new(move |listener, stop_flag| {
+                thread::spawn(move || {
+                    let _ = serve_unix_listener_for_agent_session(
+                        listener,
+                        srv_for_listener,
+                        sid_for_listener,
+                        move || stop_flag.load(Ordering::Acquire),
+                    );
+                })
+            });
+
+        let exec_req = AgentSessionRequest {
+            session_id: session_id.clone(),
+            volumes: dedup_vols,
+            rootfs: args.rootfs,
+            egress: args.egress,
+            command: args.command,
+            ttl,
+        };
+
+        let exec_res = std::thread::scope(|scope| {
+            let cancel_in = Arc::clone(&cancel);
+            let reader_handle = scope.spawn(move || {
+                loop {
+                    match read_bounded_line(reader, MAX_REQUEST_BYTES) {
+                        Ok(ReadFrame::Line(line)) => {
+                            let Ok(frame) = serde_json::from_slice::<AgentFrame>(&line) else {
+                                cancel_in.store(true, Ordering::Release);
+                                break;
+                            };
+                            match frame {
+                                AgentFrame::Input { data_hex } => {
+                                    if let Ok(bytes) = decode_hex_vec(&data_hex) {
+                                        let _ = input_tx.send(AgentIoEvent::Input(bytes));
+                                    } else {
+                                        cancel_in.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                                AgentFrame::StdinEof {} => {
+                                    let _ = input_tx.send(AgentIoEvent::StdinEof);
+                                }
+                                AgentFrame::Close {} => {
+                                    cancel_in.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(ReadFrame::Eof | ReadFrame::TooLarge) | Err(_) => {
+                            cancel_in.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let on_output = |bytes: &[u8]| -> bool {
+                let Ok(mut w) = writer_mtx.lock() else {
+                    cancel.store(true, Ordering::Release);
+                    return false;
+                };
+                let frame = ControlResponse::AgentOutput {
+                    data_hex: encode_hex(bytes),
+                };
+                if write_response(&mut *w, &frame).is_err() {
+                    cancel.store(true, Ordering::Release);
+                    return false;
+                }
+                true
+            };
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                agent_executor.run_agent_session(
+                    &exec_req,
+                    input_rx,
+                    &on_output,
+                    Arc::clone(&cancel),
+                    spawn_planner_listener,
+                )
+            }));
+            cancel.store(true, Ordering::Release);
+            let _ = raw_stream.shutdown(Shutdown::Read);
+            let _ = reader_handle.join();
+            res
+        });
+
+        drop(_session_guard);
+
+        let resp = match exec_res {
+            Ok(Ok(outcome)) => ControlResponse::ok(ControlResult::AgentSession {
+                session_id,
+                exit_code: outcome.exit_code,
+                timed_out: outcome.timed_out,
+            }),
+            Ok(Err(err)) => {
+                let (code, msg) = err.into_error_parts();
+                ControlResponse::err(code, msg)
+            }
+            Err(_) => ControlResponse::err(
+                ErrorCode::Internal,
+                "agent session executor panicked; session revoked",
+            ),
+        };
+        if let Ok(mut w) = writer_mtx.lock() {
+            let _ = write_response(&mut *w, &resp);
+        }
+        Ok(())
+    }
+
     /// Handle a single connected Unix domain socket client under `role`.
     /// Enforces `SO_PEERCRED` peer-UID/group authorization for `role` before reading any request bytes.
-    pub fn handle_unix_stream_for_role<D: CoWDriver>(
+    pub fn handle_unix_stream_for_role<D: CoWDriver + Send + 'static>(
         stream: UnixStream,
         server: &ControlServer<D>,
+        role: ClientRole,
+    ) -> io::Result<()> {
+        handle_unix_stream_inner(stream, server, None, role)
+    }
+
+    fn handle_unix_stream_inner<D: CoWDriver + Send + 'static>(
+        stream: UnixStream,
+        server: &ControlServer<D>,
+        server_arc: Option<&Arc<ControlServer<D>>>,
         role: ClientRole,
     ) -> io::Result<()> {
         let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
@@ -2405,7 +2917,9 @@ mod server {
             }
         };
 
+        let raw_stream = stream.try_clone()?;
         let mut reader = BufReader::new(stream);
+        let session_key = SessionKey::PeerUid(peer_uid);
 
         loop {
             match read_bounded_line(&mut reader, MAX_REQUEST_BYTES)? {
@@ -2427,14 +2941,7 @@ mod server {
                                 max_bytes,
                                 max_entries,
                             } => {
-                                if !ControlRequest::is_allowed_for(
-                                    &ControlRequest::ImportVolume {
-                                        volume: String::new(),
-                                        max_bytes: None,
-                                        max_entries: None,
-                                    },
-                                    role,
-                                ) {
+                                if role != ClientRole::Operator {
                                     write_response(
                                         &mut writer,
                                         &ControlResponse::err(
@@ -2458,13 +2965,7 @@ mod server {
                                 break;
                             }
                             ControlRequest::ExportVolume { volume, snapshot } => {
-                                if !ControlRequest::is_allowed_for(
-                                    &ControlRequest::ExportVolume {
-                                        volume: String::new(),
-                                        snapshot: None,
-                                    },
-                                    role,
-                                ) {
+                                if role != ClientRole::Operator {
                                     write_response(
                                         &mut writer,
                                         &ControlResponse::err(
@@ -2477,6 +2978,39 @@ mod server {
                                 let _ = reader.get_ref().set_read_timeout(Some(STREAM_IO_TIMEOUT));
                                 let _ = writer.set_write_timeout(Some(STREAM_IO_TIMEOUT));
                                 handle_streamed_export(server, &mut writer, volume, snapshot)?;
+                                break;
+                            }
+                            ControlRequest::StartAgentSession {
+                                volumes,
+                                rootfs,
+                                egress,
+                                command,
+                                ttl_secs,
+                            } => {
+                                if role != ClientRole::Operator {
+                                    write_response(
+                                        &mut writer,
+                                        &ControlResponse::err(
+                                            ErrorCode::Unauthorized,
+                                            "operation requires operator role",
+                                        ),
+                                    )?;
+                                    continue;
+                                }
+                                handle_start_agent_session(
+                                    server,
+                                    server_arc,
+                                    &mut reader,
+                                    &raw_stream,
+                                    &mut writer,
+                                    StartAgentArgs {
+                                        volumes,
+                                        rootfs,
+                                        egress,
+                                        command,
+                                        ttl_secs,
+                                    },
+                                )?;
                                 break;
                             }
                             _ => {}
@@ -2492,7 +3026,7 @@ mod server {
                         }
                     };
                     let resp =
-                        server.handle_raw_line_as_peer_streaming(role, peer_uid, &line, &on_chunk);
+                        server.handle_raw_line_with_session(role, &session_key, &line, &on_chunk);
                     write_response(&mut writer, &resp)?;
                 }
             }
@@ -2578,7 +3112,118 @@ mod server {
             let srv = Arc::clone(&server);
             thread::spawn(move || {
                 let _guard = guard;
-                let _ = handle_unix_stream_for_role(stream, &srv, role);
+                let _ = handle_unix_stream_inner(stream, &srv, Some(&srv), role);
+            });
+        }
+        let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        while active.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+            thread::sleep(ACCEPT_POLL_INTERVAL);
+        }
+        Ok(())
+    }
+
+    /// Serve a session-scoped `ClientRole::Planner` listener (bound to a Planner Box `AF_VSOCK`
+    /// host socket). Verifies the peer is the daemon's own effective UID and fails closed whenever
+    /// `session_id` has been revoked.
+    pub fn serve_unix_listener_for_agent_session<D: CoWDriver + Send + 'static>(
+        listener: UnixListener,
+        server: Arc<ControlServer<D>>,
+        session_id: String,
+        is_shutdown: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let active = Arc::new(AtomicUsize::new(0));
+        let expected_uid = peer_cred::current_euid();
+        let session_key = SessionKey::AgentSession(session_id.clone());
+        while !is_shutdown() {
+            let stream = match listener.accept() {
+                Ok((s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    s
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                    continue;
+                }
+                Err(_) => {
+                    thread::sleep(ACCEPT_ERROR_BACKOFF);
+                    continue;
+                }
+            };
+            let Some(guard) = try_acquire_client(&active) else {
+                drop(stream);
+                continue;
+            };
+            let srv = Arc::clone(&server);
+            let sk = session_key.clone();
+            let sid = session_id.clone();
+            thread::spawn(move || {
+                let _guard = guard;
+                let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+                let Ok(mut writer) = stream.try_clone() else {
+                    return;
+                };
+                match peer_cred::peer_cred(&stream) {
+                    Ok(cred) if cred.uid == expected_uid => {}
+                    _ => {
+                        let _ = write_response(
+                            &mut writer,
+                            &ControlResponse::err(
+                                ErrorCode::Unauthorized,
+                                "agent planner vsock peer UID mismatch",
+                            ),
+                        );
+                        return;
+                    }
+                }
+                let mut reader = BufReader::new(stream);
+                loop {
+                    match read_bounded_line(&mut reader, MAX_REQUEST_BYTES) {
+                        Ok(ReadFrame::Eof) => break,
+                        Ok(ReadFrame::TooLarge) => {
+                            let _ = write_response(
+                                &mut writer,
+                                &ControlResponse::err(
+                                    ErrorCode::RequestTooLarge,
+                                    format!("request exceeds {MAX_REQUEST_BYTES} byte limit"),
+                                ),
+                            );
+                            break;
+                        }
+                        Ok(ReadFrame::Line(line)) => {
+                            if !srv.has_agent_session(&sid) {
+                                let _ = write_response(
+                                    &mut writer,
+                                    &ControlResponse::err(
+                                        ErrorCode::Unauthorized,
+                                        format!("agent session '{sid}' has been revoked"),
+                                    ),
+                                );
+                                break;
+                            }
+                            let chunk_writer = Mutex::new(&mut writer);
+                            let on_chunk = |data: &str| {
+                                if let Ok(mut w) = chunk_writer.lock() {
+                                    let frame = ControlResponse::Chunk {
+                                        data: data.to_string(),
+                                    };
+                                    let _ = write_response(&mut *w, &frame);
+                                }
+                            };
+                            let resp = srv.handle_raw_line_with_session(
+                                ClientRole::Planner,
+                                &sk,
+                                &line,
+                                &on_chunk,
+                            );
+                            if write_response(&mut writer, &resp).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
             });
         }
         let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
@@ -2855,5 +3500,131 @@ mod server {
                 }
             }
         }
+    }
+
+    /// Perform an interactive `StartAgentSession` RPC over `socket_path`.
+    /// Streams bytes from `stdin_reader` as `AgentFrame::Input` (emitting `AgentFrame::StdinEof`
+    /// on EOF without closing the session), and invokes `on_output` for every sanitized guest
+    /// PTY chunk before returning the terminal `Ok` or `Error` response.
+    ///
+    /// Takes `stdin_reader: R + 'static` so a blocking interactive TTY read never stalls process
+    /// exit once the microVM terminates.
+    pub fn call_unix_agent<R, F>(
+        socket_path: &Path,
+        req: &ControlRequest,
+        mut stdin_reader: R,
+        mut on_output: F,
+    ) -> io::Result<ControlResponse>
+    where
+        R: io::Read + Send + 'static,
+        F: FnMut(&[u8]) -> io::Result<()>,
+    {
+        let mut writer = UnixStream::connect(socket_path)?;
+        let _ = writer.set_read_timeout(None);
+        let _ = writer.set_write_timeout(Some(STREAM_IO_TIMEOUT));
+        if let Err(err) = write_json_line(&mut writer, req)
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            )
+        {
+            return Err(err);
+        }
+
+        let mut reader = BufReader::new(writer.try_clone()?);
+        match read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)? {
+            ReadFrame::Line(bytes) => {
+                let resp: ControlResponse =
+                    serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                match resp {
+                    ControlResponse::AgentStarted { .. } => {}
+                    terminal => return Ok(terminal),
+                }
+            }
+            ReadFrame::Eof => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control server closed connection before AgentStarted",
+                ));
+            }
+            ReadFrame::TooLarge => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "AgentStarted frame too large",
+                ));
+            }
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_in = Arc::clone(&done);
+        let mut tx = writer;
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                if done_in.load(Ordering::Acquire) {
+                    break;
+                }
+                match stdin_reader.read(&mut buf) {
+                    Ok(0) => {
+                        let _ = write_json_line(&mut tx, &AgentFrame::StdinEof {});
+                        break;
+                    }
+                    Ok(n) => {
+                        let frame = AgentFrame::Input {
+                            data_hex: encode_hex(&buf[..n]),
+                        };
+                        if write_json_line(&mut tx, &frame).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        let _ = write_json_line(&mut tx, &AgentFrame::Close {});
+                        break;
+                    }
+                }
+            }
+        });
+
+        let result = loop {
+            match read_bounded_line(&mut reader, MAX_RESPONSE_BYTES) {
+                Ok(ReadFrame::Line(bytes)) => {
+                    let resp: ControlResponse = match serde_json::from_slice(&bytes) {
+                        Ok(r) => r,
+                        Err(e) => break Err(io::Error::other(e)),
+                    };
+                    match resp {
+                        ControlResponse::AgentOutput { data_hex } => {
+                            let decoded = match decode_hex_vec(&data_hex) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    break Err(io::Error::new(io::ErrorKind::InvalidData, e));
+                                }
+                            };
+                            if let Err(e) = on_output(&decoded) {
+                                break Err(e);
+                            }
+                        }
+                        terminal => break Ok(terminal),
+                    }
+                }
+                Ok(ReadFrame::Eof) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "control server closed connection during agent session",
+                    ));
+                }
+                Ok(ReadFrame::TooLarge) => {
+                    break Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "agent output frame too large",
+                    ));
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        done.store(true, Ordering::Release);
+        let _ = reader.get_ref().shutdown(Shutdown::Both);
+        result
     }
 }

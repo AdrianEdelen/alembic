@@ -3226,3 +3226,216 @@ fn bidirectional_planner_tainting_and_volume_scoped_session_grant() {
     ));
     let _ = fs::remove_dir_all(&r4);
 }
+
+#[test]
+fn start_agent_session_enforces_scope_revocation_and_streams_io() {
+    use alembic_control_api::{
+        AgentIoEvent, AgentSessionExecutor, AgentSessionOutcome, AgentSessionRequest,
+        SpawnPlannerListenerFn, call_unix_agent,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    struct FakeAgentExecutor {
+        planner_sock_slot: std::sync::Mutex<Option<std::path::PathBuf>>,
+    }
+
+    impl AgentSessionExecutor for FakeAgentExecutor {
+        fn run_agent_session(
+            &self,
+            req: &AgentSessionRequest,
+            input_rx: mpsc::Receiver<AgentIoEvent>,
+            on_output: &(dyn Fn(&[u8]) -> bool + Sync),
+            _cancel: Arc<AtomicBool>,
+            spawn_planner_listener: SpawnPlannerListenerFn,
+        ) -> Result<AgentSessionOutcome, alembic_control_api::BackendError> {
+            let pl_sock = std::env::temp_dir().join(format!(
+                "alembic-test-agent-pl-{}-{}.sock",
+                std::process::id(),
+                req.session_id
+            ));
+            let _ = fs::remove_file(&pl_sock);
+            let listener = UnixListener::bind(&pl_sock).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let pl_thread = spawn_planner_listener(listener, Arc::clone(&stop));
+            *self.planner_sock_slot.lock().unwrap() = Some(pl_sock.clone());
+
+            // Attached volume check succeeds, unattached volume denied, operator commit denied.
+            let ok_check = call_unix(
+                &pl_sock,
+                &ControlRequest::CheckWorkspace {
+                    workspace: WorkspaceReq {
+                        id: "w1".into(),
+                        integrity: Integrity::Untrusted,
+                        egress: EgressClass::None,
+                        mounts: vec![MountSpec {
+                            volume_id: "repo".into(),
+                            intent: MountIntent::BranchCommit,
+                            branch_id: Some("b1".into()),
+                        }],
+                        secrets: vec![],
+                    },
+                    override_grant: None,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                ok_check,
+                ControlResponse::Ok {
+                    result: ControlResult::CheckWorkspace { admitted: true, .. }
+                }
+            ));
+
+            let unattached = call_unix(
+                &pl_sock,
+                &ControlRequest::CheckWorkspace {
+                    workspace: WorkspaceReq {
+                        id: "w2".into(),
+                        integrity: Integrity::Untrusted,
+                        egress: EgressClass::None,
+                        mounts: vec![MountSpec {
+                            volume_id: "vault".into(),
+                            intent: MountIntent::Ro,
+                            branch_id: None,
+                        }],
+                        secrets: vec![],
+                    },
+                    override_grant: None,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                unattached,
+                ControlResponse::Error {
+                    code: ErrorCode::PolicyDenied,
+                    ..
+                }
+            ));
+
+            let commit_denied = call_unix(
+                &pl_sock,
+                &ControlRequest::CommitBranch {
+                    volume: "repo".into(),
+                    branch_id: "b1".into(),
+                    declassify: false,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                commit_denied,
+                ControlResponse::Error {
+                    code: ErrorCode::Unauthorized,
+                    ..
+                }
+            ));
+
+            // Echo input bytes back to operator.
+            if let Ok(AgentIoEvent::Input(data)) =
+                input_rx.recv_timeout(std::time::Duration::from_secs(2))
+            {
+                assert!(on_output(&data));
+            }
+            assert!(on_output(b"DONE"));
+
+            stop.store(true, Ordering::Release);
+            let _ = pl_thread.join();
+            let _ = fs::remove_file(&pl_sock);
+            Ok(AgentSessionOutcome {
+                exit_code: 0,
+                timed_out: false,
+            })
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("alembic-agent-session-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let state_root = root.join("state");
+    let mut state = StateManager::open(&state_root, DirCopyDriver).unwrap();
+    state
+        .init_volume_with_policy(
+            "repo",
+            VolumeMode::Branchable,
+            Sensitivity::Sensitive,
+            Integrity::Trusted,
+        )
+        .unwrap();
+    state
+        .init_volume_with_policy(
+            "vault",
+            VolumeMode::Branchable,
+            Sensitivity::Sensitive,
+            Integrity::Trusted,
+        )
+        .unwrap();
+
+    let sock = root.join("control.sock");
+    let fake_exec = Arc::new(FakeAgentExecutor {
+        planner_sock_slot: std::sync::Mutex::new(None),
+    });
+    let server = Arc::new(ControlServer::new(state).with_agent_executor(fake_exec));
+    let srv_check = Arc::clone(&server);
+    let listener = UnixListener::bind(&sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+    });
+
+    let mut received = Vec::new();
+    let resp = call_unix_agent(
+        &sock,
+        &ControlRequest::StartAgentSession {
+            volumes: vec!["repo".into()],
+            rootfs: "py-agent".into(),
+            egress: EgressClass::None,
+            command: vec!["python3".into()],
+            ttl_secs: Some(30),
+        },
+        std::io::Cursor::new(b"PING:".to_vec()),
+        |chunk| {
+            received.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let session_id = match resp {
+        ControlResponse::Ok {
+            result:
+                ControlResult::AgentSession {
+                    session_id,
+                    exit_code: 0,
+                    timed_out: false,
+                },
+        } => session_id,
+        other => panic!("expected clean AgentSession response, got {other:?}"),
+    };
+    assert_eq!(received, b"PING:DONE");
+    assert!(
+        !srv_check.has_agent_session(&session_id),
+        "SessionGrant must be revoked immediately after exit"
+    );
+
+    // Unrestricted egress must be rejected before launch.
+    let denied = call_unix_agent(
+        &sock,
+        &ControlRequest::StartAgentSession {
+            volumes: vec!["repo".into()],
+            rootfs: "py-agent".into(),
+            egress: EgressClass::Unrestricted,
+            command: vec![],
+            ttl_secs: None,
+        },
+        std::io::empty(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(matches!(
+        denied,
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            ..
+        }
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}

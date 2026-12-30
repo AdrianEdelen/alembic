@@ -4,15 +4,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Permissions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use alembic_control_api::{
-    BackendError, ImageManager, PulledImageInfo, SecretManager, SecretSummary,
+    AgentIoEvent, AgentSessionExecutor, AgentSessionOutcome, AgentSessionRequest, BackendError,
+    ImageManager, PulledImageInfo, SecretManager, SecretSummary, SpawnPlannerListenerFn,
     WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
 };
 use alembic_egress_proxy::{
@@ -29,8 +33,10 @@ use alembic_secret_broker::{
 };
 use alembic_vmm::{
     BoxConfig, DEFAULT_BOX_CPUS, DEFAULT_BOX_MEMORY_MIB, DEFAULT_EGRESS_GUEST_LOCAL_PORT,
-    DEFAULT_EGRESS_VSOCK_PORT, EgressVsockBridge, ResourceLimits, StateMount,
-    cgroup::detect_cgroup_parent, create_private_run_dir, next_vsock_cid, run_ephemeral_streaming,
+    DEFAULT_EGRESS_VSOCK_PORT, DEFAULT_PLANNER_VSOCK_PORT, DEFAULT_PTY_VSOCK_PORT,
+    EgressVsockBridge, HostVsockBridge, PtySanitizer, ResourceLimits, StateMount, boot_box,
+    cgroup::detect_cgroup_parent, create_private_run_dir, next_vsock_cid, parse_guest_exit_code,
+    run_ephemeral_streaming, stop_box,
 };
 use serde::{Deserialize, Serialize};
 use state_btrfs::{
@@ -537,6 +543,117 @@ impl VmmWorkspaceExecutor {
 }
 
 impl VmmWorkspaceExecutor {
+    fn spawn_egress_proxy_for_policy(
+        &self,
+        pol: EgressPolicy,
+        cid: u32,
+        run_dir: &Path,
+    ) -> Result<(EgressProxyHandle, EgressVsockBridge), BackendError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut proxy_cfg = {
+            let mut cfg = ProxyConfig::new(pol);
+            cfg.allow_private_ips_for_test = self.allow_private_ips_for_test;
+            cfg
+        };
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let mut proxy_cfg = ProxyConfig::new(pol);
+        proxy_cfg.extra_ca_pem = self.extra_ca_pem.clone();
+        let consumer_id = format!("egress-{}", proxy_cfg.policy.policy_id);
+        for target in &proxy_cfg.policy.allowed_targets {
+            let Some(ref auth) = target.auth_header else {
+                continue;
+            };
+            let Some((vault, _)) = &self.secret_vault else {
+                return Err(BackendError::PolicyDenied(format!(
+                    "egress policy '{}' declares auth_header secret '{}' but alembicd has no secret_vault configured (fail closed)",
+                    proxy_cfg.policy.policy_id, auth.secret_id
+                )));
+            };
+            let secret_bytes = {
+                let guard = vault.lock().map_err(|_| {
+                    BackendError::Internal("secret vault lock poisoned".to_string())
+                })?;
+                guard
+                    .unseal_for_consumer(
+                        &auth.secret_id,
+                        &consumer_id,
+                        std::slice::from_ref(&auth.secret_id),
+                    )
+                    .map_err(|e| {
+                        BackendError::PolicyDenied(format!(
+                            "failed unsealing egress auth_header secret '{}': {e}",
+                            auth.secret_id
+                        ))
+                    })?
+            };
+            let secret_str = std::str::from_utf8(&secret_bytes).map_err(|_| {
+                BackendError::PolicyDenied(format!(
+                    "egress auth_header secret '{}' is not valid UTF-8",
+                    auth.secret_id
+                ))
+            })?;
+            let resolved_hdr = ResolvedAuthHeader::from_prefix_and_secret(
+                auth.header_name.clone(),
+                &auth.value_prefix,
+                secret_str,
+            );
+            validate_injected_header_name(&resolved_hdr.header_name)
+                .map_err(BackendError::PolicyDenied)?;
+            validate_injected_header_value(&resolved_hdr.header_value)
+                .map_err(BackendError::PolicyDenied)?;
+            let norm_host = normalize_domain_host(&target.host).ok_or_else(|| {
+                BackendError::PolicyDenied(format!(
+                    "invalid egress auth_header target host {:?}",
+                    target.host
+                ))
+            })?;
+            proxy_cfg
+                .injected_headers
+                .insert((norm_host, target.port), resolved_hdr);
+        }
+
+        let proxy = Arc::new(match &self.dns_resolver {
+            Some(resolver) => {
+                ProxyServer::try_new(proxy_cfg, Arc::clone(resolver)).map_err(|e| {
+                    BackendError::Internal(format!("invalid egress proxy TLS config: {e}"))
+                })?
+            }
+            None => ProxyServer::try_new(proxy_cfg, Arc::new(SystemDnsResolver)).map_err(|e| {
+                BackendError::Internal(format!("invalid egress proxy TLS config: {e}"))
+            })?,
+        });
+
+        let egress_sock = run_dir.join(format!("vsock.sock_{DEFAULT_EGRESS_VSOCK_PORT}"));
+        let _ = fs::remove_file(&egress_sock);
+        let listener = UnixListener::bind(&egress_sock).map_err(|e| {
+            BackendError::Internal(format!("bind egress socket {}: {e}", egress_sock.display()))
+        })?;
+        fs::set_permissions(&egress_sock, Permissions::from_mode(0o600)).map_err(|e| {
+            BackendError::Internal(format!(
+                "chmod egress socket {}: {e}",
+                egress_sock.display()
+            ))
+        })?;
+        let handle = EgressProxyHandle::spawn(listener, proxy);
+        let bridge = EgressVsockBridge {
+            cid,
+            host_vsock_port: DEFAULT_EGRESS_VSOCK_PORT,
+            guest_local_port: DEFAULT_EGRESS_GUEST_LOCAL_PORT,
+        };
+        Ok((handle, bridge))
+    }
+
+    fn bind_private_vsock_listener(path: &Path, label: &str) -> Result<UnixListener, BackendError> {
+        let _ = fs::remove_file(path);
+        let listener = UnixListener::bind(path).map_err(|e| {
+            BackendError::Internal(format!("bind {label} socket {}: {e}", path.display()))
+        })?;
+        fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(|e| {
+            BackendError::Internal(format!("chmod {label} socket {}: {e}", path.display()))
+        })?;
+        Ok(listener)
+    }
+
     fn execute_inner(
         &self,
         req: &WorkspaceExecRequest,
@@ -594,101 +711,13 @@ impl VmmWorkspaceExecutor {
         })?;
         let run_dir = _run_guard.path().to_path_buf();
 
-        let mut egress_proxy_handle: Option<EgressProxyHandle> = None;
-        let mut egress_bridge: Option<EgressVsockBridge> = None;
-        if let Some(pol) = egress_pol {
-            #[cfg(any(test, feature = "test-hooks"))]
-            let mut proxy_cfg = {
-                let mut cfg = ProxyConfig::new(pol);
-                cfg.allow_private_ips_for_test = self.allow_private_ips_for_test;
-                cfg
-            };
-            #[cfg(not(any(test, feature = "test-hooks")))]
-            let mut proxy_cfg = ProxyConfig::new(pol);
-            proxy_cfg.extra_ca_pem = self.extra_ca_pem.clone();
-            let consumer_id = format!("egress-{}", proxy_cfg.policy.policy_id);
-            for target in &proxy_cfg.policy.allowed_targets {
-                let Some(ref auth) = target.auth_header else {
-                    continue;
-                };
-                let Some((vault, _)) = &self.secret_vault else {
-                    return Err(BackendError::PolicyDenied(format!(
-                        "egress policy '{}' declares auth_header secret '{}' but alembicd has no secret_vault configured (fail closed)",
-                        proxy_cfg.policy.policy_id, auth.secret_id
-                    )));
-                };
-                let secret_bytes = {
-                    let guard = vault.lock().map_err(|_| {
-                        BackendError::Internal("secret vault lock poisoned".to_string())
-                    })?;
-                    guard
-                        .unseal_for_consumer(
-                            &auth.secret_id,
-                            &consumer_id,
-                            std::slice::from_ref(&auth.secret_id),
-                        )
-                        .map_err(|e| {
-                            BackendError::PolicyDenied(format!(
-                                "failed unsealing egress auth_header secret '{}': {e}",
-                                auth.secret_id
-                            ))
-                        })?
-                };
-                let secret_str = std::str::from_utf8(&secret_bytes).map_err(|_| {
-                    BackendError::PolicyDenied(format!(
-                        "egress auth_header secret '{}' is not valid UTF-8",
-                        auth.secret_id
-                    ))
-                })?;
-                let resolved_hdr = ResolvedAuthHeader::from_prefix_and_secret(
-                    auth.header_name.clone(),
-                    &auth.value_prefix,
-                    secret_str,
-                );
-                validate_injected_header_name(&resolved_hdr.header_name)
-                    .map_err(BackendError::PolicyDenied)?;
-                validate_injected_header_value(&resolved_hdr.header_value)
-                    .map_err(BackendError::PolicyDenied)?;
-                let norm_host = normalize_domain_host(&target.host).ok_or_else(|| {
-                    BackendError::PolicyDenied(format!(
-                        "invalid egress auth_header target host {:?}",
-                        target.host
-                    ))
-                })?;
-                proxy_cfg
-                    .injected_headers
-                    .insert((norm_host, target.port), resolved_hdr);
+        let (egress_proxy_handle, egress_bridge) = match egress_pol {
+            Some(pol) => {
+                let (h, b) = self.spawn_egress_proxy_for_policy(pol, next_vsock_cid(), &run_dir)?;
+                (Some(h), Some(b))
             }
-
-            let proxy =
-                Arc::new(match &self.dns_resolver {
-                    Some(resolver) => ProxyServer::try_new(proxy_cfg, Arc::clone(resolver))
-                        .map_err(|e| {
-                            BackendError::Internal(format!("invalid egress proxy TLS config: {e}"))
-                        })?,
-                    None => ProxyServer::try_new(proxy_cfg, Arc::new(SystemDnsResolver)).map_err(
-                        |e| BackendError::Internal(format!("invalid egress proxy TLS config: {e}")),
-                    )?,
-                });
-
-            let egress_sock = run_dir.join(format!("vsock.sock_{DEFAULT_EGRESS_VSOCK_PORT}"));
-            let _ = fs::remove_file(&egress_sock);
-            let listener = UnixListener::bind(&egress_sock).map_err(|e| {
-                BackendError::Internal(format!("bind egress socket {}: {e}", egress_sock.display()))
-            })?;
-            fs::set_permissions(&egress_sock, Permissions::from_mode(0o600)).map_err(|e| {
-                BackendError::Internal(format!(
-                    "chmod egress socket {}: {e}",
-                    egress_sock.display()
-                ))
-            })?;
-            egress_proxy_handle = Some(EgressProxyHandle::spawn(listener, proxy));
-            egress_bridge = Some(EgressVsockBridge {
-                cid: next_vsock_cid(),
-                host_vsock_port: DEFAULT_EGRESS_VSOCK_PORT,
-                guest_local_port: DEFAULT_EGRESS_GUEST_LOCAL_PORT,
-            });
-        }
+            None => (None, None),
+        };
 
         let mut limits = ResourceLimits::default_for_box(DEFAULT_BOX_MEMORY_MIB);
         limits.strict =
@@ -724,6 +753,238 @@ impl VmmWorkspaceExecutor {
             exit_code: outcome.exit_code,
             output: outcome.serial_log,
         })
+    }
+}
+
+impl AgentSessionExecutor for VmmWorkspaceExecutor {
+    fn run_agent_session(
+        &self,
+        req: &AgentSessionRequest,
+        input_rx: mpsc::Receiver<AgentIoEvent>,
+        on_output: &(dyn Fn(&[u8]) -> bool + Sync),
+        cancel: Arc<AtomicBool>,
+        spawn_planner_listener: SpawnPlannerListenerFn,
+    ) -> Result<AgentSessionOutcome, BackendError> {
+        let rootfs_dir = self.resolve_rootfs(Some(&req.rootfs))?;
+        let egress_pol = match &req.egress {
+            EgressClass::None => None,
+            EgressClass::Unrestricted => {
+                return Err(BackendError::PolicyDenied(
+                    "unrestricted egress is forbidden for Planner Box sessions".to_string(),
+                ));
+            }
+            EgressClass::Restricted { policy_id } => {
+                let Some(pol) = self.egress_policies.get(policy_id) else {
+                    return Err(BackendError::PolicyDenied(format!(
+                        "restricted egress policy '{policy_id}' has no allowlisted targets in alembicd (fail closed)"
+                    )));
+                };
+                if pol.allowed_targets.is_empty() {
+                    return Err(BackendError::PolicyDenied(format!(
+                        "restricted egress policy '{policy_id}' has empty allowlist (fail closed)"
+                    )));
+                }
+                Some(pol.clone())
+            }
+        };
+
+        if egress_pol.is_some()
+            && let Some(ca_pem) = self.extra_ca_pem.as_deref()
+        {
+            build_tls_client_config(Some(ca_pem)).map_err(|e| {
+                BackendError::Internal(format!("invalid extra_ca_pem configuration: {e}"))
+            })?;
+        }
+
+        let _run_guard = create_private_run_dir(&self.runtime_dir, "agent").map_err(|e| {
+            BackendError::Internal(format!(
+                "create agent run dir under {}: {e}",
+                self.runtime_dir.display()
+            ))
+        })?;
+        let run_dir = _run_guard.path().to_path_buf();
+        let cid = next_vsock_cid();
+
+        let (egress_proxy_handle, egress_bridge) = match egress_pol {
+            Some(pol) => {
+                let (h, b) = self.spawn_egress_proxy_for_policy(pol, cid, &run_dir)?;
+                (Some(h), Some(b))
+            }
+            None => (None, None),
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let planner_sock = run_dir.join(format!("vsock.sock_{DEFAULT_PLANNER_VSOCK_PORT}"));
+        let planner_listener = Self::bind_private_vsock_listener(&planner_sock, "planner")?;
+        let planner_thread = spawn_planner_listener(planner_listener, Arc::clone(&stop_flag));
+
+        let pty_sock = run_dir.join(format!("vsock.sock_{DEFAULT_PTY_VSOCK_PORT}"));
+        let pty_listener = Self::bind_private_vsock_listener(&pty_sock, "pty")?;
+        pty_listener
+            .set_nonblocking(true)
+            .map_err(|e| BackendError::Internal(format!("set pty listener nonblocking: {e}")))?;
+
+        let mut limits = ResourceLimits::default_for_box(DEFAULT_BOX_MEMORY_MIB);
+        limits.strict =
+            self.cgroup_strict || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
+
+        let cfg = BoxConfig {
+            kernel: self.assets.kernel.clone(),
+            initramfs: self.assets.initramfs.clone(),
+            rootfs_dir,
+            state: None,
+            secrets_dir: None,
+            vsock: None,
+            egress_vsock: egress_bridge,
+            planner_vsock: Some(HostVsockBridge {
+                cid,
+                host_vsock_port: DEFAULT_PLANNER_VSOCK_PORT,
+            }),
+            pty_vsock: Some(HostVsockBridge {
+                cid,
+                host_vsock_port: DEFAULT_PTY_VSOCK_PORT,
+            }),
+            memory_mib: DEFAULT_BOX_MEMORY_MIB,
+            cpus: DEFAULT_BOX_CPUS,
+            limits: Some(limits),
+            runtime_dir: run_dir,
+            command_override: req.command.clone(),
+            cloud_hypervisor_bin: self.assets.cloud_hypervisor_bin.clone(),
+            virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
+        };
+
+        let mut running = match boot_box(&cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = planner_thread.join();
+                drop(egress_proxy_handle);
+                return Err(BackendError::Internal(e.to_string()));
+            }
+        };
+
+        let serial_log_path = running.layout().serial_log.clone();
+        let deadline = Instant::now() + req.ttl;
+        let stop_pty = Arc::clone(&stop_flag);
+        let cancel_pty = Arc::clone(&cancel);
+
+        let outcome = std::thread::scope(|scope| {
+            let pty_handle = scope.spawn(move || {
+                let mut stream = loop {
+                    if stop_pty.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match pty_listener.accept() {
+                        Ok((s, _)) => {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+                            break s;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => return,
+                    }
+                };
+
+                let Ok(mut stream_tx) = stream.try_clone() else {
+                    return;
+                };
+                let stop_in = Arc::clone(&stop_pty);
+                let in_handle = thread::spawn(move || {
+                    loop {
+                        if stop_in.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match input_rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(AgentIoEvent::Input(bytes)) => {
+                                if stream_tx.write_all(&bytes).is_err() {
+                                    break;
+                                }
+                                let _ = stream_tx.flush();
+                            }
+                            Ok(AgentIoEvent::StdinEof) => {
+                                // Piped stdin reached EOF; keep session alive until guest exits.
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                });
+
+                let mut sanitizer = PtySanitizer::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let clean = sanitizer.push(&buf[..n]);
+                            if !clean.is_empty() && !on_output(&clean) {
+                                cancel_pty.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            if stop_pty.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = in_handle.join();
+            });
+
+            let mut timed_out = false;
+            let exit_code = loop {
+                if let Ok(Some(status)) = running.try_wait_vmm() {
+                    let code = if !status.success() {
+                        status.code().unwrap_or(1)
+                    } else {
+                        let serial = fs::read_to_string(&serial_log_path).unwrap_or_default();
+                        parse_guest_exit_code(&serial).unwrap_or(1)
+                    };
+                    break code;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    break 130;
+                }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    break 124;
+                }
+                thread::sleep(Duration::from_millis(25));
+            };
+
+            // Give the PTY relay a brief moment to drain trailing guest bytes after clean exit.
+            if exit_code != 130 && !timed_out {
+                let drain = Instant::now() + Duration::from_millis(200);
+                while !pty_handle.is_finished() && Instant::now() < drain {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+
+            stop_flag.store(true, Ordering::Release);
+            let _ = stop_box(running);
+            let _ = pty_handle.join();
+            AgentSessionOutcome {
+                exit_code,
+                timed_out,
+            }
+        });
+
+        let _ = planner_thread.join();
+        drop(egress_proxy_handle);
+        Ok(outcome)
     }
 }
 

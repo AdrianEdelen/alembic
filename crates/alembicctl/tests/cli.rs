@@ -1399,3 +1399,94 @@ fn cli_volumes_import_gitignore_excludes_caps_and_export_round_trip() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn agent_cli_validates_flags_and_streams_io() {
+    use alembic_control_api::{
+        AgentIoEvent, AgentSessionExecutor, AgentSessionOutcome, AgentSessionRequest,
+        SpawnPlannerListenerFn,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    struct EchoAgent;
+    impl AgentSessionExecutor for EchoAgent {
+        fn run_agent_session(
+            &self,
+            req: &AgentSessionRequest,
+            input_rx: mpsc::Receiver<AgentIoEvent>,
+            on_output: &(dyn Fn(&[u8]) -> bool + Sync),
+            _cancel: Arc<AtomicBool>,
+            _spawn_planner_listener: SpawnPlannerListenerFn,
+        ) -> Result<AgentSessionOutcome, alembic_control_api::BackendError> {
+            assert_eq!(req.volumes, vec!["repo"]);
+            assert_eq!(req.rootfs, "py-oci");
+            assert_eq!(req.command, vec!["python3", "-c", "print(1)"]);
+            if let Ok(AgentIoEvent::Input(bytes)) =
+                input_rx.recv_timeout(std::time::Duration::from_secs(2))
+            {
+                let _ = on_output(&bytes);
+            }
+            let _ = on_output(b"OK\n");
+            Ok(AgentSessionOutcome {
+                exit_code: 0,
+                timed_out: false,
+            })
+        }
+    }
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("alembicctl-agent-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    let sock = root.join("control.sock");
+    let server = Arc::new(ControlServer::new(state).with_agent_executor(Arc::new(EchoAgent)));
+    let listener = UnixListener::bind(&sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+    });
+
+    run_cli(&sock, &["volumes", "init", "repo"], "").unwrap();
+
+    // Reject missing volume, raw path rootfs, and unrestricted egress.
+    assert!(matches!(
+        run_cli(&sock, &["agent", "--rootfs", "py-oci"], ""),
+        Err(CliError::Usage(_))
+    ));
+    assert!(matches!(
+        run_cli(
+            &sock,
+            &["agent", "--volume", "repo", "--rootfs", "/raw/path"],
+            ""
+        ),
+        Err(CliError::Usage(_))
+    ));
+    assert!(matches!(
+        run_cli(
+            &sock,
+            &[
+                "agent",
+                "--volume",
+                "repo",
+                "--rootfs",
+                "py-oci",
+                "--egress",
+                "unrestricted"
+            ],
+            ""
+        ),
+        Err(CliError::Usage(_))
+    ));
+
+    let out = run_cli(
+        &sock,
+        &[
+            "agent", "--volume", "repo", "--rootfs", "py-oci", "--ttl", "30", "--", "python3",
+            "-c", "print(1)",
+        ],
+        "hi ",
+    )
+    .unwrap();
+    assert_eq!(out.0, "hi OK\n");
+    let _ = fs::remove_dir_all(&root);
+}
