@@ -6,9 +6,11 @@
 #![forbid(unsafe_code)]
 
 pub mod cgroup;
+pub mod pty_sanitize;
 pub mod vsock;
 
 pub use cgroup::{BoxCgroup, CgroupStatus, ResourceLimits, setup_appliance_cgroup_hierarchy};
+pub use pty_sanitize::PtySanitizer;
 
 use std::fmt::{self, Write as _};
 use std::fs::{self, DirBuilder, File, Permissions};
@@ -26,6 +28,8 @@ const FIRST_DYNAMIC_VSOCK_CID: u32 = 100;
 
 pub const DEFAULT_EGRESS_VSOCK_PORT: u32 = 3128;
 pub const DEFAULT_EGRESS_GUEST_LOCAL_PORT: u16 = 3128;
+pub const DEFAULT_PLANNER_VSOCK_PORT: u32 = 3129;
+pub const DEFAULT_PTY_VSOCK_PORT: u32 = 3130;
 pub const DEFAULT_BOX_MEMORY_MIB: u32 = 256;
 pub const DEFAULT_BOX_CPUS: u32 = 1;
 pub const UNTRUSTED_GUEST_UID: u32 = 65534;
@@ -41,6 +45,8 @@ pub const CMDLINE_VSOCK_PORT: &str = "alembic.vsock_port=";
 pub const CMDLINE_APP_PORT: &str = "alembic.app_port=";
 pub const CMDLINE_EGRESS_VSOCK_PORT: &str = "alembic.egress_vsock_port=";
 pub const CMDLINE_EGRESS_LOCAL_PORT: &str = "alembic.egress_local_port=";
+pub const CMDLINE_PLANNER_VSOCK_PORT: &str = "alembic.planner_vsock_port=";
+pub const CMDLINE_PTY_VSOCK_PORT: &str = "alembic.pty_vsock_port=";
 pub const CMDLINE_ARG_HEX: &str = "alembic.arg_hex=";
 pub const SHIM_EXIT_MARKER: &str = "alembic-guest-shim: exit=";
 /// Cap on serial console bytes read into host RAM (4 MiB tail) to defeat guest OOM DoS.
@@ -155,6 +161,14 @@ pub struct EgressVsockBridge {
     pub guest_local_port: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostVsockBridge {
+    /// Guest vsock Context ID (must be >= 3; must match all other vsock bridges).
+    pub cid: u32,
+    /// Host `AF_VSOCK` CID=2 port backed by `<vsock.sock>_<host_vsock_port>` Unix socket.
+    pub host_vsock_port: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct BoxConfig {
     pub kernel: PathBuf,
@@ -164,6 +178,8 @@ pub struct BoxConfig {
     pub secrets_dir: Option<PathBuf>,
     pub vsock: Option<VsockBridge>,
     pub egress_vsock: Option<EgressVsockBridge>,
+    pub planner_vsock: Option<HostVsockBridge>,
+    pub pty_vsock: Option<HostVsockBridge>,
     pub memory_mib: u32,
     pub cpus: u32,
     pub limits: Option<ResourceLimits>,
@@ -219,35 +235,68 @@ impl BoxConfig {
                 "generated kernel cmdline exceeds {MAX_CMDLINE_BYTES} bytes"
             )));
         }
-        if let Some(vs) = &self.vsock {
-            if vs.cid < 3 {
+        let mut seen_cid: Option<u32> = None;
+        let mut check_cid = |cid: u32, label: &str| -> Result<(), VmmError> {
+            if cid < 3 {
+                return Err(VmmError::InvalidConfig(format!(
+                    "{label} cid must be >= 3 (0..=2 are reserved)"
+                )));
+            }
+            if let Some(prev) = seen_cid
+                && prev != cid
+            {
                 return Err(VmmError::InvalidConfig(
-                    "vsock cid must be >= 3 (0..=2 are reserved)".into(),
+                    "all configured vsock bridges must share the same cid".into(),
                 ));
             }
+            seen_cid = Some(cid);
+            Ok(())
+        };
+
+        if let Some(vs) = &self.vsock {
+            check_cid(vs.cid, "vsock")?;
             if vs.guest_port == 0 || vs.app_port == 0 {
                 return Err(VmmError::InvalidConfig(
                     "vsock guest_port and app_port must be > 0".into(),
                 ));
             }
         }
+        let mut host_ports: Vec<(u32, &str)> = Vec::new();
         if let Some(eg) = &self.egress_vsock {
-            if eg.cid < 3 {
-                return Err(VmmError::InvalidConfig(
-                    "egress_vsock cid must be >= 3 (0..=2 are reserved)".into(),
-                ));
-            }
+            check_cid(eg.cid, "egress_vsock")?;
             if eg.host_vsock_port == 0 || eg.guest_local_port == 0 {
                 return Err(VmmError::InvalidConfig(
                     "egress_vsock ports must be > 0".into(),
                 ));
             }
-            if let Some(vs) = &self.vsock
-                && vs.cid != eg.cid
-            {
+            host_ports.push((eg.host_vsock_port, "egress_vsock"));
+        }
+        if let Some(pl) = &self.planner_vsock {
+            check_cid(pl.cid, "planner_vsock")?;
+            if pl.host_vsock_port == 0 {
                 return Err(VmmError::InvalidConfig(
-                    "vsock and egress_vsock must share the same cid".into(),
+                    "planner_vsock host_vsock_port must be > 0".into(),
                 ));
+            }
+            host_ports.push((pl.host_vsock_port, "planner_vsock"));
+        }
+        if let Some(pty) = &self.pty_vsock {
+            check_cid(pty.cid, "pty_vsock")?;
+            if pty.host_vsock_port == 0 {
+                return Err(VmmError::InvalidConfig(
+                    "pty_vsock host_vsock_port must be > 0".into(),
+                ));
+            }
+            host_ports.push((pty.host_vsock_port, "pty_vsock"));
+        }
+        for i in 0..host_ports.len() {
+            for j in (i + 1)..host_ports.len() {
+                if host_ports[i].0 == host_ports[j].0 {
+                    return Err(VmmError::InvalidConfig(format!(
+                        "{} and {} must use distinct host_vsock_port values (both {})",
+                        host_ports[i].1, host_ports[j].1, host_ports[i].0
+                    )));
+                }
             }
         }
         Ok(())
@@ -258,6 +307,8 @@ impl BoxConfig {
             .as_ref()
             .map(|v| v.cid)
             .or_else(|| self.egress_vsock.as_ref().map(|e| e.cid))
+            .or_else(|| self.planner_vsock.as_ref().map(|p| p.cid))
+            .or_else(|| self.pty_vsock.as_ref().map(|p| p.cid))
     }
 }
 
@@ -268,6 +319,8 @@ pub struct RuntimeLayout {
     pub secrets_socket: Option<PathBuf>,
     pub vsock_socket: Option<PathBuf>,
     pub egress_host_socket: Option<PathBuf>,
+    pub planner_host_socket: Option<PathBuf>,
+    pub pty_host_socket: Option<PathBuf>,
     pub serial_log: PathBuf,
 }
 
@@ -276,14 +329,23 @@ impl RuntimeLayout {
         let vsock_socket = cfg
             .effective_vsock_cid()
             .map(|_| cfg.runtime_dir.join("vsock.sock"));
-        let egress_host_socket = match (&vsock_socket, &cfg.egress_vsock) {
-            (Some(sock), Some(eg)) => Some(PathBuf::from(format!(
-                "{}_{}",
-                sock.display(),
-                eg.host_vsock_port
-            ))),
-            _ => None,
+        let host_sock_for = |port: u32| {
+            vsock_socket
+                .as_ref()
+                .map(|sock| PathBuf::from(format!("{}_{port}", sock.display())))
         };
+        let egress_host_socket = cfg
+            .egress_vsock
+            .as_ref()
+            .and_then(|eg| host_sock_for(eg.host_vsock_port));
+        let planner_host_socket = cfg
+            .planner_vsock
+            .as_ref()
+            .and_then(|pl| host_sock_for(pl.host_vsock_port));
+        let pty_host_socket = cfg
+            .pty_vsock
+            .as_ref()
+            .and_then(|pty| host_sock_for(pty.host_vsock_port));
         Self {
             rootfs_socket: cfg.runtime_dir.join("rootfs.sock"),
             state_socket: cfg
@@ -296,6 +358,8 @@ impl RuntimeLayout {
                 .map(|_| cfg.runtime_dir.join("secrets.sock")),
             vsock_socket,
             egress_host_socket,
+            planner_host_socket,
+            pty_host_socket,
             serial_log: cfg.runtime_dir.join("serial.log"),
         }
     }
@@ -359,6 +423,17 @@ pub fn build_cmdline(cfg: &BoxConfig) -> String {
             "{CMDLINE_EGRESS_LOCAL_PORT}{}",
             eg.guest_local_port
         ));
+    }
+
+    if let Some(pl) = &cfg.planner_vsock {
+        parts.push(format!(
+            "{CMDLINE_PLANNER_VSOCK_PORT}{}",
+            pl.host_vsock_port
+        ));
+    }
+
+    if let Some(pty) = &cfg.pty_vsock {
+        parts.push(format!("{CMDLINE_PTY_VSOCK_PORT}{}", pty.host_vsock_port));
     }
 
     for arg in &cfg.command_override {
@@ -507,6 +582,12 @@ impl RunningBox {
             let _ = fs::remove_file(s);
         }
         if let Some(s) = &self.layout.egress_host_socket {
+            let _ = fs::remove_file(s);
+        }
+        if let Some(s) = &self.layout.planner_host_socket {
+            let _ = fs::remove_file(s);
+        }
+        if let Some(s) = &self.layout.pty_host_socket {
             let _ = fs::remove_file(s);
         }
         // Drop the cgroup after all child processes have exited so rmdir succeeds cleanly.
@@ -853,8 +934,8 @@ fn cleanup_stale_sockets(layout: &RuntimeLayout) {
     if let Some(s) = &layout.vsock_socket {
         let _ = fs::remove_file(s);
     }
-    // Note: `egress_host_socket` is bound by the host egress proxy BEFORE `boot_box`,
-    // so `cleanup_stale_sockets` must never unlink it on startup.
+    // Note: `egress_host_socket`, `planner_host_socket`, and `pty_host_socket` are bound by the
+    // host before `boot_box`, so `cleanup_stale_sockets` must never unlink them on startup.
     let _ = fs::remove_file(&layout.serial_log);
 }
 
@@ -921,6 +1002,8 @@ mod tests {
                 app_port: 8080,
             }),
             egress_vsock: None,
+            planner_vsock: None,
+            pty_vsock: None,
             memory_mib: 256,
             cpus: 1,
             limits: Some(ResourceLimits::default_for_box(256)),
@@ -1057,5 +1140,59 @@ mod tests {
             strict: false,
         });
         assert!(bad_limits.validate().is_err());
+
+        // Host vsock ports must be distinct and share the same CID.
+        let mut dup_port = sample_config();
+        dup_port.planner_vsock = Some(HostVsockBridge {
+            cid: 3,
+            host_vsock_port: DEFAULT_PLANNER_VSOCK_PORT,
+        });
+        dup_port.pty_vsock = Some(HostVsockBridge {
+            cid: 3,
+            host_vsock_port: DEFAULT_PLANNER_VSOCK_PORT,
+        });
+        assert!(dup_port.validate().is_err());
+
+        let mut mismatch_cid = sample_config();
+        mismatch_cid.planner_vsock = Some(HostVsockBridge {
+            cid: 4,
+            host_vsock_port: DEFAULT_PLANNER_VSOCK_PORT,
+        });
+        assert!(mismatch_cid.validate().is_err());
+
+        let mut valid_agent = sample_config();
+        valid_agent.vsock = None;
+        valid_agent.planner_vsock = Some(HostVsockBridge {
+            cid: 7,
+            host_vsock_port: DEFAULT_PLANNER_VSOCK_PORT,
+        });
+        valid_agent.pty_vsock = Some(HostVsockBridge {
+            cid: 7,
+            host_vsock_port: DEFAULT_PTY_VSOCK_PORT,
+        });
+        valid_agent.egress_vsock = Some(EgressVsockBridge {
+            cid: 7,
+            host_vsock_port: DEFAULT_EGRESS_VSOCK_PORT,
+            guest_local_port: DEFAULT_EGRESS_GUEST_LOCAL_PORT,
+        });
+        assert!(valid_agent.validate().is_ok());
+        let layout = RuntimeLayout::from_config(&valid_agent);
+        assert_eq!(
+            layout.planner_host_socket,
+            Some(PathBuf::from(format!(
+                "/tmp/alembic-box-test/vsock.sock_{DEFAULT_PLANNER_VSOCK_PORT}"
+            )))
+        );
+        assert_eq!(
+            layout.pty_host_socket,
+            Some(PathBuf::from(format!(
+                "/tmp/alembic-box-test/vsock.sock_{DEFAULT_PTY_VSOCK_PORT}"
+            )))
+        );
+        let cmdline = build_cmdline(&valid_agent);
+        assert!(cmdline.contains(&format!(
+            "{CMDLINE_PLANNER_VSOCK_PORT}{DEFAULT_PLANNER_VSOCK_PORT}"
+        )));
+        assert!(cmdline.contains(&format!("{CMDLINE_PTY_VSOCK_PORT}{DEFAULT_PTY_VSOCK_PORT}")));
     }
 }

@@ -217,6 +217,8 @@ pub fn run_oci_verify<D: CoWDriver>(
         secrets_dir: None,
         vsock: None,
         egress_vsock: None,
+        planner_vsock: None,
+        pty_vsock: None,
         memory_mib: 256,
         cpus: 1,
         limits: Some(ResourceLimits::default_for_box(256)),

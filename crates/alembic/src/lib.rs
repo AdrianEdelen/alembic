@@ -338,6 +338,8 @@ impl VmmEphemeralRunner {
             secrets_dir: secrets_dir.map(Path::to_path_buf),
             vsock: None,
             egress_vsock: egress_vsock.cloned(),
+            planner_vsock: None,
+            pty_vsock: None,
             memory_mib: DEFAULT_BOX_MEMORY_MIB,
             cpus: DEFAULT_BOX_CPUS,
             limits: Some(limits),

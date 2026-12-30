@@ -129,6 +129,8 @@ pub fn run_stage1_demo<D: CoWDriver>(
             app_port: 8080,
         }),
         egress_vsock: None,
+        planner_vsock: None,
+        pty_vsock: None,
         memory_mib: alembic_vmm::DEFAULT_BOX_MEMORY_MIB,
         cpus: alembic_vmm::DEFAULT_BOX_CPUS,
         limits: Some(ResourceLimits::default_for_box(

@@ -705,6 +705,8 @@ impl VmmWorkspaceExecutor {
             secrets_dir: injected_secrets.as_ref().map(|d| d.dir().to_path_buf()),
             vsock: None,
             egress_vsock: egress_bridge,
+            planner_vsock: None,
+            pty_vsock: None,
             memory_mib: DEFAULT_BOX_MEMORY_MIB,
             cpus: DEFAULT_BOX_CPUS,
             limits: Some(limits),

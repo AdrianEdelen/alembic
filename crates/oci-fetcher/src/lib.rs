@@ -578,6 +578,8 @@ impl FetcherBoxRunner for VmmFetcherRunner {
             secrets_dir: None,
             vsock: None,
             egress_vsock: Some(egress_bridge.clone()),
+            planner_vsock: None,
+            pty_vsock: None,
             memory_mib: self.memory_mib,
             cpus: self.cpus,
             limits: Some(limits),

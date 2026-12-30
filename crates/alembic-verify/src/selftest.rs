@@ -207,6 +207,8 @@ fn verify_live_cgroup_nonroot_vm(
         secrets_dir: None,
         vsock: None,
         egress_vsock: None,
+        planner_vsock: None,
+        pty_vsock: None,
         memory_mib: 256,
         cpus: 1,
         limits: Some(ResourceLimits {

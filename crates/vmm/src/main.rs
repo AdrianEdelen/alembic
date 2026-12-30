@@ -232,6 +232,8 @@ fn parse_box_args(
         secrets_dir: None,
         vsock,
         egress_vsock: None,
+        planner_vsock: None,
+        pty_vsock: None,
         memory_mib,
         cpus,
         limits: Some(ResourceLimits::default_for_box(memory_mib)),
