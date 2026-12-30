@@ -240,7 +240,8 @@ fn decode_hex_arg(hex: &str) -> Option<String> {
         _ => None,
     };
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for pair in pairs {
         out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
     }
     if out.contains(&0) {

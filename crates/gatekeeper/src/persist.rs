@@ -70,7 +70,8 @@ pub fn decode_hex_vec(hex: &str) -> Result<Vec<u8>, String> {
         return Err("invalid hex length".into());
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for pair in pairs {
         let hi = decode_hex_nibble(pair[0]).ok_or_else(|| "invalid hex character".to_string())?;
         let lo = decode_hex_nibble(pair[1]).ok_or_else(|| "invalid hex character".to_string())?;
         out.push((hi << 4) | lo);
