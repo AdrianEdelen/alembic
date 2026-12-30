@@ -2,28 +2,38 @@
 
 #![forbid(unsafe_code)]
 
+mod ignore;
+
 use std::env;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alembic_control_api::{
-    ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, MAX_SECRET_BYTES,
-    SecretSummary, call_unix, call_unix_streaming,
+    ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, ImportFrame,
+    MAX_SECRET_BYTES, SecretSummary, call_unix, call_unix_export, call_unix_import,
+    call_unix_streaming,
 };
 use alembic_gatekeeper::persist::{O_NOFOLLOW, atomic_write_bytes};
 use alembic_gatekeeper::{
     EgressClass, HostPolicy, Integrity, MAX_ID_LEN, MountIntent, MountSpec, OverrideGrant,
-    Sensitivity, WorkspaceReq, decode_hex_array, encode_hex, sign_override_grant, validate_id,
+    Sensitivity, WorkspaceReq, decode_hex_array, decode_hex_vec, encode_hex, sign_override_grant,
+    validate_id,
 };
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
-use state_btrfs::{Branch, BranchIntent, DiffEntry, Lease, Snapshot, Volume, VolumeMode};
+use state_btrfs::{
+    Branch, BranchIntent, DiffEntry, Lease, MAX_IMPORT_BYTES, MAX_IMPORT_ENTRIES, MAX_TREE_DEPTH,
+    STREAM_CHUNK_BYTES, Snapshot, Volume, VolumeMode, open_regular_nofollow,
+    validate_rel_path_strict,
+};
 use zeroize::Zeroizing;
+
+use crate::ignore::IgnoreMatcher;
 
 pub use alembic_control_api::DEFAULT_CONTROL_SOCKET;
 const MAX_SECRET_VALUE_BYTES: usize = MAX_SECRET_BYTES;
@@ -87,6 +97,15 @@ pub enum Command {
     VolumesImport {
         volume: String,
         host_dir: PathBuf,
+        excludes: Vec<String>,
+        no_gitignore: bool,
+        max_bytes: Option<u64>,
+        max_entries: Option<usize>,
+    },
+    VolumesExport {
+        volume: String,
+        dest_dir: PathBuf,
+        snapshot: Option<String>,
     },
     Diff {
         branch_id: String,
@@ -114,7 +133,7 @@ pub enum Command {
         integrity: Integrity,
         secrets: Vec<String>,
         override_path: Option<PathBuf>,
-        rootfs: Option<PathBuf>,
+        rootfs: Option<String>,
         timeout_secs: Option<u64>,
         choice: PromptChoice,
         declassify: bool,
@@ -164,11 +183,12 @@ pub fn usage_text() -> &'static str {
        status\n\
        volumes\n\
        volumes init <name> [--mode branchable|exclusive] [--sensitivity sensitive|public] [--integrity trusted|untrusted]\n\
-       volumes import <vol> <host-dir>\n\
+       volumes import <vol> <host-dir> [--exclude <pattern>]... [--no-gitignore] [--max-bytes <n>] [--max-entries <n>]\n\
+       volumes export <vol> <dest-dir> [--snapshot <snap>]\n\
        label <volume> --sensitivity sensitive|public --integrity trusted|untrusted\n\
        run --volume <vol> [--branch <id>] [--workspace-id <id>] [--egress none|restricted:<policy>|unrestricted]\n\
            [--egress-allow <host:port>]... [--integrity untrusted|trusted] [--secret <id>]...\n\
-           [--override <grant.json>] [--rootfs <dir>] [--timeout <secs>] [--yes|--no] [--declassify] -- <cmd...>\n\
+           [--override <grant.json>] [--rootfs <alias>] [--timeout <secs>] [--yes|--no] [--declassify] -- <cmd...>\n\
        diff <branch-id>\n\
        rewind <volume> <snapshot>\n\
        discard <branch-id>\n\
@@ -352,19 +372,93 @@ fn parse_volumes_cmd(args: &[String]) -> Result<Command, CliError> {
         return Ok(Command::VolumesList);
     }
     if args[0] == "import" {
-        if args.len() != 3 || args[1].starts_with('-') || args[2].starts_with('-') {
+        let mut positionals = Vec::new();
+        let mut excludes = Vec::new();
+        let mut no_gitignore = false;
+        let mut max_bytes = None;
+        let mut max_entries = None;
+        let mut i = 1;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--exclude" || a.starts_with("--exclude=") {
+                excludes.push(take_opt_value(args, &mut i, "--exclude")?);
+            } else if a == "--no-gitignore" {
+                no_gitignore = true;
+                i += 1;
+            } else if a == "--max-bytes" || a.starts_with("--max-bytes=") {
+                let raw = take_opt_value(args, &mut i, "--max-bytes")?;
+                let val = raw.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "invalid --max-bytes '{raw}' (expected positive integer)"
+                    ))
+                })?;
+                max_bytes = Some(val);
+            } else if a == "--max-entries" || a.starts_with("--max-entries=") {
+                let raw = take_opt_value(args, &mut i, "--max-entries")?;
+                let val = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| {
+                        CliError::Usage(format!(
+                            "invalid --max-entries '{raw}' (expected positive integer)"
+                        ))
+                    })?;
+                max_entries = Some(val);
+            } else if a.starts_with('-') {
+                return Err(CliError::Usage(format!(
+                    "unknown flag for volumes import: {a}"
+                )));
+            } else {
+                positionals.push(args[i].clone());
+                i += 1;
+            }
+        }
+        if positionals.len() != 2 {
             return Err(CliError::Usage(
-                "volumes import requires exactly two arguments: <vol> <host-dir>".into(),
+                "volumes import requires <vol> <host-dir>".into(),
             ));
         }
         return Ok(Command::VolumesImport {
-            volume: args[1].clone(),
-            host_dir: PathBuf::from(&args[2]),
+            volume: positionals[0].clone(),
+            host_dir: PathBuf::from(&positionals[1]),
+            excludes,
+            no_gitignore,
+            max_bytes,
+            max_entries,
+        });
+    }
+    if args[0] == "export" {
+        let mut positionals = Vec::new();
+        let mut snapshot = None;
+        let mut i = 1;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "--snapshot" || a.starts_with("--snapshot=") {
+                snapshot = Some(take_opt_value(args, &mut i, "--snapshot")?);
+            } else if a.starts_with('-') {
+                return Err(CliError::Usage(format!(
+                    "unknown flag for volumes export: {a}"
+                )));
+            } else {
+                positionals.push(args[i].clone());
+                i += 1;
+            }
+        }
+        if positionals.len() != 2 {
+            return Err(CliError::Usage(
+                "volumes export requires <vol> <dest-dir>".into(),
+            ));
+        }
+        return Ok(Command::VolumesExport {
+            volume: positionals[0].clone(),
+            dest_dir: PathBuf::from(&positionals[1]),
+            snapshot,
         });
     }
     if args[0] != "init" {
         return Err(CliError::Usage(format!(
-            "unknown volumes subcommand '{}' (expected 'init', 'import', or no args to list)",
+            "unknown volumes subcommand '{}' (expected 'init', 'import', 'export', or no args to list)",
             args[0]
         )));
     }
@@ -453,7 +547,7 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
     let mut integrity = Integrity::Untrusted;
     let mut secrets: Vec<String> = Vec::new();
     let mut override_path: Option<PathBuf> = None;
-    let mut rootfs: Option<PathBuf> = None;
+    let mut rootfs: Option<String> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut yes = false;
     let mut no = false;
@@ -495,7 +589,13 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
         } else if a == "--override" || a.starts_with("--override=") {
             override_path = Some(PathBuf::from(take_opt_value(args, &mut i, "--override")?));
         } else if a == "--rootfs" || a.starts_with("--rootfs=") {
-            rootfs = Some(PathBuf::from(take_opt_value(args, &mut i, "--rootfs")?));
+            let alias = take_opt_value(args, &mut i, "--rootfs")?;
+            validate_id(&alias).map_err(|e| {
+                CliError::Usage(format!(
+                    "invalid --rootfs alias '{alias}' (raw host paths are disallowed): {e}"
+                ))
+            })?;
+            rootfs = Some(alias);
         } else if a == "--timeout" || a.starts_with("--timeout=") {
             let raw = take_opt_value(args, &mut i, "--timeout")?;
             let secs = raw.parse::<u64>().ok().filter(|&s| s > 0).ok_or_else(|| {
@@ -902,9 +1002,9 @@ fn unwrap_response(resp: ControlResponse) -> Result<ControlResult, CliError> {
             spec_hash,
             reasons,
         }),
-        ControlResponse::Chunk { .. } => {
-            Err(CliError::Io("unexpected streaming Chunk response".into()))
-        }
+        other => Err(CliError::Io(format!(
+            "unexpected streaming response frame: {other:?}"
+        ))),
     }
 }
 
@@ -1278,7 +1378,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
     integrity: Integrity,
     secrets: Vec<String>,
     override_path: Option<PathBuf>,
-    rootfs: Option<PathBuf>,
+    rootfs: Option<String>,
     timeout_secs: Option<u64>,
     choice: PromptChoice,
     declassify: bool,
@@ -1327,7 +1427,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         intent: BranchIntent::Commit,
         workspace: workspace.clone(),
         override_grant: override_grant.clone(),
-        rootfs: rootfs.map(|p| p.display().to_string()),
+        rootfs,
         egress_allow,
         command,
         timeout_secs: timeout_secs.or_else(|| {
@@ -1605,29 +1705,244 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stream_dir_for_import(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    matcher: &mut IgnoreMatcher,
+    no_gitignore: bool,
+    max_bytes: u64,
+    max_entries: usize,
+    entries: &mut usize,
+    bytes: &mut u64,
+    emit: &mut dyn FnMut(&ImportFrame) -> io::Result<()>,
+) -> io::Result<()> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("directory nesting exceeds limit ({MAX_TREE_DEPTH})"),
+        ));
+    }
+    let saved_rules = if no_gitignore {
+        None
+    } else {
+        Some(matcher.push_gitignore_file(dir, prefix))
+    };
+
+    let res = (|| -> io::Result<()> {
+        let mut names: Vec<_> = fs::read_dir(dir)?
+            .map(|e| Ok(e?.file_name()))
+            .collect::<io::Result<_>>()?;
+        names.sort();
+
+        for name in names {
+            let name_str = name.to_string_lossy();
+            let rel = if prefix.is_empty() {
+                name_str.into_owned()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            let full = dir.join(&name);
+            let meta = fs::symlink_metadata(&full)?;
+            let ft = meta.file_type();
+            let mode = meta.mode();
+            let is_dir = ft.is_dir();
+
+            if matcher.is_ignored(&rel, is_dir) {
+                continue;
+            }
+            if *entries >= max_entries {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("import entry count exceeds limit ({max_entries})"),
+                ));
+            }
+            if mode & 0o6000 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing to import setuid/setgid entry {rel:?}"),
+                ));
+            }
+
+            *entries += 1;
+            if is_dir {
+                emit(&ImportFrame::Dir {
+                    path: rel.clone(),
+                    mode: mode & 0o777,
+                })?;
+                stream_dir_for_import(
+                    &full,
+                    &rel,
+                    depth + 1,
+                    matcher,
+                    no_gitignore,
+                    max_bytes,
+                    max_entries,
+                    entries,
+                    bytes,
+                    emit,
+                )?;
+            } else if ft.is_file() {
+                let mut file = open_regular_nofollow(&full)?;
+                let size = file.metadata()?.len();
+                if bytes
+                    .checked_add(size)
+                    .is_none_or(|total| total > max_bytes)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("import exceeds {max_bytes} byte limit"),
+                    ));
+                }
+                emit(&ImportFrame::FileBegin {
+                    path: rel.clone(),
+                    mode: mode & 0o777,
+                    size,
+                })?;
+                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                let mut sent = 0u64;
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    sent += n as u64;
+                    if sent > size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("file {rel:?} grew during import"),
+                        ));
+                    }
+                    emit(&ImportFrame::FileChunk {
+                        data_hex: encode_hex(&buf[..n]),
+                    })?;
+                }
+                if sent != size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("file {rel:?} changed size during import ({sent} != {size})"),
+                    ));
+                }
+                *bytes += sent;
+                emit(&ImportFrame::FileEnd {})?;
+            } else if ft.is_symlink() {
+                let target = fs::read_link(&full)?;
+                let target_str = target.to_str().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("non-UTF-8 symlink target at {rel:?}"),
+                    )
+                })?;
+                if target.is_absolute() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("refusing to import absolute symlink {rel:?} -> {target_str:?}"),
+                    ));
+                }
+                let mut cur_depth = depth as isize;
+                for comp in target.components() {
+                    match comp {
+                        std::path::Component::ParentDir => {
+                            cur_depth -= 1;
+                            if cur_depth < 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "refusing to import root-escaping symlink {rel:?} -> {target_str:?}"
+                                    ),
+                                ));
+                            }
+                        }
+                        std::path::Component::Normal(_) => cur_depth += 1,
+                        _ => {}
+                    }
+                }
+                emit(&ImportFrame::Symlink {
+                    path: rel,
+                    target: target_str.to_string(),
+                })?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing to import special file {rel:?} (mode=0o{mode:o})"),
+                ));
+            }
+        }
+        Ok(())
+    })();
+
+    if let Some(saved) = saved_rules {
+        matcher.truncate(saved);
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_volumes_import<W: Write>(
     global: &GlobalOpts,
     out: &mut W,
     volume: String,
     host_dir: PathBuf,
+    excludes: Vec<String>,
+    no_gitignore: bool,
+    max_bytes: Option<u64>,
+    max_entries: Option<usize>,
 ) -> Result<(), CliError> {
-    // Resolve relative paths against cwd WITHOUT canonicalizing so symlinks remain visible
-    // to the daemon's `symlink_metadata` / `O_NOFOLLOW` rejection.
-    let abs_dir = if host_dir.is_absolute() {
-        host_dir
-    } else {
-        env::current_dir()
-            .map_err(|e| CliError::Io(format!("read current dir: {e}")))?
-            .join(host_dir)
-    };
-    let snapshot = match send_rpc(
+    let root_meta = fs::symlink_metadata(&host_dir)
+        .map_err(|e| CliError::Io(format!("stat import dir {}: {e}", host_dir.display())))?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(CliError::Usage(format!(
+            "import source {} must be a real directory (symlinks rejected)",
+            host_dir.display()
+        )));
+    }
+    let byte_cap = max_bytes.unwrap_or(MAX_IMPORT_BYTES).min(MAX_IMPORT_BYTES);
+    let entry_cap = max_entries
+        .unwrap_or(MAX_IMPORT_ENTRIES)
+        .min(MAX_IMPORT_ENTRIES);
+    let mut matcher = IgnoreMatcher::from_excludes(&excludes);
+    let mut entries = 0usize;
+    let mut bytes = 0u64;
+
+    let resp = call_unix_import(
         &global.socket,
-        &ControlRequest::ImportVolume {
-            volume: volume.clone(),
-            host_dir: abs_dir.display().to_string(),
+        &volume,
+        Some(byte_cap),
+        Some(entry_cap),
+        |emit| {
+            stream_dir_for_import(
+                &host_dir,
+                "",
+                0,
+                &mut matcher,
+                no_gitignore,
+                byte_cap,
+                entry_cap,
+                &mut entries,
+                &mut bytes,
+                emit,
+            )
         },
-    )? {
-        ControlResult::ImportVolume { snapshot, .. } => snapshot,
+    )
+    .map_err(|e| {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+        ) {
+            CliError::PolicyDenied(e.to_string())
+        } else {
+            CliError::Io(format!("stream import to {}: {e}", global.socket.display()))
+        }
+    })?;
+
+    let (snapshot, sent_entries, sent_bytes) = match unwrap_response(resp)? {
+        ControlResult::ImportVolume {
+            snapshot,
+            entries,
+            bytes,
+            ..
+        } => (snapshot, entries, bytes),
         other => {
             return Err(CliError::Io(format!(
                 "unexpected ImportVolume response: {other:?}"
@@ -1639,11 +1954,309 @@ fn handle_volumes_import<W: Write>(
         struct ImportOut {
             volume: String,
             snapshot: String,
+            entries: usize,
+            bytes: u64,
         }
-        return write_json(out, &ImportOut { volume, snapshot });
+        return write_json(
+            out,
+            &ImportOut {
+                volume,
+                snapshot,
+                entries: sent_entries,
+                bytes: sent_bytes,
+            },
+        );
     }
-    writeln!(out, "Imported '{}' -> snapshot '{snapshot}'", volume)
-        .map_err(|e| CliError::Io(e.to_string()))
+    writeln!(
+        out,
+        "Imported '{}' -> snapshot '{snapshot}' ({sent_entries} entries, {sent_bytes} B)",
+        volume
+    )
+    .map_err(|e| CliError::Io(e.to_string()))
+}
+
+struct ExportWriter {
+    dest_root: PathBuf,
+    created_root: bool,
+    created_top_level: Vec<PathBuf>,
+    entries: usize,
+    bytes: u64,
+    open_file: Option<(fs::File, u64, u64)>,
+}
+
+impl ExportWriter {
+    fn prepare(dest_dir: &Path) -> Result<Self, CliError> {
+        let created_root = match fs::symlink_metadata(dest_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(CliError::Usage(format!(
+                        "export destination {} must be a real directory (symlinks rejected)",
+                        dest_dir.display()
+                    )));
+                }
+                let mut it = fs::read_dir(dest_dir).map_err(|e| {
+                    CliError::Io(format!("read export dir {}: {e}", dest_dir.display()))
+                })?;
+                if it.next().is_some() {
+                    return Err(CliError::Usage(format!(
+                        "export destination {} must be empty",
+                        dest_dir.display()
+                    )));
+                }
+                false
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(dest_dir).map_err(|e| {
+                    CliError::Io(format!("create export dir {}: {e}", dest_dir.display()))
+                })?;
+                true
+            }
+            Err(e) => {
+                return Err(CliError::Io(format!(
+                    "stat export dir {}: {e}",
+                    dest_dir.display()
+                )));
+            }
+        };
+        Ok(Self {
+            dest_root: dest_dir.to_path_buf(),
+            created_root,
+            created_top_level: Vec::new(),
+            entries: 0,
+            bytes: 0,
+            open_file: None,
+        })
+    }
+
+    fn resolve_target(&self, rel: &str) -> io::Result<(Vec<String>, PathBuf)> {
+        let parts = validate_rel_path_strict(rel)?;
+        let mut cur = self.dest_root.clone();
+        for seg in &parts[..parts.len() - 1] {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    let ft = meta.file_type();
+                    if ft.is_symlink() || !ft.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "refusing to traverse symlink/non-dir ancestor {}",
+                                cur.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur)?;
+                    fs::set_permissions(&cur, fs::Permissions::from_mode(0o755))?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((parts.clone(), cur.join(&parts[parts.len() - 1])))
+    }
+
+    fn handle_frame(&mut self, frame: ControlResponse) -> io::Result<()> {
+        match frame {
+            ControlResponse::ExportDir { path, mode } => {
+                if self.open_file.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export dir received inside open file",
+                    ));
+                }
+                if mode & 0o6000 != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("refusing setuid/setgid export dir {path:?}"),
+                    ));
+                }
+                if self.entries >= MAX_IMPORT_ENTRIES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export entry count exceeds local limit",
+                    ));
+                }
+                let (parts, dst) = self.resolve_target(&path)?;
+                fs::create_dir(&dst)?;
+                fs::set_permissions(&dst, fs::Permissions::from_mode((mode & 0o777) | 0o700))?;
+                if parts.len() == 1 {
+                    self.created_top_level.push(dst);
+                }
+                self.entries += 1;
+                Ok(())
+            }
+            ControlResponse::ExportFileBegin { path, mode, size } => {
+                if self.open_file.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export file begin received inside open file",
+                    ));
+                }
+                if mode & 0o6000 != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("refusing setuid/setgid export file {path:?}"),
+                    ));
+                }
+                if self.entries >= MAX_IMPORT_ENTRIES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export entry count exceeds local limit",
+                    ));
+                }
+                if self
+                    .bytes
+                    .checked_add(size)
+                    .is_none_or(|t| t > MAX_IMPORT_BYTES)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export exceeds local byte limit",
+                    ));
+                }
+                let (parts, dst) = self.resolve_target(&path)?;
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(O_NOFOLLOW)
+                    .mode((mode & 0o777) | 0o200)
+                    .open(&dst)?;
+                if parts.len() == 1 {
+                    self.created_top_level.push(dst);
+                }
+                self.entries += 1;
+                self.open_file = Some((file, size, 0));
+                Ok(())
+            }
+            ControlResponse::ExportFileChunk { data_hex } => {
+                let bytes = decode_hex_vec(&data_hex)
+                    .map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+                let Some((file, declared, written)) = self.open_file.as_mut() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export file chunk received without open file",
+                    ));
+                };
+                let n = bytes.len() as u64;
+                if written.checked_add(n).is_none_or(|w| w > *declared) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export file chunk exceeds declared size",
+                    ));
+                }
+                file.write_all(&bytes)?;
+                *written += n;
+                self.bytes += n;
+                Ok(())
+            }
+            ControlResponse::ExportFileEnd {} => {
+                let Some((_file, declared, written)) = self.open_file.take() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export file end received without open file",
+                    ));
+                };
+                if written != declared {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("export file truncated ({written} != {declared})"),
+                    ));
+                }
+                Ok(())
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected export frame: {other:?}"),
+            )),
+        }
+    }
+
+    fn rollback(&mut self) {
+        self.open_file.take();
+        if self.created_root {
+            let _ = fs::remove_dir_all(&self.dest_root);
+        } else {
+            for p in self.created_top_level.drain(..) {
+                let _ = if p.is_dir() {
+                    fs::remove_dir_all(&p)
+                } else {
+                    fs::remove_file(&p)
+                };
+            }
+        }
+    }
+}
+
+fn handle_volumes_export<W: Write>(
+    global: &GlobalOpts,
+    out: &mut W,
+    volume: String,
+    dest_dir: PathBuf,
+    snapshot: Option<String>,
+) -> Result<(), CliError> {
+    let mut writer = ExportWriter::prepare(&dest_dir)?;
+    let call_res = call_unix_export(&global.socket, &volume, snapshot.as_deref(), |frame| {
+        writer.handle_frame(frame)
+    });
+    let resp = match call_res {
+        Ok(r) => r,
+        Err(e) => {
+            writer.rollback();
+            return Err(CliError::Io(format!(
+                "stream export from {}: {e}",
+                global.socket.display()
+            )));
+        }
+    };
+    if writer.open_file.is_some() {
+        writer.rollback();
+        return Err(CliError::Io("export ended with unterminated file".into()));
+    }
+    let (snap_id, entries, bytes) = match unwrap_response(resp) {
+        Ok(ControlResult::ExportVolume {
+            snapshot,
+            entries,
+            bytes,
+            ..
+        }) => (snapshot, entries, bytes),
+        Ok(other) => {
+            writer.rollback();
+            return Err(CliError::Io(format!(
+                "unexpected ExportVolume response: {other:?}"
+            )));
+        }
+        Err(err) => {
+            writer.rollback();
+            return Err(err);
+        }
+    };
+    if global.json {
+        #[derive(Serialize)]
+        struct ExportOut {
+            volume: String,
+            snapshot: String,
+            dest_dir: String,
+            entries: usize,
+            bytes: u64,
+        }
+        return write_json(
+            out,
+            &ExportOut {
+                volume,
+                snapshot: snap_id,
+                dest_dir: dest_dir.display().to_string(),
+                entries,
+                bytes,
+            },
+        );
+    }
+    writeln!(
+        out,
+        "Exported '{volume}' ({snap_id}) -> {} ({entries} entries, {bytes} B)",
+        dest_dir.display()
+    )
+    .map_err(|e| CliError::Io(e.to_string()))
 }
 
 fn handle_diff<W: Write>(
@@ -2130,9 +2743,28 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             sensitivity,
             integrity,
         } => handle_volumes_init(&parsed.global, stdout, name, mode, sensitivity, integrity),
-        Command::VolumesImport { volume, host_dir } => {
-            handle_volumes_import(&parsed.global, stdout, volume, host_dir)
-        }
+        Command::VolumesImport {
+            volume,
+            host_dir,
+            excludes,
+            no_gitignore,
+            max_bytes,
+            max_entries,
+        } => handle_volumes_import(
+            &parsed.global,
+            stdout,
+            volume,
+            host_dir,
+            excludes,
+            no_gitignore,
+            max_bytes,
+            max_entries,
+        ),
+        Command::VolumesExport {
+            volume,
+            dest_dir,
+            snapshot,
+        } => handle_volumes_export(&parsed.global, stdout, volume, dest_dir, snapshot),
         Command::Diff { branch_id } => handle_diff(&parsed.global, stdout, branch_id),
         Command::SecretList => handle_secret_list(&parsed.global, stdout),
         Command::SecretSet {

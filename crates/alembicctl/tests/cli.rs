@@ -81,11 +81,7 @@ impl WorkspaceExecutor for MockExecutor {
                 }
                 fs::write(&target, body.as_bytes())
                     .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
-                let rootfs_tag = req
-                    .rootfs
-                    .as_deref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "default".to_string());
+                let rootfs_tag = req.rootfs.as_deref().unwrap_or("default").to_string();
                 let egress_tag = req
                     .egress_allow
                     .iter()
@@ -237,7 +233,7 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
             "--integrity",
             "untrusted",
             "--rootfs",
-            "/opt/test-rootfs",
+            "test-rootfs",
             "--yes",
             "--",
             "write",
@@ -247,7 +243,7 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
         "",
     )
     .unwrap();
-    assert!(run_taint_out.contains("rootfs=/opt/test-rootfs"));
+    assert!(run_taint_out.contains("rootfs=test-rootfs"));
     assert!(run_taint_out.contains("+ draft.txt"));
     assert!(run_taint_out.contains("taint preserved"));
     assert!(run_taint_out.contains("integrity=untrusted"));
@@ -1189,4 +1185,217 @@ fn cli_rejects_utf8_branch_id_dash_rewind_and_parses_timeout() {
         &mut err,
     );
     assert!(matches!(res, Err(CliError::Usage(_))));
+}
+
+#[test]
+fn cli_volumes_import_gitignore_excludes_caps_and_export_round_trip() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("alembicctl-impexp-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let src = root.join("src");
+    fs::create_dir_all(src.join("keep")).unwrap();
+    fs::create_dir_all(src.join("target")).unwrap();
+    fs::write(src.join(".gitignore"), "target/\n*.secret\n!keep.secret\n").unwrap();
+    fs::write(src.join("keep/app.txt"), b"hello-world\n").unwrap();
+    fs::write(src.join("keep/skip.secret"), b"nope").unwrap();
+    fs::write(src.join("keep/keep.secret"), b"yes").unwrap();
+    fs::write(src.join("target/bin"), b"ignored").unwrap();
+    fs::write(src.join("cli-skip.tmp"), b"skip-me").unwrap();
+
+    let state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    let srv = Arc::new(ControlServer::new(state));
+    let sock = root.join("control.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, srv, ClientRole::Operator);
+    });
+
+    run_cli(
+        &sock,
+        &[
+            "volumes",
+            "init",
+            "proj",
+            "--sensitivity",
+            "public",
+            "--integrity",
+            "trusted",
+        ],
+        "",
+    )
+    .unwrap();
+
+    // Respect .gitignore and --exclude.
+    let (imp_json, _) = run_cli(
+        &sock,
+        &[
+            "--json",
+            "volumes",
+            "import",
+            "proj",
+            src.to_str().unwrap(),
+            "--exclude",
+            "*.tmp",
+        ],
+        "",
+    )
+    .unwrap();
+    let imp_val: Value = serde_json::from_str(&imp_json).unwrap();
+    let snap1 = imp_val["snapshot"].as_str().unwrap().to_string();
+
+    // Export snap1 to new directory and verify contents.
+    let exp1 = root.join("exp1");
+    run_cli(
+        &sock,
+        &[
+            "volumes",
+            "export",
+            "proj",
+            exp1.to_str().unwrap(),
+            "--snapshot",
+            &snap1,
+        ],
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(exp1.join("keep/app.txt")).unwrap(),
+        "hello-world\n"
+    );
+    assert_eq!(
+        fs::read_to_string(exp1.join("keep/keep.secret")).unwrap(),
+        "yes"
+    );
+    assert!(!exp1.join("keep/skip.secret").exists());
+    assert!(!exp1.join("target").exists());
+    assert!(!exp1.join("cli-skip.tmp").exists());
+
+    // Non-empty destination and symlink destination must fail closed.
+    assert!(matches!(
+        run_cli(
+            &sock,
+            &["volumes", "export", "proj", exp1.to_str().unwrap()],
+            ""
+        ),
+        Err(CliError::Usage(_))
+    ));
+    let sym_dest = root.join("sym-dest");
+    std::os::unix::fs::symlink(&exp1, &sym_dest).unwrap();
+    assert!(matches!(
+        run_cli(
+            &sock,
+            &["volumes", "export", "proj", sym_dest.to_str().unwrap()],
+            ""
+        ),
+        Err(CliError::Usage(_))
+    ));
+
+    // --no-gitignore includes target/ and skip.secret.
+    let (imp2_json, _) = run_cli(
+        &sock,
+        &[
+            "--json",
+            "volumes",
+            "import",
+            "proj",
+            src.to_str().unwrap(),
+            "--no-gitignore",
+        ],
+        "",
+    )
+    .unwrap();
+    let imp2_val: Value = serde_json::from_str(&imp2_json).unwrap();
+    let snap2 = imp2_val["snapshot"].as_str().unwrap().to_string();
+    let exp2 = root.join("exp2");
+    run_cli(
+        &sock,
+        &[
+            "volumes",
+            "export",
+            "proj",
+            exp2.to_str().unwrap(),
+            "--snapshot",
+            &snap2,
+        ],
+        "",
+    )
+    .unwrap();
+    assert!(exp2.join("target/bin").exists());
+    assert!(exp2.join("keep/skip.secret").exists());
+
+    // --max-bytes / --max-entries reject oversized imports.
+    assert!(
+        run_cli(
+            &sock,
+            &[
+                "volumes",
+                "import",
+                "proj",
+                src.to_str().unwrap(),
+                "--max-bytes",
+                "4"
+            ],
+            ""
+        )
+        .is_err()
+    );
+    assert!(
+        run_cli(
+            &sock,
+            &[
+                "volumes",
+                "import",
+                "proj",
+                src.to_str().unwrap(),
+                "--max-entries",
+                "1"
+            ],
+            ""
+        )
+        .is_err()
+    );
+
+    // Hostile escaping symlink rejected client-side before sending.
+    let bad = root.join("bad");
+    fs::create_dir_all(&bad).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", bad.join("evil")).unwrap();
+    assert!(matches!(
+        run_cli(
+            &sock,
+            &["volumes", "import", "proj", bad.to_str().unwrap()],
+            ""
+        ),
+        Err(CliError::PolicyDenied(_))
+    ));
+
+    // Raw host path rejected for --rootfs.
+    assert!(matches!(
+        run_cli(
+            &sock,
+            &[
+                "run",
+                "--volume",
+                "proj",
+                "--rootfs",
+                "/opt/raw-path",
+                "--",
+                "true"
+            ],
+            ""
+        ),
+        Err(CliError::Usage(_))
+    ));
+
+    // Mode sanity check: exported dir is readable/writable by caller.
+    assert_eq!(
+        fs::metadata(exp1.join("keep"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o700,
+        0o700
+    );
+    let _ = fs::remove_dir_all(&root);
 }
