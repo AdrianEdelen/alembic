@@ -4,8 +4,7 @@ use std::fmt;
 use crate::host_policy::validate_id;
 use crate::model::{
     ActiveLease, EgressClass, Integrity, LeaseKind, MountIntent, MountSpec, OverrideGrant,
-    Sensitivity, SessionGrant, SystemSpec, VolumeMode, VolumeSpec, spec_hash,
-    verify_override_grant,
+    Sensitivity, SystemSpec, VolumeMode, VolumeSpec, spec_hash, verify_override_grant,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,22 +480,6 @@ struct TaintLabel {
     reachable: bool,
 }
 
-fn has_valid_session_restricted(
-    grant: Option<&SessionGrant>,
-    now_epoch_s: u64,
-    ws_id: &str,
-    actor_id: &str,
-    policy_id: &str,
-) -> bool {
-    let Some(sg) = grant else {
-        return false;
-    };
-    !sg.is_worker
-        && actor_id == ws_id
-        && now_epoch_s < sg.expires_at
-        && sg.allowed_egress_policy.as_deref() == Some(policy_id)
-}
-
 fn check_session_grant(spec: &SystemSpec, reasons: &mut Vec<DenyReason>) {
     let Some(sg) = &spec.session_grant else {
         return;
@@ -681,14 +664,7 @@ fn check_anti_exfiltration(
                     a.egress,
                     override_sig_valid,
                 );
-                let session_ok = has_valid_session_restricted(
-                    spec.session_grant.as_ref(),
-                    spec.now_epoch_s,
-                    &spec.workspace.id,
-                    a.id,
-                    policy_id,
-                );
-                if !opted_in && !overridden && !session_ok {
+                if !opted_in && !overridden {
                     reasons.push(DenyReason::ExfiltrationRestrictedEgressNotOptedIn {
                         actor_id: a.id.to_owned(),
                         policy_id: policy_id.clone(),
@@ -745,6 +721,7 @@ pub fn admit_workspace(spec: &SystemSpec) -> AdmissionDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SessionGrant;
     use crate::model::{
         PipeSpec, SecretSpec, ServiceSpec, WorkspaceReq, canonical_json, sign_override_grant,
     };
@@ -1580,10 +1557,20 @@ mod tests {
             expires_at: spec.now_epoch_s + 300,
         };
         spec.session_grant = Some(valid_sg.clone());
+        // SessionGrant alone must NOT bypass allowed_restricted_tainted_policies on sensitive+untrusted taint.
+        let d_no_optin = admit_workspace(&spec);
+        assert!(!d_no_optin.admitted);
+        assert!(d_no_optin.reasons.iter().any(|r| matches!(
+            r,
+            DenyReason::ExfiltrationRestrictedEgressNotOptedIn { policy_id, .. } if policy_id == "llm-api"
+        )));
+
+        // With explicit host opt-in, SessionGrant admits cleanly.
+        spec.allowed_restricted_tainted_policies = vec!["llm-api".into()];
         let d = admit_workspace(&spec);
         assert!(
             d.admitted,
-            "expected valid session admit, got {:?}",
+            "expected valid session admit with explicit host opt-in, got {:?}",
             d.reasons
         );
 

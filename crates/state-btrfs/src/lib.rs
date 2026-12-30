@@ -92,6 +92,8 @@ pub struct Branch {
     pub tainted: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub created_by_planner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_session: Option<String>,
 }
 
 fn is_default_policy(p: &HostPolicy) -> bool {
@@ -613,6 +615,29 @@ impl<D: CoWDriver> StateManager<D> {
         tainted: bool,
         created_by_planner: bool,
     ) -> Result<PathBuf> {
+        self.branch_rw_with_owner(
+            vol,
+            base_snap,
+            branch_id,
+            intent,
+            tainted,
+            created_by_planner,
+            None,
+        )
+    }
+
+    /// Creates a writable CoW clone recording an optional owning planner session ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn branch_rw_with_owner(
+        &mut self,
+        vol: &str,
+        base_snap: &str,
+        branch_id: &str,
+        intent: BranchIntent,
+        tainted: bool,
+        created_by_planner: bool,
+        owner_session: Option<String>,
+    ) -> Result<PathBuf> {
         validate_id(vol)?;
         validate_id(base_snap)?;
         validate_id(branch_id)?;
@@ -694,6 +719,7 @@ impl<D: CoWDriver> StateManager<D> {
                 attached_pid: None,
                 tainted,
                 created_by_planner,
+                owner_session,
             },
         );
         self.persist()?;

@@ -3192,12 +3192,11 @@ fn bidirectional_planner_tainting_and_volume_scoped_session_grant() {
                 override_grant: None,
             }
         ),
-        ControlResponse::Ok {
-            result: ControlResult::CheckWorkspace {
-                admitted: false,
-                ..
-            }
-        }
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+            ..
+        } if message.contains("has expired")
     ));
     // Revoke clears session completely.
     s4.revoke_planner_session(7004);

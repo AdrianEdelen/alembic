@@ -38,8 +38,8 @@ mod server {
     use alembic_gatekeeper::persist::{decode_hex_vec, encode_hex};
     use alembic_gatekeeper::{
         ActiveLease, EgressClass, HostPolicy, HostPolicyError, Integrity, LeaseKind, MountIntent,
-        OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SessionGrant, SystemSpec,
-        VolumeSpec, WorkspaceReq, admit_workspace_with_keys, validate_id,
+        MountSpec, OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SessionGrant,
+        SystemSpec, VolumeSpec, WorkspaceReq, admit_workspace_with_keys, validate_id,
     };
     use serde::{Deserialize, Serialize};
     use state_btrfs::{
@@ -153,6 +153,7 @@ mod server {
         pub egress_allow: Vec<EgressTarget>,
         pub command: Vec<String>,
         pub timeout: Duration,
+        pub planner_unbound: bool,
     }
 
     /// Outcome returned by a server-side `WorkspaceExecutor`.
@@ -635,6 +636,7 @@ mod server {
         read_untrusted: bool,
         sensitive_volumes_read: BTreeSet<String>,
         session_grant: Option<SessionGrant>,
+        expires_at_mono: Option<Instant>,
         requests: VecDeque<Instant>,
     }
 
@@ -777,10 +779,15 @@ mod server {
 
         /// Bind an ephemeral in-memory `SessionGrant` to an interactive Planner Box session ID.
         pub fn bind_agent_session(&self, grant: SessionGrant) {
+            self.bind_agent_session_with_mono(grant, None);
+        }
+
+        fn bind_agent_session_with_mono(&self, grant: SessionGrant, mono: Option<Instant>) {
             if let Ok(mut guard) = self.backend.lock() {
                 let key = SessionKey::AgentSession(grant.session_id.clone());
                 let sess = guard.planner_sessions.entry(key).or_default();
                 sess.session_grant = Some(grant);
+                sess.expires_at_mono = mono;
             }
         }
 
@@ -793,11 +800,21 @@ mod server {
             }
         }
 
-        /// Return `true` if `session_id` currently holds an active in-memory `SessionGrant`.
+        /// Return `true` if `session_id` currently holds an active, unexpired in-memory `SessionGrant`.
         pub fn has_agent_session(&self, session_id: &str) -> bool {
+            let now_epoch = current_epoch_s();
+            let now_mono = Instant::now();
             self.backend.lock().is_ok_and(|g| {
                 g.planner_sessions
-                    .contains_key(&SessionKey::AgentSession(session_id.to_string()))
+                    .get(&SessionKey::AgentSession(session_id.to_string()))
+                    .is_some_and(|s| {
+                        let wall_ok = s
+                            .session_grant
+                            .as_ref()
+                            .is_some_and(|gr| now_epoch < gr.expires_at);
+                        let mono_ok = s.expires_at_mono.is_none_or(|d| now_mono < d);
+                        wall_ok && mono_ok
+                    })
             })
         }
 
@@ -957,6 +974,19 @@ mod server {
                     ErrorCode::Unauthorized,
                     format!("agent session '{sid}' has been revoked"),
                 );
+            }
+
+            if role == ClientRole::Planner {
+                let Ok(guard) = self.backend.lock() else {
+                    return ControlResponse::err(
+                        ErrorCode::Internal,
+                        "control backend lock poisoned",
+                    );
+                };
+                if let Some(resp) = check_planner_session_expiry(&guard, session_key) {
+                    return resp;
+                }
+                drop(guard);
             }
 
             if let ControlRequest::ImagePull { alias, image_ref } = req {
@@ -1149,7 +1179,9 @@ mod server {
                 }
                 ControlRequest::DiffBranchPatch { branch_id } => {
                     if role == ClientRole::Planner {
-                        if let Some(resp) = check_planner_branch_owner(&mut guard, &branch_id) {
+                        if let Some(resp) =
+                            check_planner_branch_owner(&mut guard, session_key, &branch_id)
+                        {
                             return resp;
                         }
                         if let Ok(st) = guard.state.status()
@@ -1191,7 +1223,9 @@ mod server {
                         Err(e) => map_state_err(e),
                     }
                 }
-                ControlRequest::Status {} => handle_status(&mut guard),
+                ControlRequest::Status {} => {
+                    handle_status_for_session(&mut guard, role, session_key)
+                }
                 ControlRequest::GetHostPolicy {} => match guard.state.policy() {
                     Ok(policy) => ControlResponse::ok(ControlResult::HostPolicy { policy }),
                     Err(e) => map_state_err(e),
@@ -1220,7 +1254,7 @@ mod server {
                             return resp;
                         }
                         if let Some(resp) =
-                            check_planner_taint_workspace(&mut guard, session_key, &workspace)
+                            check_planner_taint_workspace(&mut guard, session_key, &workspace, true)
                         {
                             return resp;
                         }
@@ -1323,9 +1357,12 @@ mod server {
                         {
                             return resp;
                         }
-                        if let Some(resp) =
-                            check_planner_taint_workspace(&mut guard, session_key, &workspace)
-                        {
+                        if let Some(resp) = check_planner_taint_workspace(
+                            &mut guard,
+                            session_key,
+                            &workspace,
+                            false,
+                        ) {
                             return resp;
                         }
                         if let Some(resp) =
@@ -1349,7 +1386,9 @@ mod server {
                 }
                 ControlRequest::DiffBranch { volume, branch_id } => {
                     if role == ClientRole::Planner {
-                        if let Some(resp) = check_planner_branch_owner(&mut guard, &branch_id) {
+                        if let Some(resp) =
+                            check_planner_branch_owner(&mut guard, session_key, &branch_id)
+                        {
                             return resp;
                         }
                         if let Some(resp) =
@@ -1390,10 +1429,22 @@ mod server {
                     declassify,
                 } => handle_commit_branch(&mut guard, volume, branch_id, declassify),
                 ControlRequest::DiscardBranch { branch_id } => {
-                    if role == ClientRole::Planner
-                        && let Some(resp) = check_planner_branch_owner(&mut guard, &branch_id)
-                    {
-                        return resp;
+                    if role == ClientRole::Planner {
+                        if let Some(resp) =
+                            check_planner_branch_owner(&mut guard, session_key, &branch_id)
+                        {
+                            return resp;
+                        }
+                        if let Ok(st) = guard.state.status()
+                            && let Some(br) = st.branches.iter().find(|b| b.id == branch_id)
+                        {
+                            let vol_name = br.volume.clone();
+                            if let Some(resp) =
+                                check_planner_volume_scope(&guard, session_key, &[&vol_name])
+                            {
+                                return resp;
+                            }
+                        }
                     }
                     match guard.state.discard_branch(&branch_id) {
                         Ok(()) => ControlResponse::ok(ControlResult::DiscardBranch { branch_id }),
@@ -1519,11 +1570,31 @@ mod server {
             })
     }
 
+    fn check_planner_session_expiry<D: CoWDriver>(
+        backend: &Backend<D>,
+        session_key: &SessionKey,
+    ) -> Option<ControlResponse> {
+        let sess = backend.planner_sessions.get(session_key)?;
+        let grant = sess.session_grant.as_ref()?;
+        if current_epoch_s() >= grant.expires_at
+            || sess.expires_at_mono.is_some_and(|d| Instant::now() >= d)
+        {
+            return Some(ControlResponse::err(
+                ErrorCode::PolicyDenied,
+                format!("planner session '{}' has expired", grant.session_id),
+            ));
+        }
+        None
+    }
+
     fn check_planner_volume_scope<D: CoWDriver>(
         backend: &Backend<D>,
         session_key: &SessionKey,
         volumes: &[&str],
     ) -> Option<ControlResponse> {
+        if let Some(resp) = check_planner_session_expiry(backend, session_key) {
+            return Some(resp);
+        }
         let grant = backend
             .planner_sessions
             .get(session_key)
@@ -1584,6 +1655,7 @@ mod server {
         backend: &mut Backend<D>,
         session_key: &SessionKey,
         workspace: &WorkspaceReq,
+        is_dry_run_check: bool,
     ) -> Option<ControlResponse> {
         let read_sensitive = backend
             .planner_sessions
@@ -1595,12 +1667,35 @@ mod server {
                 "planner session tainted by prior sensitive read cannot request non-none egress",
             ));
         }
+        let mut sens_vols: Vec<&str> = Vec::new();
+        let mut untr_vols: Vec<&str> = Vec::new();
         for m in &workspace.mounts {
-            if m.intent.reads_volume()
-                && let Some(resp) =
-                    check_planner_taint_volume_read(backend, session_key, &m.volume_id)
+            if !m.intent.reads_volume() {
+                continue;
+            }
+            if let Some(resp) = check_planner_taint_volume_read(backend, session_key, &m.volume_id)
             {
                 return Some(resp);
+            }
+            if is_volume_sensitive(backend, &m.volume_id) {
+                sens_vols.push(&m.volume_id);
+            }
+            if is_volume_untrusted(backend, &m.volume_id) {
+                untr_vols.push(&m.volume_id);
+            }
+        }
+        if !is_dry_run_check {
+            // Allow single-volume offline work on an already-tainted Sensitive+Untrusted repo,
+            // while blocking any cross-volume Sensitive+Untrusted mix or Sensitive+egress in one call.
+            let mixed_distinct_vols = sens_vols
+                .iter()
+                .any(|sv| untr_vols.iter().any(|uv| uv != sv));
+            let sens_with_egress = workspace.egress != EgressClass::None && !sens_vols.is_empty();
+            if mixed_distinct_vols || sens_with_egress {
+                return Some(ControlResponse::err(
+                    ErrorCode::PolicyDenied,
+                    "planner request cannot combine distinct Sensitive and Untrusted reads (or Sensitive with egress) in one call",
+                ));
             }
         }
         None
@@ -1703,19 +1798,28 @@ mod server {
 
     fn check_planner_branch_owner<D: CoWDriver>(
         backend: &mut Backend<D>,
+        session_key: &SessionKey,
         branch_id: &str,
     ) -> Option<ControlResponse> {
         let status = match backend.state.status() {
             Ok(s) => s,
             Err(e) => return Some(map_state_err(e)),
         };
-        if let Some(branch) = status.branches.iter().find(|b| b.id == branch_id)
-            && !branch.created_by_planner
-        {
-            return Some(ControlResponse::err(
-                ErrorCode::Unauthorized,
-                format!("planner cannot diff or discard operator branch '{branch_id}'"),
-            ));
+        if let Some(branch) = status.branches.iter().find(|b| b.id == branch_id) {
+            if !branch.created_by_planner {
+                return Some(ControlResponse::err(
+                    ErrorCode::Unauthorized,
+                    format!("planner cannot diff or discard operator branch '{branch_id}'"),
+                ));
+            }
+            if let SessionKey::AgentSession(sid) = session_key
+                && branch.owner_session.as_deref() != Some(sid.as_str())
+            {
+                return Some(ControlResponse::err(
+                    ErrorCode::Unauthorized,
+                    format!("planner session '{sid}' does not own branch '{branch_id}'"),
+                ));
+            }
         }
         None
     }
@@ -1771,11 +1875,37 @@ mod server {
         Ok(AssembledSpec { spec, keys })
     }
 
-    fn handle_status<D: CoWDriver>(backend: &mut Backend<D>) -> ControlResponse {
-        let report = match backend.state.status() {
+    fn handle_status_for_session<D: CoWDriver>(
+        backend: &mut Backend<D>,
+        role: ClientRole,
+        session_key: &SessionKey,
+    ) -> ControlResponse {
+        let mut report = match backend.state.status() {
             Ok(r) => r,
             Err(e) => return map_state_err(e),
         };
+        if role == ClientRole::Planner
+            && let Some(grant) = backend
+                .planner_sessions
+                .get(session_key)
+                .and_then(|s| s.session_grant.as_ref())
+        {
+            let allowed: BTreeSet<&str> =
+                grant.attached_volumes.iter().map(String::as_str).collect();
+            report.volumes.retain(|v| allowed.contains(v.name.as_str()));
+            report
+                .snapshots
+                .retain(|s| allowed.contains(s.volume.as_str()));
+            report.branches.retain(|b| {
+                allowed.contains(b.volume.as_str())
+                    && match session_key {
+                        SessionKey::AgentSession(sid) => {
+                            b.owner_session.as_deref() == Some(sid.as_str())
+                        }
+                        SessionKey::PeerUid(_) => b.created_by_planner,
+                    }
+            });
+        }
         ControlResponse::ok(ControlResult::Status {
             volumes: report.volumes,
             snapshots: report.snapshots,
@@ -1937,7 +2067,7 @@ mod server {
             &status,
             workspace.clone(),
             override_grant,
-            session_grant,
+            session_grant.clone(),
         )?;
         let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
         if !decision.admitted {
@@ -1953,15 +2083,17 @@ mod server {
 
         let sens_vols = collect_sensitive_volumes_read(backend, workspace);
         let reads_untrusted = workspace_reads_untrusted(backend, workspace);
+        let owner_session = session_grant.as_ref().map(|g| g.session_id.clone());
         let path = backend
             .state
-            .branch_rw_with_meta(
+            .branch_rw_with_owner(
                 volume,
                 &head,
                 branch_id,
                 intent,
                 decision.workspace_untrusted,
                 role == ClientRole::Planner,
+                owner_session,
             )
             .map_err(state_err)?;
         Ok((path, sens_vols, reads_untrusted))
@@ -2105,7 +2237,7 @@ mod server {
                     return resp;
                 }
                 if let Some(resp) =
-                    check_planner_taint_workspace(&mut guard, session_key, &args.workspace)
+                    check_planner_taint_workspace(&mut guard, session_key, &args.workspace, false)
                 {
                     return resp;
                 }
@@ -2143,6 +2275,17 @@ mod server {
             path
         };
 
+        let planner_unbound = role == ClientRole::Planner
+            && backend
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.planner_sessions
+                        .get(session_key)
+                        .and_then(|s| s.session_grant.as_ref())
+                        .map(|_| ())
+                })
+                .is_none();
         let exec_req = WorkspaceExecRequest {
             volume: args.volume.clone(),
             branch_id: args.branch_id.clone(),
@@ -2152,6 +2295,7 @@ mod server {
             egress_allow: args.egress_allow,
             command: args.command,
             timeout,
+            planner_unbound,
         };
         let branch_id_for_hook = args.branch_id.clone();
         let on_vmm_pid = |vmm_pid: u32| {
@@ -2706,11 +2850,49 @@ mod server {
                 Ok(p) => p,
                 Err(e) => return write_response(writer, &map_state_err(e)),
             };
+            if args.egress != EgressClass::None {
+                let mut any_sens = false;
+                let mut any_untr = false;
+                for vol in &dedup_vols {
+                    let vspec = policy.volumes.iter().find(|v| v.id == *vol);
+                    let sens = vspec.is_none_or(|v| v.sensitivity == Sensitivity::Sensitive);
+                    let untr = vspec.is_none_or(|v| v.integrity == Integrity::Untrusted);
+                    if sens && untr {
+                        return write_response(
+                            writer,
+                            &ControlResponse::err(
+                                ErrorCode::PolicyDenied,
+                                format!(
+                                    "online Planner Box cannot attach Sensitive+Untrusted volume '{vol}'"
+                                ),
+                            ),
+                        );
+                    }
+                    any_sens |= sens;
+                    any_untr |= untr;
+                }
+                if any_sens && any_untr {
+                    return write_response(
+                        writer,
+                        &ControlResponse::err(
+                            ErrorCode::PolicyDenied,
+                            "online Planner Box cannot combine Sensitive and Untrusted volumes",
+                        ),
+                    );
+                }
+            }
             let ws_req = WorkspaceReq {
                 id: session_id.clone(),
                 integrity: Integrity::Untrusted,
                 egress: args.egress.clone(),
-                mounts: Vec::new(),
+                mounts: dedup_vols
+                    .iter()
+                    .map(|vol| MountSpec {
+                        volume_id: vol.clone(),
+                        intent: MountIntent::Ro,
+                        branch_id: None,
+                    })
+                    .collect(),
                 secrets: Vec::new(),
             };
             let assembled = match assemble_authoritative_spec(
@@ -2743,7 +2925,7 @@ mod server {
             }
         }
 
-        server.bind_agent_session(grant);
+        server.bind_agent_session_with_mono(grant, Some(Instant::now() + ttl));
         let _session_guard = AgentSessionGuard {
             server,
             session_id: session_id.clone(),

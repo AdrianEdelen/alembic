@@ -101,6 +101,12 @@ pub fn peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
             "kernel returned negative SO_PEERCRED pid",
         ));
     };
+    if pid == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "kernel returned SO_PEERCRED pid 0 (cross-PID-namespace peer rejected)",
+        ));
+    }
     if cred.uid == u32::MAX || cred.gid == u32::MAX {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -266,8 +272,8 @@ pub fn static_uid_in_any_group(
 
 /// Return `true` if `cred` belongs to any group in `allowed_gids`.
 /// Checks `cred.gid` first, then live `/proc/<pid>/status` (verifying effective UID matches
-/// `cred.uid` to prevent PID-reuse races), falling back to `/etc/passwd` + `/etc/group` only
-/// if `/proc/<pid>/status` cannot be opened (e.g. short-lived peer already exited).
+/// `cred.uid` to prevent PID-reuse races). Fails closed if `/proc/<pid>/status` cannot be read
+/// or `cred.pid == 0`.
 pub fn peer_in_any_group(cred: PeerCred, allowed_gids: &[u32]) -> bool {
     if allowed_gids.is_empty() {
         return false;
@@ -275,19 +281,14 @@ pub fn peer_in_any_group(cred: PeerCred, allowed_gids: &[u32]) -> bool {
     if allowed_gids.contains(&cred.gid) {
         return true;
     }
+    if cred.pid == 0 {
+        return false;
+    }
     let status_path = format!("/proc/{}/status", cred.pid);
     match fs::read_to_string(&status_path) {
         Ok(content) => parse_proc_status_groups(&content, cred.uid)
             .is_some_and(|groups| groups.iter().any(|g| allowed_gids.contains(g))),
-        Err(_) => {
-            let (Ok(pw), Ok(gr)) = (
-                fs::read_to_string("/etc/passwd"),
-                fs::read_to_string("/etc/group"),
-            ) else {
-                return false;
-            };
-            static_uid_in_any_group(&pw, &gr, cred.uid, allowed_gids)
-        }
+        Err(_) => false,
     }
 }
 

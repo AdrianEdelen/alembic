@@ -720,6 +720,16 @@ impl VmmWorkspaceExecutor {
     ) -> Result<WorkspaceExecOutcome, BackendError> {
         let rootfs_dir = self.resolve_rootfs(req.rootfs.as_deref())?;
         let egress_pol = self.resolve_egress_policy(req)?;
+        if req.planner_unbound
+            && egress_pol
+                .as_ref()
+                .is_some_and(|p| p.allowed_targets.iter().any(|t| t.auth_header.is_some()))
+        {
+            return Err(BackendError::PolicyDenied(
+                "unbound planner cannot invoke auth_header-injected egress policies (fail closed)"
+                    .to_string(),
+            ));
+        }
         if egress_pol.is_some()
             && let Some(ca_pem) = self.extra_ca_pem.as_deref()
         {
@@ -1745,6 +1755,7 @@ mod tests {
             egress_allow: vec![],
             command: vec!["true".into()],
             timeout: std::time::Duration::from_secs(5),
+            planner_unbound: false,
         };
         assert!(matches!(
             exec.execute(&req_restricted).unwrap_err(),
@@ -1957,6 +1968,7 @@ mod tests {
             egress_allow: vec![],
             command: vec!["true".into()],
             timeout: std::time::Duration::from_secs(5),
+            planner_unbound: false,
         };
         assert!(matches!(
             exec.execute(&req).unwrap_err(),

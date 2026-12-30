@@ -363,20 +363,6 @@ def hasValidOverride
     !g.principal.isEmpty &&
     g.targetEgress == requiredEgress
 
-def hasValidSessionRestricted
-    (grant : Option SessionGrant)
-    (nowEpochS : Nat)
-    (wsId : String)
-    (actorId : String)
-    (policyId : String) : Bool :=
-  match grant with
-  | none => false
-  | some sg =>
-    !sg.isWorker &&
-    actorId == wsId &&
-    decide (nowEpochS < sg.expiresAt) &&
-    sg.allowedEgressPolicy == some policyId
-
 def checkSessionGrant (spec : SystemSpec) : Bool :=
   match spec.sessionGrant with
   | none => true
@@ -411,8 +397,7 @@ def actorAntiExfilOk
         hasValidOverride spec.overrideGrant computedHash spec.nowEpochS .unrestricted overrideSigValid
       | .restricted pid =>
         spec.allowedRestrictedTaintedPolicies.contains pid ||
-        hasValidOverride spec.overrideGrant computedHash spec.nowEpochS (.restricted pid) overrideSigValid ||
-        hasValidSessionRestricted spec.sessionGrant spec.nowEpochS spec.workspace.id a.id pid
+        hasValidOverride spec.overrideGrant computedHash spec.nowEpochS (.restricted pid) overrideSigValid
     ingressOk && egressOk
 
 def checkAntiExfiltration
@@ -520,8 +505,7 @@ theorem admit_forbids_restricted_tainted_without_optin
     let lbl := lookupLabel st.actors a.id
     (lbl.reachable = true ∧ lbl.untrusted = true ∧ lbl.sensitive = true) →
       (pid ∈ spec.allowedRestrictedTaintedPolicies ∨
-       hasValidOverride spec.overrideGrant computedHash spec.nowEpochS (.restricted pid) overrideSigValid = true ∨
-       hasValidSessionRestricted spec.sessionGrant spec.nowEpochS spec.workspace.id a.id pid = true) := by
+       hasValidOverride spec.overrideGrant computedHash spec.nowEpochS (.restricted pid) overrideSigValid = true) := by
   intro st lbl ⟨hReach, hUntr, hSens⟩
   simp only [admitWorkspace, Bool.and_eq_true] at hAdmit
   have hAnti := hAdmit.2
@@ -531,10 +515,9 @@ theorem admit_forbids_restricted_tainted_without_optin
     show lookupLabel st.actors a.id = lbl from rfl, hReach, hUntr, hSens,
     Bool.and_self, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hEgress,
     Bool.and_eq_true, Bool.or_eq_true] at hOk
-  rcases hOk.2 with (hOptIn | hOvr) | hSess
+  rcases hOk.2 with hOptIn | hOvr
   · exact Or.inl (List.mem_of_elem_eq_true hOptIn)
-  · exact Or.inr (Or.inl hOvr)
-  · exact Or.inr (Or.inr hSess)
+  · exact Or.inr hOvr
 
 /-- State exclusivity soundness: whenever the Gatekeeper admits a workspace,
     every mount obeys its volume mode (no branch_commit on exclusive, no exclusive_maintenance
