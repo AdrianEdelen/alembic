@@ -12,23 +12,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use alembic_control_api::{
-    ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, SecretSummary,
-    call_unix, call_unix_streaming,
+    ControlRequest, ControlResponse, ControlResult, EgressTarget, ErrorCode, MAX_SECRET_BYTES,
+    SecretSummary, call_unix, call_unix_streaming,
 };
-use alembic_gatekeeper::persist::O_NOFOLLOW;
+use alembic_gatekeeper::persist::{O_NOFOLLOW, atomic_write_bytes};
 use alembic_gatekeeper::{
-    EgressClass, HostPolicy, Integrity, MountIntent, MountSpec, OverrideGrant, Sensitivity,
-    WorkspaceReq, decode_hex_array, sign_override_grant,
+    EgressClass, HostPolicy, Integrity, MAX_ID_LEN, MountIntent, MountSpec, OverrideGrant,
+    Sensitivity, WorkspaceReq, decode_hex_array, encode_hex, sign_override_grant, validate_id,
 };
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use state_btrfs::{Branch, BranchIntent, DiffEntry, Lease, Snapshot, Volume, VolumeMode};
 use zeroize::Zeroizing;
 
-const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
-
-/// Default operator Control API Unix domain socket path.
-pub const DEFAULT_CONTROL_SOCKET: &str = "/run/alembic/control.sock";
+pub use alembic_control_api::DEFAULT_CONTROL_SOCKET;
+const MAX_SECRET_VALUE_BYTES: usize = MAX_SECRET_BYTES;
 
 static BRANCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -43,6 +41,7 @@ pub enum CliError {
         reasons: Vec<String>,
     },
     PolicyDenied(String),
+    PolicyDeniedPrinted,
 }
 
 impl fmt::Display for CliError {
@@ -54,6 +53,7 @@ impl fmt::Display for CliError {
                 write!(f, "control API error ({code:?}): {message}")
             }
             Self::PolicyDenied(msg) => write!(f, "policy denied: {msg}"),
+            Self::PolicyDeniedPrinted => write!(f, "policy denied"),
         }
     }
 }
@@ -115,6 +115,7 @@ pub enum Command {
         secrets: Vec<String>,
         override_path: Option<PathBuf>,
         rootfs: Option<PathBuf>,
+        timeout_secs: Option<u64>,
         choice: PromptChoice,
         declassify: bool,
         command: Vec<String>,
@@ -167,7 +168,7 @@ pub fn usage_text() -> &'static str {
        label <volume> --sensitivity sensitive|public --integrity trusted|untrusted\n\
        run --volume <vol> [--branch <id>] [--workspace-id <id>] [--egress none|restricted:<policy>|unrestricted]\n\
            [--egress-allow <host:port>]... [--integrity untrusted|trusted] [--secret <id>]...\n\
-           [--override <grant.json>] [--rootfs <dir>] [--yes|--no] [--declassify] -- <cmd...>\n\
+           [--override <grant.json>] [--rootfs <dir>] [--timeout <secs>] [--yes|--no] [--declassify] -- <cmd...>\n\
        diff <branch-id>\n\
        rewind <volume> <snapshot>\n\
        discard <branch-id>\n\
@@ -453,6 +454,7 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
     let mut secrets: Vec<String> = Vec::new();
     let mut override_path: Option<PathBuf> = None;
     let mut rootfs: Option<PathBuf> = None;
+    let mut timeout_secs: Option<u64> = None;
     let mut yes = false;
     let mut no = false;
     let mut declassify = false;
@@ -494,6 +496,14 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
             override_path = Some(PathBuf::from(take_opt_value(args, &mut i, "--override")?));
         } else if a == "--rootfs" || a.starts_with("--rootfs=") {
             rootfs = Some(PathBuf::from(take_opt_value(args, &mut i, "--rootfs")?));
+        } else if a == "--timeout" || a.starts_with("--timeout=") {
+            let raw = take_opt_value(args, &mut i, "--timeout")?;
+            let secs = raw
+                .parse::<u64>()
+                .ok()
+                .filter(|&s| s > 0)
+                .ok_or_else(|| CliError::Usage(format!("invalid --timeout '{raw}' (expected positive integer seconds)")))?;
+            timeout_secs = Some(secs);
         } else if a == "--yes" {
             yes = true;
             i += 1;
@@ -539,6 +549,7 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
         secrets,
         override_path,
         rootfs,
+        timeout_secs,
         choice,
         declassify,
         command,
@@ -621,7 +632,7 @@ fn parse_secret_cmd(args: &[String]) -> Result<Command, CliError> {
 }
 
 fn parse_rewind_cmd(args: &[String]) -> Result<Command, CliError> {
-    if args.len() != 2 {
+    if args.len() != 2 || args[0].starts_with('-') || args[1].starts_with('-') {
         return Err(CliError::Usage(
             "rewind requires exactly two arguments: <volume> <snapshot>".into(),
         ));
@@ -701,7 +712,7 @@ fn default_image_alias(image_ref: &str) -> String {
     }
     let trimmed = out.trim_matches(|c| c == '-' || c == '.');
     let chosen = if trimmed.is_empty() { "image" } else { trimmed };
-    chosen.chars().take(64).collect()
+    chosen.chars().take(MAX_ID_LEN).collect()
 }
 
 fn parse_override_cmd(args: &[String]) -> Result<Command, CliError> {
@@ -825,15 +836,6 @@ fn current_epoch_s() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
 /// Load a 32-byte Ed25519 signing seed from either a raw 32-byte file or a 64-char hex text file.
 /// Enforces `O_NOFOLLOW`, regular file, and owner-only permissions (`0o077 == 0`).
 pub fn load_signing_key_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, CliError> {
@@ -886,13 +888,7 @@ fn generate_branch_id() -> String {
     format!("b-{}-{ms}-{seq}", std::process::id())
 }
 
-fn send_rpc(socket: &Path, req: &ControlRequest) -> Result<ControlResult, CliError> {
-    let resp = call_unix(socket, req).map_err(|e| {
-        CliError::Io(format!(
-            "connect/call control socket {}: {e}",
-            socket.display()
-        ))
-    })?;
+fn unwrap_response(resp: ControlResponse) -> Result<ControlResult, CliError> {
     match resp {
         ControlResponse::Ok { result } => Ok(result),
         ControlResponse::Error {
@@ -910,6 +906,16 @@ fn send_rpc(socket: &Path, req: &ControlRequest) -> Result<ControlResult, CliErr
             Err(CliError::Io("unexpected streaming Chunk response".into()))
         }
     }
+}
+
+fn send_rpc(socket: &Path, req: &ControlRequest) -> Result<ControlResult, CliError> {
+    let resp = call_unix(socket, req).map_err(|e| {
+        CliError::Io(format!(
+            "connect/call control socket {}: {e}",
+            socket.display()
+        ))
+    })?;
+    unwrap_response(resp)
 }
 
 struct StatusSnapshot {
@@ -1273,11 +1279,13 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
     secrets: Vec<String>,
     override_path: Option<PathBuf>,
     rootfs: Option<PathBuf>,
+    timeout_secs: Option<u64>,
     choice: PromptChoice,
     declassify: bool,
     command: Vec<String>,
 ) -> Result<(), CliError> {
     let branch_id = branch_id.unwrap_or_else(generate_branch_id);
+    validate_id(&branch_id).map_err(CliError::Usage)?;
     let override_grant = match override_path {
         Some(path) => {
             let raw = fs::read_to_string(&path).map_err(|e| {
@@ -1293,10 +1301,10 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
 
     let ws_id = workspace_id.unwrap_or_else(|| {
         let candidate = format!("ws-{branch_id}");
-        if candidate.len() <= 64 {
+        if candidate.len() <= MAX_ID_LEN {
             candidate
         } else {
-            candidate[..64].to_string()
+            candidate[..MAX_ID_LEN].to_string()
         }
     });
 
@@ -1322,10 +1330,12 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         rootfs: rootfs.map(|p| p.display().to_string()),
         egress_allow,
         command,
-        timeout_secs: env::var("ALEMBIC_RUN_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&s| s > 0),
+        timeout_secs: timeout_secs.or_else(|| {
+            env::var("ALEMBIC_RUN_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&s| s > 0)
+        }),
         stream,
     };
 
@@ -1346,23 +1356,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
                 global.socket.display()
             ))
         })?;
-        match resp {
-            ControlResponse::Ok { result } => Ok(result),
-            ControlResponse::Error {
-                code,
-                message,
-                spec_hash,
-                reasons,
-            } => Err(CliError::Rpc {
-                code,
-                message,
-                spec_hash,
-                reasons,
-            }),
-            ControlResponse::Chunk { .. } => {
-                Err(CliError::Io("unexpected trailing Chunk response".into()))
-            }
-        }
+        unwrap_response(resp)
     } else {
         send_rpc(&global.socket, &run_req)
     };
@@ -1412,6 +1406,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
                         message: message.clone(),
                     },
                 )?;
+                return Err(CliError::PolicyDeniedPrinted);
             } else {
                 writeln!(err_out, "DENIED by Gatekeeper: {message}")
                     .map_err(|e| CliError::Io(e.to_string()))?;
@@ -2022,21 +2017,11 @@ fn handle_override_sign<W: Write>(
     );
 
     if let Some(dest) = out_path {
-        use std::os::unix::fs::PermissionsExt;
-        let mut payload = serde_json::to_string_pretty(&grant)
+        let mut payload = serde_json::to_vec_pretty(&grant)
             .map_err(|e| CliError::Io(format!("serialize grant: {e}")))?;
-        payload.push('\n');
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(O_NOFOLLOW)
-            .mode(0o600)
-            .open(&dest)
+        payload.push(b'\n');
+        atomic_write_bytes(&dest, &payload)
             .map_err(|e| CliError::Io(format!("write override grant {}: {e}", dest.display())))?;
-        f.write_all(payload.as_bytes())
-            .map_err(|e| CliError::Io(format!("write override grant {}: {e}", dest.display())))?;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
 
         if global.json {
             #[derive(Serialize)]
@@ -2171,6 +2156,7 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             secrets,
             override_path,
             rootfs,
+            timeout_secs,
             choice,
             declassify,
             command,
@@ -2188,6 +2174,7 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             secrets,
             override_path,
             rootfs,
+            timeout_secs,
             choice,
             declassify,
             command,

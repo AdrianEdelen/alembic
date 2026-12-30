@@ -12,8 +12,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use alembic_control_api::{
-    ImageManager, PulledImageInfo, SecretManager, SecretSummary, WorkspaceExecOutcome,
-    WorkspaceExecRequest, WorkspaceExecutor,
+    BackendError, ImageManager, PulledImageInfo, SecretManager, SecretSummary,
+    WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
 };
 use alembic_egress_proxy::{
     AllowedTarget, DnsResolver, EgressPolicy, EgressProxyHandle, ProxyConfig, ProxyServer,
@@ -290,7 +290,7 @@ impl VmmWorkspaceExecutor {
         }
     }
 
-    pub fn resolve_rootfs(&self, requested: Option<&Path>) -> Result<PathBuf, String> {
+    pub fn resolve_rootfs(&self, requested: Option<&Path>) -> Result<PathBuf, BackendError> {
         let Some(req_path) = requested else {
             return Ok(self.assets.workspace_rootfs.clone());
         };
@@ -316,44 +316,46 @@ impl VmmWorkspaceExecutor {
         {
             return Ok(req_path.to_path_buf());
         }
-        Err(format!(
+        Err(BackendError::PolicyDenied(format!(
             "requested rootfs {} is not in daemon allowed_rootfs registry or pulled OCI cache (fail closed)",
             req_path.display()
-        ))
+        )))
     }
 
     fn resolve_egress_policy(
         &self,
         req: &WorkspaceExecRequest,
-    ) -> Result<Option<EgressPolicy>, String> {
+    ) -> Result<Option<EgressPolicy>, BackendError> {
         match &req.workspace.egress {
             EgressClass::None => Ok(None),
-            EgressClass::Unrestricted => Err(
+            EgressClass::Unrestricted => Err(BackendError::PolicyDenied(
                 "unrestricted egress is not wired in alembicd runtime (fail closed)".to_string(),
-            ),
+            )),
             EgressClass::Restricted { policy_id } => {
                 if self.egress_policies.contains_key(policy_id) && !req.egress_allow.is_empty() {
-                    return Err(format!(
+                    return Err(BackendError::PolicyDenied(format!(
                         "cannot override configured egress policy '{policy_id}' with inline egress_allow (fail closed)"
-                    ));
+                    )));
                 }
                 let policy = if !req.egress_allow.is_empty() {
                     if req.workspace.integrity == Integrity::Trusted {
-                        return Err(
+                        return Err(BackendError::PolicyDenied(
                             "inline egress_allow is forbidden for Trusted workspaces (declare a policy in alembicd.json)"
                                 .to_string(),
-                        );
+                        ));
                     }
                     let mut allowed_targets = Vec::with_capacity(req.egress_allow.len());
                     for t in &req.egress_allow {
                         let host = normalize_domain_host(&t.host).ok_or_else(|| {
-                            format!(
+                            BackendError::PolicyDenied(format!(
                                 "invalid or raw-IP egress_allow host {:?} (fail closed)",
                                 t.host
-                            )
+                            ))
                         })?;
                         if t.port == 0 {
-                            return Err("egress_allow port must be > 0 (fail closed)".to_string());
+                            return Err(BackendError::PolicyDenied(
+                                "egress_allow port must be > 0 (fail closed)".to_string(),
+                            ));
                         }
                         allowed_targets.push(AllowedTarget {
                             host,
@@ -368,14 +370,14 @@ impl VmmWorkspaceExecutor {
                 } else if let Some(pol) = self.egress_policies.get(policy_id) {
                     pol.clone()
                 } else {
-                    return Err(format!(
+                    return Err(BackendError::PolicyDenied(format!(
                         "restricted egress policy '{policy_id}' has no allowlisted targets in alembicd (fail closed)"
-                    ));
+                    )));
                 };
                 if policy.allowed_targets.is_empty() {
-                    return Err(format!(
+                    return Err(BackendError::PolicyDenied(format!(
                         "restricted egress policy '{policy_id}' has empty allowlist (fail closed)"
-                    ));
+                    )));
                 }
                 Ok(Some(policy))
             }
@@ -389,49 +391,56 @@ impl VmmWorkspaceExecutor {
         req: &WorkspaceExecRequest,
         on_vmm_pid: &dyn Fn(u32),
         on_chunk: &dyn Fn(&str),
-    ) -> Result<WorkspaceExecOutcome, String> {
+    ) -> Result<WorkspaceExecOutcome, BackendError> {
         let rootfs_dir = self.resolve_rootfs(req.rootfs.as_deref())?;
         let egress_pol = self.resolve_egress_policy(req)?;
         if egress_pol.is_some()
             && let Some(ca_pem) = self.extra_ca_pem.as_deref()
         {
-            build_tls_client_config(Some(ca_pem))
-                .map_err(|e| format!("invalid extra_ca_pem configuration: {e}"))?;
+            build_tls_client_config(Some(ca_pem)).map_err(|e| {
+                BackendError::Internal(format!("invalid extra_ca_pem configuration: {e}"))
+            })?;
         }
 
         let injected_secrets: Option<InjectedSecretDir> = if req.workspace.secrets.is_empty() {
             None
         } else {
             let Some((vault, ram_root)) = &self.secret_vault else {
-                return Err(
+                return Err(BackendError::PolicyDenied(
                     "workspace declares secrets but alembicd has no secret_vault configured (fail closed)"
                         .to_string(),
-                );
+                ));
             };
             if !is_ram_backed_mount(ram_root) {
-                return Err(format!(
+                return Err(BackendError::PolicyDenied(format!(
                     "secret RAM root {} is not a verified tmpfs/ramfs mount (fail closed)",
                     ram_root.display()
-                ));
+                )));
             }
             let _ = sweep_stale_ram_dirs(ram_root, RAM_DIR_PREFIX);
             let ram_guard = create_private_run_dir(ram_root, "alembic-sec")
-                .map_err(|e| format!("create secret RAM dir: {e}"))?;
+                .map_err(|e| BackendError::Internal(format!("create secret RAM dir: {e}")))?;
             let ram_dir = ram_guard.path().to_path_buf();
             drop(ram_guard);
             let injected = {
                 let guard = vault
                     .lock()
-                    .map_err(|_| "secret vault lock poisoned".to_string())?;
+                    .map_err(|_| BackendError::Internal("secret vault lock poisoned".to_string()))?;
                 guard
                     .inject_many_into_ram_dir(&ram_dir, &req.workspace.id, &req.workspace.secrets)
-                    .map_err(|e| format!("secret injection failed: {e}"))?
+                    .map_err(|e| {
+                        BackendError::PolicyDenied(format!("secret injection failed: {e}"))
+                    })?
             };
             Some(injected)
         };
 
-        let _run_guard = create_private_run_dir(&self.runtime_dir, "run")
-            .map_err(|e| format!("create run dir under {}: {e}", self.runtime_dir.display()))?;
+        let _run_guard = create_private_run_dir(&self.runtime_dir, "run").map_err(|e| {
+            BackendError::Internal(format!(
+                "create run dir under {}: {e}",
+                self.runtime_dir.display()
+            ))
+        })?;
         let run_dir = _run_guard.path().to_path_buf();
 
         let mut egress_proxy_handle: Option<EgressProxyHandle> = None;
@@ -448,18 +457,28 @@ impl VmmWorkspaceExecutor {
             proxy_cfg.extra_ca_pem = self.extra_ca_pem.clone();
 
             let proxy = Arc::new(match &self.dns_resolver {
-                Some(resolver) => ProxyServer::try_new(proxy_cfg, Arc::clone(resolver))
-                    .map_err(|e| format!("invalid egress proxy TLS config: {e}"))?,
-                None => ProxyServer::try_new(proxy_cfg, Arc::new(SystemDnsResolver))
-                    .map_err(|e| format!("invalid egress proxy TLS config: {e}"))?,
+                Some(resolver) => ProxyServer::try_new(proxy_cfg, Arc::clone(resolver)).map_err(
+                    |e| BackendError::Internal(format!("invalid egress proxy TLS config: {e}")),
+                )?,
+                None => ProxyServer::try_new(proxy_cfg, Arc::new(SystemDnsResolver)).map_err(
+                    |e| BackendError::Internal(format!("invalid egress proxy TLS config: {e}")),
+                )?,
             });
 
             let egress_sock = run_dir.join(format!("vsock.sock_{DEFAULT_EGRESS_VSOCK_PORT}"));
             let _ = fs::remove_file(&egress_sock);
-            let listener = UnixListener::bind(&egress_sock)
-                .map_err(|e| format!("bind egress socket {}: {e}", egress_sock.display()))?;
-            fs::set_permissions(&egress_sock, Permissions::from_mode(0o600))
-                .map_err(|e| format!("chmod egress socket {}: {e}", egress_sock.display()))?;
+            let listener = UnixListener::bind(&egress_sock).map_err(|e| {
+                BackendError::Internal(format!(
+                    "bind egress socket {}: {e}",
+                    egress_sock.display()
+                ))
+            })?;
+            fs::set_permissions(&egress_sock, Permissions::from_mode(0o600)).map_err(|e| {
+                BackendError::Internal(format!(
+                    "chmod egress socket {}: {e}",
+                    egress_sock.display()
+                ))
+            })?;
             egress_proxy_handle = Some(EgressProxyHandle::spawn(listener, proxy));
             egress_bridge = Some(EgressVsockBridge {
                 cid: next_vsock_cid(),
@@ -495,7 +514,7 @@ impl VmmWorkspaceExecutor {
         let res = run_ephemeral_streaming(&cfg, req.timeout, on_vmm_pid, |chunk| on_chunk(chunk));
         drop(injected_secrets);
         drop(egress_proxy_handle);
-        let outcome = res.map_err(|e| e.to_string())?;
+        let outcome = res.map_err(|e| BackendError::Internal(e.to_string()))?;
         Ok(WorkspaceExecOutcome {
             exit_code: outcome.exit_code,
             output: outcome.serial_log,
@@ -504,7 +523,7 @@ impl VmmWorkspaceExecutor {
 }
 
 impl WorkspaceExecutor for VmmWorkspaceExecutor {
-    fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+    fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, BackendError> {
         self.execute_inner(req, &|_| {}, &|_| {})
     }
 
@@ -512,7 +531,7 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
         &self,
         req: &WorkspaceExecRequest,
         on_vmm_pid: &dyn Fn(u32),
-    ) -> Result<WorkspaceExecOutcome, String> {
+    ) -> Result<WorkspaceExecOutcome, BackendError> {
         self.execute_inner(req, on_vmm_pid, &|_| {})
     }
 
@@ -521,7 +540,7 @@ impl WorkspaceExecutor for VmmWorkspaceExecutor {
         req: &WorkspaceExecRequest,
         on_vmm_pid: &dyn Fn(u32),
         on_chunk: &dyn Fn(&str),
-    ) -> Result<WorkspaceExecOutcome, String> {
+    ) -> Result<WorkspaceExecOutcome, BackendError> {
         self.execute_inner(req, on_vmm_pid, on_chunk)
     }
 }
@@ -538,11 +557,11 @@ impl DaemonSecretManager {
 }
 
 impl SecretManager for DaemonSecretManager {
-    fn list(&self) -> Result<Vec<SecretSummary>, String> {
+    fn list(&self) -> Result<Vec<SecretSummary>, BackendError> {
         let guard = self
             .vault
             .lock()
-            .map_err(|_| "secret vault lock poisoned".to_string())?;
+            .map_err(|_| BackendError::Internal("secret vault lock poisoned".to_string()))?;
         Ok(guard
             .list()
             .into_iter()
@@ -553,26 +572,33 @@ impl SecretManager for DaemonSecretManager {
             .collect())
     }
 
-    fn set(&self, id: &str, consumer_id: &str, value: &[u8]) -> Result<SecretSummary, String> {
+    fn set(
+        &self,
+        id: &str,
+        consumer_id: &str,
+        value: &[u8],
+    ) -> Result<SecretSummary, BackendError> {
         let mut guard = self
             .vault
             .lock()
-            .map_err(|_| "secret vault lock poisoned".to_string())?;
+            .map_err(|_| BackendError::Internal("secret vault lock poisoned".to_string()))?;
         guard
             .seal(id, consumer_id, value)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| BackendError::Internal(e.to_string()))?;
         Ok(SecretSummary {
             id: id.to_string(),
             consumer_id: consumer_id.to_string(),
         })
     }
 
-    fn remove(&self, id: &str) -> Result<bool, String> {
+    fn remove(&self, id: &str) -> Result<bool, BackendError> {
         let mut guard = self
             .vault
             .lock()
-            .map_err(|_| "secret vault lock poisoned".to_string())?;
-        guard.remove(id).map_err(|e| e.to_string())
+            .map_err(|_| BackendError::Internal("secret vault lock poisoned".to_string()))?;
+        guard
+            .remove(id)
+            .map_err(|e| BackendError::Internal(e.to_string()))
     }
 }
 
@@ -962,10 +988,13 @@ impl DaemonImageManager {
         driver: D,
         alias: &str,
         image_ref: &str,
-    ) -> Result<PulledImageInfo, String> {
-        let mut state = StateManager::open(&self.state_root, driver).map_err(|e| e.to_string())?;
+    ) -> Result<PulledImageInfo, BackendError> {
+        let mut state = StateManager::open(&self.state_root, driver)
+            .map_err(|e| BackendError::Internal(e.to_string()))?;
         state.set_branch_quota(self.branch_quota_bytes);
-        let status = state.status().map_err(|e| e.to_string())?;
+        let status = state
+            .status()
+            .map_err(|e| BackendError::Internal(e.to_string()))?;
         if !status
             .volumes
             .iter()
@@ -978,25 +1007,27 @@ impl DaemonImageManager {
                     Sensitivity::Public,
                     Integrity::Untrusted,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| BackendError::Internal(e.to_string()))?;
         }
-        let policy = state.policy().map_err(|e| e.to_string())?;
+        let policy = state
+            .policy()
+            .map_err(|e| BackendError::Internal(e.to_string()))?;
         let Some(pvol) = policy
             .volumes
             .iter()
             .find(|v| v.id == DEFAULT_OCI_CACHE_VOLUME)
         else {
-            return Err(format!(
+            return Err(BackendError::PolicyDenied(format!(
                 "OCI cache volume '{DEFAULT_OCI_CACHE_VOLUME}' missing from HostPolicy"
-            ));
+            )));
         };
         if pvol.mode != GateVolumeMode::Branchable
             || pvol.sensitivity != Sensitivity::Public
             || pvol.integrity != Integrity::Untrusted
         {
-            return Err(format!(
+            return Err(BackendError::PolicyDenied(format!(
                 "OCI cache volume '{DEFAULT_OCI_CACHE_VOLUME}' must be branchable/public/untrusted (fail closed)"
-            ));
+            )));
         }
 
         let host = FetcherBoxHost {
@@ -1029,7 +1060,13 @@ impl DaemonImageManager {
                 DEFAULT_OCI_CACHE_VOLUME,
                 "oci-registry",
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| match e {
+                alembic_oci_fetcher::OciError::PolicyDenied(_)
+                | alembic_oci_fetcher::OciError::HostileEntries(_) => {
+                    BackendError::PolicyDenied(e.to_string())
+                }
+                _ => BackendError::Internal(e.to_string()),
+            })?;
         Ok(PulledImageInfo {
             alias: outcome.image.alias,
             image_ref: outcome.image.image_ref,
@@ -1043,15 +1080,18 @@ impl DaemonImageManager {
 }
 
 impl ImageManager for DaemonImageManager {
-    fn pull(&self, alias: &str, image_ref: &str) -> Result<PulledImageInfo, String> {
+    fn pull(&self, alias: &str, image_ref: &str) -> Result<PulledImageInfo, BackendError> {
         match self.driver_kind {
             DriverKind::Btrfs => self.pull_with_driver(BtrfsDriver, alias, image_ref),
             DriverKind::Dir => self.pull_with_driver(DirCopyDriver, alias, image_ref),
         }
     }
 
-    fn list(&self) -> Result<Vec<PulledImageInfo>, String> {
-        let images = self.cache.list_images().map_err(|e| e.to_string())?;
+    fn list(&self) -> Result<Vec<PulledImageInfo>, BackendError> {
+        let images = self
+            .cache
+            .list_images()
+            .map_err(|e| BackendError::Internal(e.to_string()))?;
         Ok(images
             .into_iter()
             .map(|img| PulledImageInfo {
@@ -1124,28 +1164,25 @@ mod tests {
             command: vec!["true".into()],
             timeout: std::time::Duration::from_secs(5),
         };
-        assert!(
-            exec.execute(&req_restricted)
-                .unwrap_err()
-                .contains("fail closed")
-        );
+        assert!(matches!(
+            exec.execute(&req_restricted).unwrap_err(),
+            BackendError::PolicyDenied(ref m) if m.contains("fail closed")
+        ));
 
         let mut req_unres = req_restricted;
         req_unres.workspace.egress = EgressClass::Unrestricted;
-        assert!(
-            exec.execute(&req_unres)
-                .unwrap_err()
-                .contains("fail closed")
-        );
+        assert!(matches!(
+            exec.execute(&req_unres).unwrap_err(),
+            BackendError::PolicyDenied(ref m) if m.contains("fail closed")
+        ));
 
         let mut req_sec = req_unres;
         req_sec.workspace.egress = EgressClass::None;
         req_sec.workspace.secrets = vec!["api-token".into()];
-        assert!(
-            exec.execute(&req_sec)
-                .unwrap_err()
-                .contains("no secret_vault configured")
-        );
+        assert!(matches!(
+            exec.execute(&req_sec).unwrap_err(),
+            BackendError::PolicyDenied(ref m) if m.contains("no secret_vault configured")
+        ));
     }
 
     #[test]
@@ -1222,11 +1259,10 @@ mod tests {
             PathBuf::from("/opt/default-ws")
         );
         // Empty allowed_rootfs now fails closed on arbitrary host paths.
-        assert!(
-            exec.resolve_rootfs(Some(Path::new("/tmp/custom")))
-                .unwrap_err()
-                .contains("fail closed")
-        );
+        assert!(matches!(
+            exec.resolve_rootfs(Some(Path::new("/tmp/custom"))).unwrap_err(),
+            BackendError::PolicyDenied(ref m) if m.contains("fail closed")
+        ));
 
         exec.allowed_rootfs
             .insert("alpine".into(), PathBuf::from("/opt/oci-alpine"));
@@ -1239,11 +1275,10 @@ mod tests {
                 .unwrap(),
             PathBuf::from("/opt/oci-alpine")
         );
-        assert!(
-            exec.resolve_rootfs(Some(Path::new("/tmp/evil")))
-                .unwrap_err()
-                .contains("fail closed")
-        );
+        assert!(matches!(
+            exec.resolve_rootfs(Some(Path::new("/tmp/evil"))).unwrap_err(),
+            BackendError::PolicyDenied(ref m) if m.contains("fail closed")
+        ));
     }
 
     #[test]

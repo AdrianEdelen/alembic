@@ -17,6 +17,7 @@ fn main() -> ExitCode {
 
     match execute(&args, &mut stdin_lock, &mut stdout_lock, &mut stderr_lock) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(alembicctl::CliError::PolicyDeniedPrinted) => ExitCode::FAILURE,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE

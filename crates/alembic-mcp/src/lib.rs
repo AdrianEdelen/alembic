@@ -10,19 +10,24 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use alembic_control_api::{ControlRequest, ControlResponse, ControlResult, call_unix};
-use alembic_gatekeeper::{EgressClass, Integrity, MountIntent, MountSpec, WorkspaceReq};
+use alembic_control_api::{
+    ControlRequest, ControlResponse, ControlResult, MAX_RUN_TIMEOUT_SECS, call_unix,
+};
+use alembic_gatekeeper::{
+    EgressClass, Integrity, MAX_ID_LEN, MountIntent, MountSpec, WorkspaceReq, validate_id,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use state_btrfs::BranchIntent;
 
-pub const DEFAULT_PLANNER_SOCKET: &str = "/run/alembic/planner.sock";
+pub use alembic_control_api::DEFAULT_PLANNER_SOCKET;
 pub const MAX_MCP_LINE_BYTES: usize = 128 * 1024;
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
 static BRANCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct JsonRpcRequest {
     jsonrpc: String,
     #[serde(default)]
@@ -132,7 +137,7 @@ fn tool_definitions() -> Value {
                     "branch_id": { "type": "string" },
                     "intent": { "type": "string", "enum": ["discard", "commit"], "description": "Default 'discard'; 'commit' retains an uncommitted branch for operator review." },
                     "egress": { "type": "string", "description": "'none' or 'restricted:<policy_id>'" },
-                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 570 }
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_RUN_TIMEOUT_SECS }
                 },
                 "additionalProperties": false
             }
@@ -268,10 +273,24 @@ fn map_control_response(resp: ControlResponse) -> Value {
     }
 }
 
+fn ensure_empty_args(tool: &str, args: &Value) -> Result<(), (i32, String)> {
+    match args {
+        Value::Null => Ok(()),
+        Value::Object(map) if map.is_empty() => Ok(()),
+        _ => Err((-32602, format!("{tool} accepts no arguments"))),
+    }
+}
+
 fn call_tool(socket: &Path, name: &str, args: Value) -> Result<Value, (i32, String)> {
     let req = match name {
-        "status" => ControlRequest::Status {},
-        "image_list" => ControlRequest::ImageList {},
+        "status" => {
+            ensure_empty_args("status", &args)?;
+            ControlRequest::Status {}
+        }
+        "image_list" => {
+            ensure_empty_args("image_list", &args)?;
+            ControlRequest::ImageList {}
+        }
         "run_sandboxed" => {
             let parsed: RunSandboxedArgs = serde_json::from_value(args)
                 .map_err(|e| (-32602, format!("invalid run_sandboxed arguments: {e}")))?;
@@ -296,12 +315,13 @@ fn call_tool(socket: &Path, name: &str, args: Value) -> Result<Value, (i32, Stri
             };
             let egress = parse_planner_egress(parsed.egress.as_deref()).map_err(|e| (-32602, e))?;
             let branch_id = parsed.branch_id.unwrap_or_else(generate_branch_id);
+            validate_id(&branch_id).map_err(|e| (-32602, e))?;
             let ws_id = {
                 let candidate = format!("ws-{branch_id}");
-                if candidate.len() <= 64 {
+                if candidate.len() <= MAX_ID_LEN {
                     candidate
                 } else {
-                    candidate[..64].to_string()
+                    candidate[..MAX_ID_LEN].to_string()
                 }
             };
             ControlRequest::RunWorkspace {

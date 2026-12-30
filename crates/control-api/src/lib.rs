@@ -4,32 +4,35 @@ pub mod peer_cred;
 
 pub use peer_cred::{PeerCred, current_euid, install_shutdown_handler, peer_cred};
 pub use server::{
-    ClientRole, ControlRequest, ControlResponse, ControlResult, ControlServer, EgressTarget,
-    ErrorCode, ImageManager, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PulledImageInfo, SecretManager,
+    ACCEPT_ERROR_BACKOFF, ACCEPT_POLL_INTERVAL, BackendError, BoundSocketGuard,
+    CLIENT_TIMEOUT_SLACK_SECS, ClientRole, ControlRequest, ControlResponse, ControlResult,
+    ControlServer, DEFAULT_CONTROL_SOCKET, DEFAULT_PLANNER_SOCKET, EgressTarget, ErrorCode,
+    IMAGE_PULL_TIMEOUT_SECS, ImageManager, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    MAX_RUN_TIMEOUT_SECS, MAX_SECRET_BYTES, PulledImageInfo, SHUTDOWN_DRAIN_TIMEOUT, SecretManager,
     SecretSummary, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor, bind_unix_socket,
-    call_unix, call_unix_streaming, call_unix_with_timeout, handle_unix_stream,
-    handle_unix_stream_for_role, serve_unix_listener, serve_unix_listener_for_role,
-    serve_unix_listener_until, serve_unix_listener_while,
+    call_unix, call_unix_streaming, call_unix_with_timeout, handle_unix_stream_for_role,
+    serve_unix_listener_for_role, serve_unix_listener_while,
 };
 
 #[forbid(unsafe_code)]
 mod server {
     use std::collections::{BTreeMap, VecDeque};
+    use std::fmt;
     use std::fs::{self};
     use std::io::{self, BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use alembic_gatekeeper::persist::decode_hex_vec;
     use alembic_gatekeeper::{
         ActiveLease, EgressClass, HostPolicy, HostPolicyError, Integrity, LeaseKind, MountIntent,
-        OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec,
-        VolumeMode as GateVolumeMode, VolumeSpec, WorkspaceReq, admit_workspace_with_keys,
-        validate_id,
+        OverrideGrant, PipeSpec, SecretSpec, Sensitivity, ServiceSpec, SystemSpec, VolumeSpec,
+        WorkspaceReq, admit_workspace_with_keys, validate_id,
     };
     use serde::{Deserialize, Serialize};
     use state_btrfs::{
@@ -40,18 +43,81 @@ mod server {
 
     use crate::peer_cred;
 
-    /// Hard cap on a single newline-delimited JSON-RPC request frame (64 KiB).
-    pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+    /// Default operator Control API Unix domain socket path.
+    pub const DEFAULT_CONTROL_SOCKET: &str = "/run/alembic/control.sock";
+    /// Default planner Control API Unix domain socket path.
+    pub const DEFAULT_PLANNER_SOCKET: &str = "/run/alembic/planner.sock";
+    /// Hard cap on a single newline-delimited JSON-RPC request frame (256 KiB; accommodates 64 KiB hex secrets).
+    pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
     /// Hard cap on a single response frame read by `call_unix` (4 MiB).
     pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-    const MAX_SECRET_BYTES: usize = 64 * 1024;
+    /// Maximum raw plaintext secret size accepted over Control API (matches `secret-broker`).
+    pub const MAX_SECRET_BYTES: usize = 64 * 1024;
+    pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 60;
+    pub const MAX_RUN_TIMEOUT_SECS: u64 = 570;
+    pub const IMAGE_PULL_TIMEOUT_SECS: u64 = 300;
+    pub const CLIENT_TIMEOUT_SLACK_SECS: u64 = 30;
+    pub const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+    pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
+    pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
     const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
     const MAX_CONCURRENT_CLIENTS: usize = 32;
-    const DEFAULT_RUN_TIMEOUT_SECS: u64 = 60;
-    const MAX_RUN_TIMEOUT_SECS: u64 = 570;
     const PLANNER_MAX_ACTIVE_BRANCHES: usize = 4;
     const PLANNER_RATE_LIMIT_MAX_REQS: usize = 60;
     const PLANNER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+    /// Typed error returned by pluggable daemon backends so `ControlServer` maps error codes
+    /// without brittle substring matching on untyped strings.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum BackendError {
+        PolicyDenied(String),
+        Invalid(String),
+        Internal(String),
+    }
+
+    impl BackendError {
+        pub fn into_error_parts(self) -> (ErrorCode, String) {
+            match self {
+                Self::PolicyDenied(msg) => (ErrorCode::PolicyDenied, msg),
+                Self::Invalid(msg) => (ErrorCode::InvalidJson, msg),
+                Self::Internal(msg) => (ErrorCode::Internal, msg),
+            }
+        }
+    }
+
+    impl fmt::Display for BackendError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::PolicyDenied(msg) | Self::Invalid(msg) | Self::Internal(msg) => {
+                    write!(f, "{msg}")
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for BackendError {}
+
+    /// RAII guard unlinking a bound Unix socket path on drop.
+    pub struct BoundSocketGuard {
+        path: PathBuf,
+    }
+
+    impl BoundSocketGuard {
+        pub fn new(path: impl Into<PathBuf>) -> Self {
+            Self { path: path.into() }
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for BoundSocketGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 
     /// Inline allowlisted egress target passed by an operator on `RunWorkspace`.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,14 +151,17 @@ mod server {
 
     /// Pluggable server-side VM/sandbox runner invoked without holding `ControlServer`'s state lock.
     pub trait WorkspaceExecutor: Send + Sync {
-        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String>;
+        fn execute(
+            &self,
+            req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, BackendError>;
 
         /// Variant that notifies `on_vmm_pid` once the child microVM PID is known.
         fn execute_with_pid_hook(
             &self,
             req: &WorkspaceExecRequest,
             _on_vmm_pid: &dyn Fn(u32),
-        ) -> Result<WorkspaceExecOutcome, String> {
+        ) -> Result<WorkspaceExecOutcome, BackendError> {
             self.execute(req)
         }
 
@@ -102,7 +171,7 @@ mod server {
             req: &WorkspaceExecRequest,
             on_vmm_pid: &dyn Fn(u32),
             _on_chunk: &dyn Fn(&str),
-        ) -> Result<WorkspaceExecOutcome, String> {
+        ) -> Result<WorkspaceExecOutcome, BackendError> {
             self.execute_with_pid_hook(req, on_vmm_pid)
         }
     }
@@ -117,9 +186,14 @@ mod server {
 
     /// Pluggable server-side encrypted secret vault manager.
     pub trait SecretManager: Send + Sync {
-        fn list(&self) -> Result<Vec<SecretSummary>, String>;
-        fn set(&self, id: &str, consumer_id: &str, value: &[u8]) -> Result<SecretSummary, String>;
-        fn remove(&self, id: &str) -> Result<bool, String>;
+        fn list(&self) -> Result<Vec<SecretSummary>, BackendError>;
+        fn set(
+            &self,
+            id: &str,
+            consumer_id: &str,
+            value: &[u8],
+        ) -> Result<SecretSummary, BackendError>;
+        fn remove(&self, id: &str) -> Result<bool, BackendError>;
     }
 
     /// Summary of a pulled, cached OCI rootfs image.
@@ -137,8 +211,8 @@ mod server {
 
     /// Pluggable server-side OCI Fetcher Box orchestrator invoked without holding `ControlServer`'s state lock.
     pub trait ImageManager: Send + Sync {
-        fn pull(&self, alias: &str, image_ref: &str) -> Result<PulledImageInfo, String>;
-        fn list(&self) -> Result<Vec<PulledImageInfo>, String>;
+        fn pull(&self, alias: &str, image_ref: &str) -> Result<PulledImageInfo, BackendError>;
+        fn list(&self) -> Result<Vec<PulledImageInfo>, BackendError>;
     }
 
     /// Caller privilege tier enforced at the Unix socket boundary (`SO_PEERCRED` + op gating).
@@ -523,16 +597,6 @@ mod server {
             self
         }
 
-        /// Return the list of Unix UIDs permitted for `Operator` connections.
-        pub fn operator_uids(&self) -> &[u32] {
-            &self.operator_uids
-        }
-
-        /// Return the list of Unix UIDs permitted for `Planner` connections.
-        pub fn planner_uids(&self) -> &[u32] {
-            &self.planner_uids
-        }
-
         /// Return the list of Unix UIDs permitted for `role` over `SO_PEERCRED`.
         pub fn allowed_uids_for_role(&self, role: ClientRole) -> &[u32] {
             match role {
@@ -559,24 +623,24 @@ mod server {
         /// Parse and dispatch one raw JSON request line under `role`, enforcing `MAX_REQUEST_BYTES`
         /// and strict schema validation before execution.
         pub fn handle_raw_line_as(&self, role: ClientRole, raw: &[u8]) -> ControlResponse {
-            self.handle_raw_line_as_peer(role, std::process::id(), raw)
+            self.handle_raw_line_as_peer(role, peer_cred::current_euid(), raw)
         }
 
-        /// Parse and dispatch one raw JSON request line under `role` attributed to kernel `peer_pid`.
+        /// Parse and dispatch one raw JSON request line under `role` attributed to kernel `peer_uid`.
         pub fn handle_raw_line_as_peer(
             &self,
             role: ClientRole,
-            peer_pid: u32,
+            peer_uid: u32,
             raw: &[u8],
         ) -> ControlResponse {
-            self.handle_raw_line_as_peer_streaming(role, peer_pid, raw, &|_| {})
+            self.handle_raw_line_as_peer_streaming(role, peer_uid, raw, &|_| {})
         }
 
         /// Variant of [`handle_raw_line_as_peer`] forwarding live chunks when `stream: true`.
         pub fn handle_raw_line_as_peer_streaming(
             &self,
             role: ClientRole,
-            peer_pid: u32,
+            peer_uid: u32,
             raw: &[u8],
             on_chunk: &dyn Fn(&str),
         ) -> ControlResponse {
@@ -595,17 +659,17 @@ mod server {
                     );
                 }
             };
-            self.handle_request_as_peer_streaming(role, peer_pid, req, on_chunk)
+            self.handle_request_as_peer_streaming(role, peer_uid, req, on_chunk)
         }
 
         /// Execute a validated `ControlRequest` as `ClientRole::Operator`.
         pub fn handle_request(&self, req: ControlRequest) -> ControlResponse {
-            self.handle_request_as_peer(ClientRole::Operator, std::process::id(), req)
+            self.handle_request_as_peer(ClientRole::Operator, peer_cred::current_euid(), req)
         }
 
         /// Execute a validated `ControlRequest` enforcing strict `ClientRole` privilege gating.
         pub fn handle_request_as(&self, role: ClientRole, req: ControlRequest) -> ControlResponse {
-            self.handle_request_as_peer(role, std::process::id(), req)
+            self.handle_request_as_peer(role, peer_cred::current_euid(), req)
         }
 
         /// Execute a validated `ControlRequest` enforcing `ClientRole` gating and per-UID planner
@@ -643,24 +707,36 @@ mod server {
                 };
                 return match mgr.pull(&alias, &image_ref) {
                     Ok(image) => ControlResponse::ok(ControlResult::ImagePull { image }),
-                    Err(msg) => {
-                        let code = if msg.contains("Gatekeeper") || msg.contains("denied") {
-                            ErrorCode::PolicyDenied
-                        } else {
-                            ErrorCode::Internal
-                        };
+                    Err(err) => {
+                        let (code, msg) = err.into_error_parts();
                         ControlResponse::err(code, msg)
                     }
                 };
             }
 
             if let ControlRequest::ImageList {} = req {
+                if role == ClientRole::Planner {
+                    let Ok(mut guard) = self.backend.lock() else {
+                        return ControlResponse::err(
+                            ErrorCode::Internal,
+                            "control backend lock poisoned",
+                        );
+                    };
+                    if let Some(resp) =
+                        check_planner_rate_limit(&mut guard, peer_uid, &self.planner_limits)
+                    {
+                        return resp;
+                    }
+                }
                 let Some(mgr) = self.image_manager.as_deref() else {
                     return ControlResponse::ok(ControlResult::ImageList { images: Vec::new() });
                 };
                 return match mgr.list() {
                     Ok(images) => ControlResponse::ok(ControlResult::ImageList { images }),
-                    Err(msg) => ControlResponse::err(ErrorCode::Internal, msg),
+                    Err(err) => {
+                        let (code, msg) = err.into_error_parts();
+                        ControlResponse::err(code, msg)
+                    }
                 };
             }
 
@@ -723,7 +799,10 @@ mod server {
                     };
                     match mgr.list() {
                         Ok(secrets) => ControlResponse::ok(ControlResult::SecretList { secrets }),
-                        Err(msg) => ControlResponse::err(ErrorCode::Internal, msg),
+                        Err(err) => {
+                            let (code, msg) = err.into_error_parts();
+                            ControlResponse::err(code, msg)
+                        }
                     }
                 }
                 ControlRequest::SecretSet {
@@ -755,7 +834,10 @@ mod server {
                     };
                     let secret = match mgr.set(&id, &consumer_id, &value) {
                         Ok(s) => s,
-                        Err(msg) => return ControlResponse::err(ErrorCode::Internal, msg),
+                        Err(err) => {
+                            let (code, msg) = err.into_error_parts();
+                            return ControlResponse::err(code, msg);
+                        }
                     };
                     if let Err(e) = guard
                         .state
@@ -781,7 +863,10 @@ mod server {
                     }
                     let removed = match mgr.remove(&id) {
                         Ok(r) => r,
-                        Err(msg) => return ControlResponse::err(ErrorCode::Internal, msg),
+                        Err(err) => {
+                            let (code, msg) = err.into_error_parts();
+                            return ControlResponse::err(code, msg);
+                        }
                     };
                     if let Err(e) = guard.state.update_policy(|p| {
                         p.secrets.retain(|s| s.id != id);
@@ -1016,13 +1101,6 @@ mod server {
             .map_or(u64::MAX, |d| d.as_secs())
     }
 
-    fn state_mode_to_gate_mode(mode: VolumeMode) -> GateVolumeMode {
-        match mode {
-            VolumeMode::Exclusive => GateVolumeMode::Exclusive,
-            VolumeMode::Branchable => GateVolumeMode::Branchable,
-        }
-    }
-
     fn branch_intent_to_mount_intent(intent: BranchIntent) -> MountIntent {
         match intent {
             BranchIntent::Commit => MountIntent::BranchCommit,
@@ -1192,16 +1270,6 @@ mod server {
         None
     }
 
-    fn reconcile_missing_policy_volumes<D: CoWDriver>(
-        backend: &mut Backend<D>,
-        _status: &StatusReport,
-    ) -> Result<usize, ApiErr> {
-        backend
-            .state
-            .reconcile_policy()
-            .map_err(|e| (ErrorCode::StateError, e.to_string()))
-    }
-
     fn assemble_authoritative_spec(
         policy: &HostPolicy,
         status: &StatusReport,
@@ -1210,7 +1278,7 @@ mod server {
     ) -> Result<AssembledSpec, ApiErr> {
         let mut effective_policy = policy.clone();
         for live_vol in &status.volumes {
-            let live_mode = state_mode_to_gate_mode(live_vol.mode);
+            let live_mode = live_vol.mode;
             let Some(policy_vol) = effective_policy
                 .volumes
                 .iter()
@@ -1272,8 +1340,8 @@ mod server {
             Ok(s) => s,
             Err(e) => return map_state_err(e),
         };
-        if let Err((code, msg)) = reconcile_missing_policy_volumes(backend, &status) {
-            return ControlResponse::err(code, msg);
+        if let Err(e) = backend.state.reconcile_policy() {
+            return ControlResponse::err(ErrorCode::StateError, e.to_string());
         }
         let policy = match backend.state.policy() {
             Ok(p) => p,
@@ -1399,7 +1467,10 @@ mod server {
             )));
         }
 
-        reconcile_missing_policy_volumes(backend, &status)?;
+        backend
+            .state
+            .reconcile_policy()
+            .map_err(|e| BranchErr::from((ErrorCode::StateError, e.to_string())))?;
         let policy = backend.state.policy().map_err(state_err)?;
         let assembled =
             assemble_authoritative_spec(&policy, &status, workspace.clone(), override_grant)?;
@@ -1470,22 +1541,13 @@ mod server {
     }
 
     fn decode_hex_secret(hex: &str) -> Result<Zeroizing<Vec<u8>>, String> {
-        if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
-            return Err("secret value_hex must be valid even-length hex".into());
-        }
-        let byte_len = hex.len() / 2;
-        if byte_len > MAX_SECRET_BYTES {
+        let bytes = Zeroizing::new(decode_hex_vec(hex)?);
+        if bytes.len() > MAX_SECRET_BYTES {
             return Err(format!(
                 "secret value exceeds {MAX_SECRET_BYTES} byte limit"
             ));
         }
-        let mut out = Zeroizing::new(Vec::with_capacity(byte_len));
-        for i in (0..hex.len()).step_by(2) {
-            let b = u8::from_str_radix(&hex[i..i + 2], 16)
-                .map_err(|_| "secret value_hex contains invalid hex digit".to_string())?;
-            out.push(b);
-        }
-        Ok(out)
+        Ok(bytes)
     }
 
     fn handle_run_workspace<D: CoWDriver>(
@@ -1619,13 +1681,9 @@ mod server {
                 }
                 out
             }
-            Ok(Err(msg)) => {
+            Ok(Err(err)) => {
                 let _ = guard.state.discard_branch(&args.branch_id);
-                let code = if msg.contains("egress") || msg.contains("fail closed") {
-                    ErrorCode::PolicyDenied
-                } else {
-                    ErrorCode::Internal
-                };
+                let (code, msg) = err.into_error_parts();
                 return ControlResponse::err(code, msg);
             }
             Err(_) => {
@@ -1752,14 +1810,6 @@ mod server {
         }
     }
 
-    /// Handle a single connected Unix domain socket client as `ClientRole::Operator`.
-    pub fn handle_unix_stream<D: CoWDriver>(
-        stream: UnixStream,
-        server: &ControlServer<D>,
-    ) -> io::Result<()> {
-        handle_unix_stream_for_role(stream, server, ClientRole::Operator)
-    }
-
     /// Handle a single connected Unix domain socket client under `role`.
     /// Enforces `SO_PEERCRED` peer-UID authorization for `role` before reading any request bytes.
     pub fn handle_unix_stream_for_role<D: CoWDriver>(
@@ -1863,14 +1913,6 @@ mod server {
         Ok(listener)
     }
 
-    /// Serve newline-delimited JSON-RPC requests as `ClientRole::Operator`.
-    pub fn serve_unix_listener<D: CoWDriver + Send + 'static>(
-        listener: UnixListener,
-        server: Arc<ControlServer<D>>,
-    ) -> io::Result<()> {
-        serve_unix_listener_for_role(listener, server, ClientRole::Operator)
-    }
-
     /// Serve newline-delimited JSON-RPC requests over a bound Unix domain socket listener
     /// enforcing `role` (`SO_PEERCRED` allowlist + per-role operation gating).
     pub fn serve_unix_listener_for_role<D: CoWDriver + Send + 'static>(
@@ -1878,21 +1920,11 @@ mod server {
         server: Arc<ControlServer<D>>,
         role: ClientRole,
     ) -> io::Result<()> {
-        serve_unix_listener_until(listener, server, role, Arc::new(AtomicBool::new(false)))
-    }
-
-    /// Serve newline-delimited JSON-RPC requests until `shutdown` becomes `true`.
-    pub fn serve_unix_listener_until<D: CoWDriver + Send + 'static>(
-        listener: UnixListener,
-        server: Arc<ControlServer<D>>,
-        role: ClientRole,
-        shutdown: Arc<AtomicBool>,
-    ) -> io::Result<()> {
-        serve_unix_listener_while(listener, server, role, || shutdown.load(Ordering::Acquire))
+        serve_unix_listener_while(listener, server, role, || false)
     }
 
     /// Serve newline-delimited JSON-RPC requests while `!is_shutdown()`, then drain in-flight
-    /// workers for up to 10 seconds before returning.
+    /// workers for up to [`SHUTDOWN_DRAIN_TIMEOUT`] before returning.
     pub fn serve_unix_listener_while<D: CoWDriver + Send + 'static>(
         listener: UnixListener,
         server: Arc<ControlServer<D>>,
@@ -1908,12 +1940,12 @@ mod server {
                     s
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(25));
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
                     continue;
                 }
                 Err(e) => {
                     eprintln!("control-api: transient accept error: {e}");
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(ACCEPT_ERROR_BACKOFF);
                     continue;
                 }
             };
@@ -1927,33 +1959,31 @@ mod server {
                 let _ = handle_unix_stream_for_role(stream, &srv, role);
             });
         }
-        let drain_deadline = Instant::now() + Duration::from_secs(10);
+        let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
         while active.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(ACCEPT_POLL_INTERVAL);
         }
         Ok(())
     }
 
-    /// Convenience client helper for sending one typed request over a Unix socket.
-    pub fn call_unix(socket_path: &Path, req: &ControlRequest) -> io::Result<ControlResponse> {
-        let timeout = match req {
+    fn default_timeout_for_request(req: &ControlRequest) -> Duration {
+        match req {
             ControlRequest::RunWorkspace { timeout_secs, .. } => Duration::from_secs(
                 timeout_secs
                     .unwrap_or(DEFAULT_RUN_TIMEOUT_SECS)
-                    .saturating_add(30)
-                    .min(MAX_RUN_TIMEOUT_SECS.saturating_add(30)),
+                    .saturating_add(CLIENT_TIMEOUT_SLACK_SECS)
+                    .min(MAX_RUN_TIMEOUT_SECS.saturating_add(CLIENT_TIMEOUT_SLACK_SECS)),
             ),
-            ControlRequest::ImagePull { .. } => Duration::from_secs(300),
+            ControlRequest::ImagePull { .. } => Duration::from_secs(IMAGE_PULL_TIMEOUT_SECS),
             _ => SOCKET_IO_TIMEOUT,
-        };
-        call_unix_with_timeout(socket_path, req, timeout)
+        }
     }
 
-    /// Send one typed request over a Unix socket with an explicit read/write timeout.
-    pub fn call_unix_with_timeout(
+    fn call_unix_inner(
         socket_path: &Path,
         req: &ControlRequest,
         timeout: Duration,
+        mut on_chunk: Option<&mut dyn FnMut(&str)>,
     ) -> io::Result<ControlResponse> {
         let mut stream = UnixStream::connect(socket_path)?;
         let _ = stream.set_read_timeout(Some(timeout));
@@ -1977,66 +2007,12 @@ mod server {
                 ReadFrame::Line(bytes) => {
                     let resp: ControlResponse =
                         serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-                    if matches!(resp, ControlResponse::Chunk { .. }) {
-                        continue;
-                    }
-                    return Ok(resp);
-                }
-                ReadFrame::Eof => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "control server closed connection without response",
-                    ));
-                }
-                ReadFrame::TooLarge => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("control response exceeds {MAX_RESPONSE_BYTES} byte limit"),
-                    ));
-                }
-            }
-        }
-    }
-
-    /// Send one typed request and invoke `on_chunk` for each live `ControlResponse::Chunk` frame
-    /// received before the terminal `Ok` or `Error` response.
-    pub fn call_unix_streaming<F: FnMut(&str)>(
-        socket_path: &Path,
-        req: &ControlRequest,
-        mut on_chunk: F,
-    ) -> io::Result<ControlResponse> {
-        let timeout = match req {
-            ControlRequest::RunWorkspace { timeout_secs, .. } => Duration::from_secs(
-                timeout_secs
-                    .unwrap_or(DEFAULT_RUN_TIMEOUT_SECS)
-                    .saturating_add(30)
-                    .min(MAX_RUN_TIMEOUT_SECS.saturating_add(30)),
-            ),
-            ControlRequest::ImagePull { .. } => Duration::from_secs(300),
-            _ => SOCKET_IO_TIMEOUT,
-        };
-        let mut stream = UnixStream::connect(socket_path)?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-        let mut payload = serde_json::to_vec(req).map_err(io::Error::other)?;
-        payload.push(b'\n');
-        if let Err(err) = stream.write_all(&payload).and_then(|()| stream.flush())
-            && !matches!(
-                err.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-            )
-        {
-            return Err(err);
-        }
-
-        let mut reader = BufReader::new(stream);
-        loop {
-            match read_bounded_line(&mut reader, MAX_RESPONSE_BYTES)? {
-                ReadFrame::Line(bytes) => {
-                    let resp: ControlResponse =
-                        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                     match resp {
-                        ControlResponse::Chunk { data } => on_chunk(&data),
+                        ControlResponse::Chunk { data } => {
+                            if let Some(cb) = on_chunk.as_deref_mut() {
+                                cb(&data);
+                            }
+                        }
                         terminal => return Ok(terminal),
                     }
                 }
@@ -2054,5 +2030,34 @@ mod server {
                 }
             }
         }
+    }
+
+    /// Convenience client helper for sending one typed request over a Unix socket.
+    pub fn call_unix(socket_path: &Path, req: &ControlRequest) -> io::Result<ControlResponse> {
+        call_unix_inner(socket_path, req, default_timeout_for_request(req), None)
+    }
+
+    /// Send one typed request over a Unix socket with an explicit read/write timeout.
+    pub fn call_unix_with_timeout(
+        socket_path: &Path,
+        req: &ControlRequest,
+        timeout: Duration,
+    ) -> io::Result<ControlResponse> {
+        call_unix_inner(socket_path, req, timeout, None)
+    }
+
+    /// Send one typed request and invoke `on_chunk` for each live `ControlResponse::Chunk` frame
+    /// received before the terminal `Ok` or `Error` response.
+    pub fn call_unix_streaming<F: FnMut(&str)>(
+        socket_path: &Path,
+        req: &ControlRequest,
+        mut on_chunk: F,
+    ) -> io::Result<ControlResponse> {
+        call_unix_inner(
+            socket_path,
+            req,
+            default_timeout_for_request(req),
+            Some(&mut on_chunk),
+        )
     }
 }

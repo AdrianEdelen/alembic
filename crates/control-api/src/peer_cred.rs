@@ -12,6 +12,15 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "arm"
+)))]
+compile_error!("verify SOL_SOCKET/SO_PEERCRED/SIGINT/SIGTERM constants for this Linux arch");
+
 const SOL_SOCKET: c_int = 1;
 const SO_PEERCRED: c_int = 17;
 const SIGINT: c_int = 2;
@@ -114,6 +123,8 @@ pub fn current_euid() -> u32 {
 }
 
 /// Install an async-signal-safe handler for `SIGTERM` and `SIGINT` that sets the returned flag.
+/// Uses `signal(2)` (glibc/musl delegate to `sigaction(SA_RESTART)`) to avoid hand-rolling
+/// arch/libc-specific `struct sigaction` ABI layouts without `libc`.
 pub fn install_shutdown_handler() -> &'static AtomicBool {
     #[allow(unsafe_code)]
     // SAFETY: `handle_shutdown_signal` only performs a relaxed atomic store on a static

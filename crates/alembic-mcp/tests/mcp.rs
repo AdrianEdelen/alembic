@@ -19,9 +19,12 @@ use state_btrfs::{DirCopyDriver, StateManager, VolumeMode};
 struct MockExec;
 
 impl WorkspaceExecutor for MockExec {
-    fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+    fn execute(
+        &self,
+        req: &WorkspaceExecRequest,
+    ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
         fs::write(req.branch_path.join("app.py"), "print('patched')\n")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
         Ok(WorkspaceExecOutcome {
             exit_code: 0,
             output: "patched ok\n".into(),
@@ -169,5 +172,67 @@ fn mcp_bridge_exposes_safe_planner_tools_and_blocks_operator_or_tainted_egress()
     // Oversized line rejected cleanly.
     assert_eq!(lines[12]["error"]["code"], -32600);
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mcp_rejects_multibyte_utf8_branch_id_unknown_req_fields_and_extra_tool_args() {
+    let root = temp_dir("hygiene");
+    let sock = root.join("unused.sock");
+    let utf8_branch = "é".repeat(40);
+    let inputs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "run_sandboxed",
+                "arguments": {
+                    "volume": "repo",
+                    "branch_id": utf8_branch,
+                    "command": ["true"]
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "extra_field": true
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "status",
+                "arguments": { "unexpected": 1 }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "image_list",
+                "arguments": { "unexpected": 1 }
+            }
+        }),
+    ];
+    let payload: String = inputs
+        .iter()
+        .map(|v| format!("{}\n", serde_json::to_string(v).unwrap()))
+        .collect();
+    let mut out = Vec::new();
+    serve_stdio(&sock, Cursor::new(payload.into_bytes()), &mut out).unwrap();
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    for (idx, line) in lines.iter().enumerate() {
+        assert!(line.get("error").is_some(), "expected error on line {idx}: {line}");
+    }
     let _ = fs::remove_dir_all(&root);
 }

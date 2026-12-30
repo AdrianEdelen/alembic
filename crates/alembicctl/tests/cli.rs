@@ -62,16 +62,27 @@ fn spawn_live_server(label: &str, executor: Arc<dyn WorkspaceExecutor>) -> TestE
 struct MockExecutor;
 
 impl WorkspaceExecutor for MockExecutor {
-    fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+    fn execute(
+        &self,
+        req: &WorkspaceExecRequest,
+    ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
         match req.command.first().map(String::as_str) {
             Some("write") => {
-                let rel = req.command.get(1).ok_or("missing file")?;
-                let body = req.command.get(2).ok_or("missing body")?;
+                let rel = req
+                    .command
+                    .get(1)
+                    .ok_or_else(|| alembic_control_api::BackendError::Invalid("missing file".into()))?;
+                let body = req
+                    .command
+                    .get(2)
+                    .ok_or_else(|| alembic_control_api::BackendError::Invalid("missing body".into()))?;
                 let target = req.branch_path.join(rel);
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    fs::create_dir_all(parent)
+                        .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
                 }
-                fs::write(&target, body.as_bytes()).map_err(|e| e.to_string())?;
+                fs::write(&target, body.as_bytes())
+                    .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
                 let rootfs_tag = req
                     .rootfs
                     .as_deref()
@@ -91,17 +102,25 @@ impl WorkspaceExecutor for MockExecutor {
                 })
             }
             Some("delete") => {
-                let rel = req.command.get(1).ok_or("missing file")?;
-                fs::remove_file(req.branch_path.join(rel)).map_err(|e| e.to_string())?;
+                let rel = req
+                    .command
+                    .get(1)
+                    .ok_or_else(|| alembic_control_api::BackendError::Invalid("missing file".into()))?;
+                fs::remove_file(req.branch_path.join(rel))
+                    .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
                 Ok(WorkspaceExecOutcome {
                     exit_code: 0,
                     output: format!("deleted {rel}\n"),
                 })
             }
-            Some("crash") => Err("simulated microVM crash".to_string()),
+            Some("crash") => Err(alembic_control_api::BackendError::Internal(
+                "simulated microVM crash".to_string(),
+            )),
             Some("require-egress") => {
                 if req.workspace.egress != EgressClass::None && req.egress_allow.is_empty() {
-                    Err("restricted egress policy has no allowlisted targets (fail closed)".into())
+                    Err(alembic_control_api::BackendError::PolicyDenied(
+                        "restricted egress policy has no allowlisted targets (fail closed)".into(),
+                    ))
                 } else {
                     Ok(WorkspaceExecOutcome {
                         exit_code: 0,
@@ -109,7 +128,9 @@ impl WorkspaceExecutor for MockExecutor {
                     })
                 }
             }
-            other => Err(format!("unsupported mock command: {other:?}")),
+            other => Err(alembic_control_api::BackendError::Invalid(format!(
+                "unsupported mock command: {other:?}"
+            ))),
         }
     }
 }
@@ -464,7 +485,7 @@ fn end_to_end_override_trust_key_sign_and_admitted_run() {
         ],
         "",
     );
-    assert!(matches!(denied_res, Err(CliError::PolicyDenied(_))));
+    assert!(matches!(denied_res, Err(CliError::PolicyDeniedPrinted)));
     let denied_val: Value = serde_json::from_str(&denied_stdout).expect("valid denied JSON");
     assert_eq!(denied_val["outcome"], "denied");
     let spec_hash = denied_val["spec_hash"].as_str().expect("spec_hash present");
@@ -619,8 +640,12 @@ fn server_side_egress_fail_closed_and_cas_conflict_recovery() {
         sock: PathBuf,
     }
     impl WorkspaceExecutor for RacingExecutor {
-        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
-            fs::write(req.branch_path.join("mine.txt"), b"mine").map_err(|e| e.to_string())?;
+        fn execute(
+            &self,
+            req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
+            fs::write(req.branch_path.join("mine.txt"), b"mine")
+                .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
             let mid_commit = alembic_control_api::call_unix(
                 &self.sock,
                 &alembic_control_api::ControlRequest::CommitBranch {
@@ -629,15 +654,15 @@ fn server_side_egress_fail_closed_and_cas_conflict_recovery() {
                     declassify: false,
                 },
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
             match mid_commit {
                 alembic_control_api::ControlResponse::Error { code, message, .. }
                     if code == alembic_control_api::ErrorCode::StateError
                         && message.contains("currently mounted") => {}
                 other => {
-                    return Err(format!(
+                    return Err(alembic_control_api::BackendError::Internal(format!(
                         "expected live CommitBranch to fail closed, got {other:?}"
-                    ));
+                    )));
                 }
             }
             let ws_racer = alembic_gatekeeper::WorkspaceReq {
@@ -661,7 +686,7 @@ fn server_side_egress_fail_closed_and_cas_conflict_recovery() {
                     override_grant: None,
                 },
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
             let _ = alembic_control_api::call_unix(
                 &self.sock,
                 &alembic_control_api::ControlRequest::CommitBranch {
@@ -670,7 +695,7 @@ fn server_side_egress_fail_closed_and_cas_conflict_recovery() {
                     declassify: false,
                 },
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
             Ok(WorkspaceExecOutcome {
                 exit_code: 0,
                 output: String::new(),
@@ -734,7 +759,10 @@ fn server_side_egress_fail_closed_and_cas_conflict_recovery() {
 fn run_forwards_repeated_secret_flags_and_rejects_empty() {
     struct CaptureSecretsExecutor;
     impl WorkspaceExecutor for CaptureSecretsExecutor {
-        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+        fn execute(
+            &self,
+            req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
             Ok(WorkspaceExecOutcome {
                 exit_code: 0,
                 output: format!("secrets={}\n", req.workspace.secrets.join(",")),
@@ -828,7 +856,11 @@ fn image_pull_and_ls_round_trip() {
 
     struct MockImageMgr;
     impl ImageManager for MockImageMgr {
-        fn pull(&self, alias: &str, image_ref: &str) -> Result<PulledImageInfo, String> {
+        fn pull(
+            &self,
+            alias: &str,
+            image_ref: &str,
+        ) -> Result<PulledImageInfo, alembic_control_api::BackendError> {
             Ok(PulledImageInfo {
                 alias: alias.to_string(),
                 image_ref: image_ref.to_string(),
@@ -839,7 +871,7 @@ fn image_pull_and_ls_round_trip() {
                 cached_layers_reused: 1,
             })
         }
-        fn list(&self) -> Result<Vec<PulledImageInfo>, String> {
+        fn list(&self) -> Result<Vec<PulledImageInfo>, alembic_control_api::BackendError> {
             Ok(vec![PulledImageInfo {
                 alias: "py".to_string(),
                 image_ref: "registry.example/python:3.12".to_string(),
@@ -893,7 +925,7 @@ fn volumes_import_diff_secret_cli_and_streaming_run() {
 
     struct MemSecrets(Mutex<BTreeMap<String, (String, Vec<u8>)>>);
     impl SecretManager for MemSecrets {
-        fn list(&self) -> Result<Vec<SecretSummary>, String> {
+        fn list(&self) -> Result<Vec<SecretSummary>, alembic_control_api::BackendError> {
             Ok(self
                 .0
                 .lock()
@@ -905,7 +937,12 @@ fn volumes_import_diff_secret_cli_and_streaming_run() {
                 })
                 .collect())
         }
-        fn set(&self, id: &str, consumer_id: &str, value: &[u8]) -> Result<SecretSummary, String> {
+        fn set(
+            &self,
+            id: &str,
+            consumer_id: &str,
+            value: &[u8],
+        ) -> Result<SecretSummary, alembic_control_api::BackendError> {
             self.0
                 .lock()
                 .unwrap()
@@ -915,14 +952,17 @@ fn volumes_import_diff_secret_cli_and_streaming_run() {
                 consumer_id: consumer_id.into(),
             })
         }
-        fn remove(&self, id: &str) -> Result<bool, String> {
+        fn remove(&self, id: &str) -> Result<bool, alembic_control_api::BackendError> {
             Ok(self.0.lock().unwrap().remove(id).is_some())
         }
     }
 
     struct StreamMock;
     impl WorkspaceExecutor for StreamMock {
-        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+        fn execute(
+            &self,
+            req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
             self.execute_streaming(req, &|_| {}, &|_| {})
         }
         fn execute_streaming(
@@ -930,7 +970,7 @@ fn volumes_import_diff_secret_cli_and_streaming_run() {
             req: &WorkspaceExecRequest,
             _on_vmm_pid: &dyn Fn(u32),
             on_chunk: &dyn Fn(&str),
-        ) -> Result<WorkspaceExecOutcome, String> {
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
             on_chunk("live-line-1\n");
             on_chunk("live-line-2\n");
             fs::write(req.branch_path.join("hello.txt"), "hello\nWORLD\n").unwrap();
@@ -1114,4 +1154,50 @@ fn volumes_import_diff_secret_cli_and_streaming_run() {
     assert!(diff_out.contains("-old"));
     assert!(diff_out.contains("+new"));
     let _ = fs::remove_dir_all(&root2);
+}
+
+#[test]
+fn cli_rejects_utf8_branch_id_dash_rewind_and_parses_timeout() {
+    let args: Vec<String> = [
+        "run",
+        "--volume",
+        "repo",
+        "--timeout",
+        "120",
+        "--",
+        "true",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    match alembicctl::parse_cli(&args).unwrap().command {
+        alembicctl::Command::Run { timeout_secs, .. } => assert_eq!(timeout_secs, Some(120)),
+        other => panic!("expected Command::Run, got {other:?}"),
+    }
+
+    let bad_rewind: Vec<String> = ["rewind", "-vol", "snap"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    assert!(alembicctl::parse_cli(&bad_rewind).is_err());
+
+    let utf8_branch = "é".repeat(40);
+    let mut stdin = Cursor::new(Vec::<u8>::new());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let res = execute(
+        &[
+            "run".into(),
+            "--volume".into(),
+            "repo".into(),
+            "--branch".into(),
+            utf8_branch,
+            "--".into(),
+            "true".into(),
+        ],
+        &mut stdin,
+        &mut out,
+        &mut err,
+    );
+    assert!(matches!(res, Err(CliError::Usage(_))));
 }

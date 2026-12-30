@@ -27,9 +27,23 @@ fn main() -> ExitCode {
                 print_usage();
                 return ExitCode::SUCCESS;
             }
-            "--socket" if i + 1 < args.len() => {
-                socket = PathBuf::from(&args[i + 1]);
+            "--socket" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: missing value for --socket");
+                    print_usage();
+                    return ExitCode::from(1);
+                };
+                socket = PathBuf::from(val);
                 i += 2;
+            }
+            s if s.starts_with("--socket=") => {
+                let val = &s["--socket=".len()..];
+                if val.is_empty() {
+                    eprintln!("error: empty value for --socket");
+                    return ExitCode::from(1);
+                }
+                socket = PathBuf::from(val);
+                i += 1;
             }
             other => {
                 eprintln!("error: unknown argument '{other}'");

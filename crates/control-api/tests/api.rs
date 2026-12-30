@@ -1480,14 +1480,20 @@ fn run_workspace_planner_caps_rate_limit_and_session_taint_block_covert_bridges(
 
     struct TestExecutor;
     impl WorkspaceExecutor for TestExecutor {
-        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+        fn execute(
+            &self,
+            req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
             if req.command.first().map(String::as_str) == Some("fail") {
-                return Err("boom".into());
+                return Err(alembic_control_api::BackendError::Internal("boom".into()));
             }
             if req.command.first().map(String::as_str) == Some("egress-fail") {
-                return Err("restricted egress missing allowlist (fail closed)".into());
+                return Err(alembic_control_api::BackendError::PolicyDenied(
+                    "restricted egress missing allowlist (fail closed)".into(),
+                ));
             }
-            fs::write(req.branch_path.join("out.txt"), b"hello").map_err(|e| e.to_string())?;
+            fs::write(req.branch_path.join("out.txt"), b"hello")
+                .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
             Ok(WorkspaceExecOutcome {
                 exit_code: 0,
                 output: "secret-snippet".into(),
@@ -2001,19 +2007,24 @@ fn run_workspace_hands_off_child_vmm_pid_and_cleans_up_on_panic() {
     use alembic_control_api::{WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor};
     struct PidHookExecutor;
     impl WorkspaceExecutor for PidHookExecutor {
-        fn execute(&self, _req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
-            Err("expected execute_with_pid_hook".into())
+        fn execute(
+            &self,
+            _req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
+            Err(alembic_control_api::BackendError::Internal(
+                "expected execute_with_pid_hook".into(),
+            ))
         }
 
         fn execute_with_pid_hook(
             &self,
             req: &WorkspaceExecRequest,
             on_vmm_pid: &dyn Fn(u32),
-        ) -> Result<WorkspaceExecOutcome, String> {
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
             let mut child = std::process::Command::new("sleep")
                 .arg("2")
                 .spawn()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
             let child_pid = child.id();
             on_vmm_pid(child_pid);
 
@@ -2025,13 +2036,15 @@ fn run_workspace_hands_off_child_vmm_pid_and_cleans_up_on_panic() {
                     .unwrap()
                     .join("state.json"),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
             let _ = child.kill();
             let _ = child.wait();
             if !status.contains(&format!("\"attached_pid\": {child_pid}"))
                 && !status.contains(&format!("\"attached_pid\":{child_pid}"))
             {
-                return Err(format!("expected attached_pid {child_pid} in state.json"));
+                return Err(alembic_control_api::BackendError::Internal(format!(
+                    "expected attached_pid {child_pid} in state.json"
+                )));
             }
             Ok(WorkspaceExecOutcome {
                 exit_code: 0,
@@ -2042,7 +2055,10 @@ fn run_workspace_hands_off_child_vmm_pid_and_cleans_up_on_panic() {
 
     struct PanicExecutor;
     impl WorkspaceExecutor for PanicExecutor {
-        fn execute(&self, _req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+        fn execute(
+            &self,
+            _req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
             panic!("simulated executor panic");
         }
     }
@@ -2145,7 +2161,7 @@ fn import_diff_patch_secrets_and_streaming_work_end_to_end() {
 
     struct MemSecrets(Mutex<BTreeMap<String, (String, Vec<u8>)>>);
     impl SecretManager for MemSecrets {
-        fn list(&self) -> Result<Vec<SecretSummary>, String> {
+        fn list(&self) -> Result<Vec<SecretSummary>, alembic_control_api::BackendError> {
             Ok(self
                 .0
                 .lock()
@@ -2157,7 +2173,12 @@ fn import_diff_patch_secrets_and_streaming_work_end_to_end() {
                 })
                 .collect())
         }
-        fn set(&self, id: &str, consumer_id: &str, value: &[u8]) -> Result<SecretSummary, String> {
+        fn set(
+            &self,
+            id: &str,
+            consumer_id: &str,
+            value: &[u8],
+        ) -> Result<SecretSummary, alembic_control_api::BackendError> {
             self.0
                 .lock()
                 .unwrap()
@@ -2167,14 +2188,17 @@ fn import_diff_patch_secrets_and_streaming_work_end_to_end() {
                 consumer_id: consumer_id.into(),
             })
         }
-        fn remove(&self, id: &str) -> Result<bool, String> {
+        fn remove(&self, id: &str) -> Result<bool, alembic_control_api::BackendError> {
             Ok(self.0.lock().unwrap().remove(id).is_some())
         }
     }
 
     struct StreamExec;
     impl WorkspaceExecutor for StreamExec {
-        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, String> {
+        fn execute(
+            &self,
+            req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
             self.execute_streaming(req, &|_| {}, &|_| {})
         }
         fn execute_streaming(
@@ -2182,7 +2206,7 @@ fn import_diff_patch_secrets_and_streaming_work_end_to_end() {
             req: &WorkspaceExecRequest,
             _on_vmm_pid: &dyn Fn(u32),
             on_chunk: &dyn Fn(&str),
-        ) -> Result<WorkspaceExecOutcome, String> {
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
             on_chunk("chunk-1\n");
             on_chunk("chunk-2\n");
             fs::write(req.branch_path.join("note.txt"), "a\nb\nc\n").unwrap();
@@ -2438,6 +2462,74 @@ fn import_diff_patch_secrets_and_streaming_work_end_to_end() {
             ..
         }
     ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn planner_image_list_is_rate_limited_and_64k_secret_round_trips() {
+    use alembic_control_api::{BackendError, SecretManager, SecretSummary};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct BigSecretMgr(Mutex<usize>);
+    impl SecretManager for BigSecretMgr {
+        fn list(&self) -> Result<Vec<SecretSummary>, BackendError> {
+            Ok(vec![])
+        }
+        fn set(
+            &self,
+            id: &str,
+            consumer_id: &str,
+            value: &[u8],
+        ) -> Result<SecretSummary, BackendError> {
+            *self.0.lock().unwrap() = value.len();
+            Ok(SecretSummary {
+                id: id.into(),
+                consumer_id: consumer_id.into(),
+            })
+        }
+        fn remove(&self, _id: &str) -> Result<bool, BackendError> {
+            Ok(false)
+        }
+    }
+
+    let root = temp_dir("img-rl-big-sec");
+    let state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    let mgr = Arc::new(BigSecretMgr(Mutex::new(0)));
+    let server = ControlServer::new(state)
+        .with_secret_manager(mgr.clone())
+        .with_planner_limits(4, 2, Duration::from_secs(60));
+
+    assert!(matches!(
+        server.handle_request_as_peer(ClientRole::Planner, 4242, ControlRequest::ImageList {}),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(ClientRole::Planner, 4242, ControlRequest::ImageList {}),
+        ControlResponse::Ok { .. }
+    ));
+    assert!(matches!(
+        server.handle_request_as_peer(ClientRole::Planner, 4242, ControlRequest::ImageList {}),
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+            ..
+        } if message.contains("rate limit")
+    ));
+
+    let big_hex = "ab".repeat(alembic_control_api::MAX_SECRET_BYTES);
+    let raw_req = serde_json::to_vec(&ControlRequest::SecretSet {
+        id: "big-key".into(),
+        consumer_id: "ws-1".into(),
+        value_hex: big_hex,
+    })
+    .unwrap();
+    assert!(matches!(
+        server.handle_raw_line_as_peer(ClientRole::Operator, current_euid(), &raw_req),
+        ControlResponse::Ok { .. }
+    ));
+    assert_eq!(*mgr.0.lock().unwrap(), alembic_control_api::MAX_SECRET_BYTES);
 
     let _ = fs::remove_dir_all(&root);
 }
