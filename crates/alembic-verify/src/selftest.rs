@@ -62,15 +62,13 @@ impl BootEnv {
     }
 }
 
+use alembic_ab_boot::update_api::slot_artifact_path;
+
 fn load_generation_meta(path: &Path) -> Result<GenerationMeta, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("read generation metadata {}: {e}", path.display()))?;
     serde_json::from_str(&raw)
         .map_err(|e| format!("parse generation metadata {}: {e}", path.display()))
-}
-
-fn slot_artifact_path(state_root: &Path, slot: Slot) -> PathBuf {
-    state_root.join("slots").join(slot.as_str()).join("gen")
 }
 
 fn read_snapshot_file(state_root: &Path, snapshot: &str, file: &str) -> Result<Vec<u8>, String> {

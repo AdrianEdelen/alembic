@@ -182,7 +182,9 @@ pub fn relay_request_body<R: Read, W: Write>(
         match chain.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                upstream.write_all(&buf[..n]).map_err(|_| (502, write_err_msg))?;
+                upstream
+                    .write_all(&buf[..n])
+                    .map_err(|_| (502, write_err_msg))?;
                 total += n as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

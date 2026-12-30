@@ -30,8 +30,8 @@ let
         ++ extraPkgs;
       };
       argvFile = pkgs.writeText "${name}-argv" (lib.concatStringsSep "\n" cmd + "\n");
-      passwdFile = pkgs.writeText "${name}-passwd" "root:x:0:0:root:/root:/bin/sh\n";
-      groupFile = pkgs.writeText "${name}-group" "root:x:0:\n";
+      passwdFile = pkgs.writeText "${name}-passwd" "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n";
+      groupFile = pkgs.writeText "${name}-group" "root:x:0:\nnogroup:x:65534:\n";
       hostsFile = pkgs.writeText "${name}-hosts" "127.0.0.1 localhost\n";
       binDir = pkgs.symlinkJoin {
         name = "${name}-bin";

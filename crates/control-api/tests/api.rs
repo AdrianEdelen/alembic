@@ -2529,7 +2529,10 @@ fn planner_image_list_is_rate_limited_and_64k_secret_round_trips() {
         server.handle_raw_line_as_peer(ClientRole::Operator, current_euid(), &raw_req),
         ControlResponse::Ok { .. }
     ));
-    assert_eq!(*mgr.0.lock().unwrap(), alembic_control_api::MAX_SECRET_BYTES);
+    assert_eq!(
+        *mgr.0.lock().unwrap(),
+        alembic_control_api::MAX_SECRET_BYTES
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

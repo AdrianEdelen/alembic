@@ -232,7 +232,10 @@ fn mcp_rejects_multibyte_utf8_branch_id_unknown_req_fields_and_extra_tool_args()
         .collect();
     assert_eq!(lines.len(), 4);
     for (idx, line) in lines.iter().enumerate() {
-        assert!(line.get("error").is_some(), "expected error on line {idx}: {line}");
+        assert!(
+            line.get("error").is_some(),
+            "expected error on line {idx}: {line}"
+        );
     }
     let _ = fs::remove_dir_all(&root);
 }

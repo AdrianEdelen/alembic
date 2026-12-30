@@ -151,10 +151,8 @@ mod server {
 
     /// Pluggable server-side VM/sandbox runner invoked without holding `ControlServer`'s state lock.
     pub trait WorkspaceExecutor: Send + Sync {
-        fn execute(
-            &self,
-            req: &WorkspaceExecRequest,
-        ) -> Result<WorkspaceExecOutcome, BackendError>;
+        fn execute(&self, req: &WorkspaceExecRequest)
+        -> Result<WorkspaceExecOutcome, BackendError>;
 
         /// Variant that notifies `on_vmm_pid` once the child microVM PID is known.
         fn execute_with_pid_hook(

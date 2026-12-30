@@ -115,27 +115,22 @@
             tar -C "$work" -czf "$out" .
           '';
 
+      alembicEnvWrapperArgs = ''
+        --set-default ALEMBIC_KERNEL "${pkgs.linux}/bzImage" \
+        --set-default ALEMBIC_INITRAMFS "${guestInitramfs}" \
+        --set-default ALEMBIC_FFI_NOTES_SVC "${ffiNotesSvc}" \
+        --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
+        --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
+        --set-default ALEMBIC_FFI_OCI_FETCHER "${ffiOciFetcher}" \
+        --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
+        --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
+      '';
+
       alembicPkg = mkCratePkg "alembic" {
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postInstall = ''
-          wrapProgram $out/bin/alembic \
-            --set-default ALEMBIC_KERNEL "${pkgs.linux}/bzImage" \
-            --set-default ALEMBIC_INITRAMFS "${guestInitramfs}" \
-            --set-default ALEMBIC_FFI_NOTES_SVC "${ffiNotesSvc}" \
-            --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
-            --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
-            --set-default ALEMBIC_FFI_OCI_FETCHER "${ffiOciFetcher}" \
-            --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
-            --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
-          wrapProgram $out/bin/alembicd \
-            --set-default ALEMBIC_KERNEL "${pkgs.linux}/bzImage" \
-            --set-default ALEMBIC_INITRAMFS "${guestInitramfs}" \
-            --set-default ALEMBIC_FFI_NOTES_SVC "${ffiNotesSvc}" \
-            --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
-            --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
-            --set-default ALEMBIC_FFI_OCI_FETCHER "${ffiOciFetcher}" \
-            --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
-            --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
+          wrapProgram $out/bin/alembic ${alembicEnvWrapperArgs}
+          wrapProgram $out/bin/alembicd ${alembicEnvWrapperArgs}
         '';
       };
 
@@ -146,16 +141,9 @@
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postInstall = ''
           wrapProgram $out/bin/alembic-verify \
-            --set-default ALEMBIC_KERNEL "${pkgs.linux}/bzImage" \
-            --set-default ALEMBIC_INITRAMFS "${guestInitramfs}" \
-            --set-default ALEMBIC_FFI_NOTES_SVC "${ffiNotesSvc}" \
-            --set-default ALEMBIC_FFI_WORKSPACE "${ffiWorkspaceBusybox}" \
-            --set-default ALEMBIC_FFI_SQLITE "${ffiImages.ffiSqlite}" \
-            --set-default ALEMBIC_FFI_OCI_FETCHER "${ffiOciFetcher}" \
             --set-default ALEMBIC_OCI_PYTHON_LAYER "${ociPythonLayer}" \
             --set-default ALEMBIC_STATIC_BUSYBOX "${pkgs.pkgsStatic.busybox}/bin/busybox" \
-            --set-default ALEMBIC_CLOUD_HYPERVISOR "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor" \
-            --set-default ALEMBIC_VIRTIOFSD "${pkgs.virtiofsd}/bin/virtiofsd"
+            ${alembicEnvWrapperArgs}
         '';
       };
 
@@ -189,6 +177,11 @@
 
       alembicdModule = import ./nix/nixos-module.nix alembicPkg;
 
+      leanIds = pkgs.runCommand "lean-ids" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
+        mkdir -p $out
+        lean -DwarningAsError=true --root=${self}/proofs -o $out/Ids.olean ${self}/proofs/Ids.lean
+      '';
+
       leanJsonUtil = pkgs.runCommand "lean-json-util" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
         mkdir -p $out
         lean -DwarningAsError=true --root=${self}/proofs -o $out/JsonUtil.olean ${self}/proofs/JsonUtil.lean
@@ -198,8 +191,8 @@
         name: modName: checkFile:
         pkgs.runCommand name { nativeBuildInputs = [ pkgs.lean4 ]; } ''
           mkdir -p $out
-          lean -DwarningAsError=true --root=${self}/proofs -o $out/${modName}.olean ${self}/proofs/${modName}.lean
-          LEAN_PATH=$out:${leanJsonUtil} lean -DwarningAsError=true ${self}/proofs/${checkFile}
+          LEAN_PATH=${leanIds} lean -DwarningAsError=true --root=${self}/proofs -o $out/${modName}.olean ${self}/proofs/${modName}.lean
+          LEAN_PATH=$out:${leanIds}:${leanJsonUtil} lean -DwarningAsError=true ${self}/proofs/${checkFile}
         '';
 
       gatekeeperProof = mkLeanProof "gatekeeper-proof" "Gatekeeper" "CheckFixture.lean";
@@ -293,9 +286,9 @@
               ];
             }
             ''
-              LEAN_PATH=${gatekeeperProof}:${leanJsonUtil} \
+              LEAN_PATH=${gatekeeperProof}:${leanIds}:${leanJsonUtil} \
                 alembic-fuzz-diff gatekeeper-fixtures --trusted-keys ${self}/tests/fixtures/gatekeeper/trusted_override_pubkeys.json ${self}/tests/fixtures/gatekeeper ${self}/proofs/CheckFixture.lean
-              LEAN_PATH=${gatekeeperProof}:${leanJsonUtil} \
+              LEAN_PATH=${gatekeeperProof}:${leanIds}:${leanJsonUtil} \
                 alembic-fuzz-diff gatekeeper 100 ${self}/proofs/CheckFixture.lean
               touch $out
             '';
@@ -309,7 +302,7 @@
               ];
             }
             ''
-              LEAN_PATH=${abBootProof}:${leanJsonUtil} \
+              LEAN_PATH=${abBootProof}:${leanIds}:${leanJsonUtil} \
                 alembic-fuzz-diff ab-boot 100 ${self}/proofs/CheckAbBoot.lean
               touch $out
             '';
@@ -323,7 +316,7 @@
               ];
             }
             ''
-              LEAN_PATH=${stateMachineProof}:${leanJsonUtil} \
+              LEAN_PATH=${stateMachineProof}:${leanIds}:${leanJsonUtil} \
                 alembic-fuzz-diff state-btrfs 50 ${self}/proofs/CheckStateMachine.lean
               touch $out
             '';

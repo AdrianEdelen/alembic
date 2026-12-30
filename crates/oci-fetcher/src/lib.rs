@@ -1005,19 +1005,20 @@ impl FetcherBoxHost {
         }
 
         let res = (|| -> Result<T, OciError> {
-            let pid_state = std::cell::RefCell::new(&mut *state);
-            let vm_res = runner.run_fetcher_box_with_pid_hook(
-                &run_dir,
-                &branch_dir,
-                &egress_bridge,
-                image_ref,
-                extra_args,
-                self.timeout,
-                &|vmm_pid| {
-                    let _ = pid_state.borrow_mut().attach_branch(branch_id, vmm_pid);
-                },
-            );
-            drop(pid_state);
+            let vm_res = {
+                let pid_state = std::cell::RefCell::new(&mut *state);
+                runner.run_fetcher_box_with_pid_hook(
+                    &run_dir,
+                    &branch_dir,
+                    &egress_bridge,
+                    image_ref,
+                    extra_args,
+                    self.timeout,
+                    &|vmm_pid| {
+                        let _ = pid_state.borrow_mut().attach_branch(branch_id, vmm_pid);
+                    },
+                )
+            };
             drop(egress_proxy_handle.take());
             let detach_res = state.detach_branch(branch_id);
             let vm_out = vm_res?;
@@ -1064,10 +1065,9 @@ impl FetcherBoxHost {
 
         let proxy = Arc::new(match &self.dns_resolver {
             Some(resolver) => ProxyServer::try_new(proxy_cfg, Arc::clone(resolver))?,
-            None => ProxyServer::try_new(
-                proxy_cfg,
-                Arc::new(alembic_egress_proxy::SystemDnsResolver),
-            )?,
+            None => {
+                ProxyServer::try_new(proxy_cfg, Arc::new(alembic_egress_proxy::SystemDnsResolver))?
+            }
         });
         let egress_sock = run_dir.join(format!("vsock.sock_{DEFAULT_EGRESS_VSOCK_PORT}"));
         let _ = fs::remove_file(&egress_sock);

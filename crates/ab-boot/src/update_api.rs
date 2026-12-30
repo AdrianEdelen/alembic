@@ -215,11 +215,7 @@ impl UpdateServer {
         }
 
         let target_slot = current.active_slot.other();
-        let target_path = self
-            .slots_root
-            .join("slots")
-            .join(target_slot.as_str())
-            .join("gen");
+        let target_path = slot_artifact_path(&self.slots_root, target_slot);
         if let Err(msg) =
             atomic_install_verified_slot(src_path, &target_path, &args.artifact_sha256)
         {
@@ -266,9 +262,14 @@ fn open_regular_nofollow(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+/// Path to the executable generation artifact for `slot`: `<state_root>/slots/<a|b>/gen`.
+pub fn slot_artifact_path(state_root: &Path, slot: Slot) -> PathBuf {
+    state_root.join("slots").join(slot.as_str()).join("gen")
+}
+
 /// Atomically install `src` into `dst` (mode `0o755`), opening `src` with `O_NOFOLLOW`
 /// and re-verifying SHA-256 on the written temp file prior to `rename`.
-fn atomic_install_verified_slot(
+pub fn atomic_install_verified_slot(
     src: &Path,
     dst: &Path,
     expected_sha256: &str,

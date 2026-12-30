@@ -498,11 +498,11 @@ fn parse_run_cmd(args: &[String]) -> Result<Command, CliError> {
             rootfs = Some(PathBuf::from(take_opt_value(args, &mut i, "--rootfs")?));
         } else if a == "--timeout" || a.starts_with("--timeout=") {
             let raw = take_opt_value(args, &mut i, "--timeout")?;
-            let secs = raw
-                .parse::<u64>()
-                .ok()
-                .filter(|&s| s > 0)
-                .ok_or_else(|| CliError::Usage(format!("invalid --timeout '{raw}' (expected positive integer seconds)")))?;
+            let secs = raw.parse::<u64>().ok().filter(|&s| s > 0).ok_or_else(|| {
+                CliError::Usage(format!(
+                    "invalid --timeout '{raw}' (expected positive integer seconds)"
+                ))
+            })?;
             timeout_secs = Some(secs);
         } else if a == "--yes" {
             yes = true;

@@ -1,7 +1,10 @@
 //! Pure-Rust PID 1 init for the Alembic Linux+KVM appliance (zero systemd, zero shell `/init`).
 
+#![deny(unsafe_code)]
+
 #[forbid(unsafe_code)]
 mod boot;
+#[allow(unsafe_code)]
 mod sys;
 
 use std::fs::{self, File};
@@ -49,7 +52,6 @@ enum StateDriver {
 }
 
 impl StateDriver {
-    #[forbid(unsafe_code)]
     const fn as_str(self) -> &'static str {
         match self {
             Self::Btrfs => "btrfs",
@@ -58,7 +60,6 @@ impl StateDriver {
     }
 }
 
-#[forbid(unsafe_code)]
 fn main() {
     let result = run();
     if let Err(err) = &result {
@@ -77,7 +78,6 @@ fn main() {
     }
 }
 
-#[forbid(unsafe_code)]
 fn run() -> Result<(), String> {
     // Phase 1: Pivot out of initramfs rootfs into a 1536M tmpfs so `virtiofsd --sandbox=namespace`
     // can call `pivot_root(2)` cleanly inside its mount namespace.
@@ -105,12 +105,9 @@ fn run() -> Result<(), String> {
     let verifying_key = load_verifying_key(Path::new(AB_VERIFYING_KEY_FILE))?;
     let pinned_min_sv = load_min_security_version(Path::new(AB_MIN_SECURITY_VERSION_FILE))?;
 
-    // Clear any stale boot lock and sweep crashed uncommitted branches / `.tmp.*` files
-    // BEFORE `select_and_verify_slot()` so space is reclaimed prior to A/B `boot_state.json` writes.
+    // Clear stale temp files / crashed uncommitted branches BEFORE `select_and_verify_slot()`
+    // so space is reclaimed prior to A/B `boot_state.json` writes.
     let boot_store = BootStore::new(BOOT_STATE_FILE);
-    boot_store
-        .clear_stale_lock()
-        .map_err(|e| format!("clear stale boot state lock: {e}"))?;
     sweep_leftover_tmp_files(Path::new(STATE_ROOT));
     reclaim_uncommitted_state(state_driver)?;
 
@@ -195,7 +192,7 @@ fn run() -> Result<(), String> {
     if let Some(stage) = parse_selftest_stage(&cmdline)
         && Path::new(TEST_RUNNER_BIN).is_file()
     {
-        let mut daemon = spawn_alembicd(&verified.slot_binary, state_driver, &env_vars)?;
+        let mut daemon = spawn_alembicd(&verified.slot_binary, state_driver, &env_vars, true)?;
         let failed_slot = match decision {
             BootDecision::RolledBack { failed_slot, .. } => failed_slot.as_str(),
             _ => "",
@@ -215,8 +212,7 @@ fn run() -> Result<(), String> {
             .env("ALEMBIC_SEED_BINARY", SEED_ALEMBICD_BIN)
             .status()
             .map_err(|e| format!("spawn {TEST_RUNNER_BIN} {stage}: {e}"));
-        let _ = daemon.kill();
-        let _ = daemon.wait();
+        daemon.stop();
         let _ = sys::reap_zombies();
         let status = status?;
         if !status.success() {
@@ -229,7 +225,7 @@ fn run() -> Result<(), String> {
 
     match parse_boot_mode(&cmdline) {
         BootMode::Headless => {
-            let mut daemon = spawn_alembicd(&verified.slot_binary, state_driver, &env_vars)?;
+            let mut daemon = spawn_alembicd(&verified.slot_binary, state_driver, &env_vars, false)?;
             println!("ALEMBIC_APPLIANCE_SLOT_EXEC=1");
             println!("ALEMBIC_APPLIANCE_HEADLESS_READY=1");
             let _ = io::stdout().flush();
@@ -249,8 +245,7 @@ fn run() -> Result<(), String> {
                 let _ = sys::reap_zombies();
                 thread::sleep(Duration::from_millis(250));
             }
-            let _ = daemon.kill();
-            let _ = daemon.wait();
+            daemon.stop();
             let _ = sys::reap_zombies();
             let _ = os_update_thread.join();
         }
@@ -288,7 +283,6 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-#[forbid(unsafe_code)]
 fn reclaim_uncommitted_state(state_driver: StateDriver) -> Result<(), String> {
     match state_driver {
         StateDriver::Btrfs => {
@@ -309,7 +303,6 @@ fn reclaim_uncommitted_state(state_driver: StateDriver) -> Result<(), String> {
     Ok(())
 }
 
-#[forbid(unsafe_code)]
 fn start_os_update_api(
     state_driver: StateDriver,
     boot_store: BootStore,
@@ -354,31 +347,61 @@ fn start_os_update_api(
         .map_err(|e| format!("spawn os-update-api thread: {e}"))
 }
 
-#[forbid(unsafe_code)]
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        match self.0.as_mut() {
+            Some(c) => c.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 fn spawn_alembicd(
     slot_binary: &Path,
     state_driver: StateDriver,
     env_vars: &[(&'static str, String)],
-) -> Result<Child, String> {
-    let mut child = Command::new(slot_binary)
-        .args([
-            "--root",
-            STATE_ROOT,
-            "--driver",
-            state_driver.as_str(),
-            "--operator-sock",
-            CONTROL_SOCK,
-            "--planner-sock",
-            PLANNER_SOCK,
-            "--dev-same-uid-planner",
-        ])
+    dev_same_uid_planner: bool,
+) -> Result<ChildGuard, String> {
+    let mut cmd = Command::new(slot_binary);
+    cmd.args([
+        "--root",
+        STATE_ROOT,
+        "--driver",
+        state_driver.as_str(),
+        "--operator-sock",
+        CONTROL_SOCK,
+        "--planner-sock",
+        PLANNER_SOCK,
+    ]);
+    if dev_same_uid_planner {
+        cmd.arg("--dev-same-uid-planner");
+    } else {
+        cmd.args(["--planner-user", "alembic-planner"]);
+    }
+    let child = cmd
         .envs(env_vars.iter().map(|(k, v)| (*k, v.as_str())))
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", slot_binary.display()))?;
+    let mut guard = ChildGuard(Some(child));
 
     let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
     while !Path::new(CONTROL_SOCK).exists() || !Path::new(PLANNER_SOCK).exists() {
-        if let Some(status) = child
+        if let Some(status) = guard
             .try_wait()
             .map_err(|e| format!("poll {}: {e}", slot_binary.display()))?
         {
@@ -388,18 +411,15 @@ fn spawn_alembicd(
             ));
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(format!(
                 "timed out waiting for {CONTROL_SOCK} and {PLANNER_SOCK}"
             ));
         }
         thread::sleep(Duration::from_millis(25));
     }
-    Ok(child)
+    Ok(guard)
 }
 
-#[forbid(unsafe_code)]
 fn switch_into_tmpfs() -> Result<(), String> {
     for (src, tgt, fstype) in [
         ("proc", "/proc", "proc"),
@@ -454,7 +474,6 @@ fn switch_into_tmpfs() -> Result<(), String> {
     Err(format!("exec /init after switch_root: {err}"))
 }
 
-#[forbid(unsafe_code)]
 fn mount_runtime_filesystems() -> Result<bool, String> {
     for dir in ["/dev/pts", "/dev/shm", "/tmp", "/run", STATE_ROOT] {
         fs::create_dir_all(dir).map_err(|e| format!("mkdir {dir}: {e}"))?;
@@ -498,7 +517,6 @@ fn mount_runtime_filesystems() -> Result<bool, String> {
     Ok(cgroup_strict)
 }
 
-#[forbid(unsafe_code)]
 fn wait_for_block_device(path: &Path, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -516,7 +534,6 @@ fn wait_for_block_device(path: &Path, timeout: Duration) -> bool {
 
 /// Returns true strictly when the first 128 KiB of `path` (covering MBR/GPT and the
 /// 64 KiB Btrfs superblock) are all zero bytes, proving the disk is genuinely uninitialized.
-#[forbid(unsafe_code)]
 fn is_blank_disk(path: &Path) -> Result<bool, String> {
     let mut f =
         File::open(path).map_err(|e| format!("open {} to probe blankness: {e}", path.display()))?;
@@ -538,7 +555,6 @@ fn is_blank_disk(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-#[forbid(unsafe_code)]
 fn mount_state_disk(ephemeral_ram: bool) -> Result<StateDriver, String> {
     let disk = Path::new(STATE_DISK);
     if !wait_for_block_device(disk, Duration::from_secs(3)) {

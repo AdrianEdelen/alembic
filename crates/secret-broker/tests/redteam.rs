@@ -400,7 +400,10 @@ fn cli_seal_list_verify_roundtrip_and_tamper_detection() {
         ])
         .output()
         .unwrap();
-    assert!(!open_key.status.success(), "world-readable key must fail closed");
+    assert!(
+        !open_key.status.success(),
+        "world-readable key must fail closed"
+    );
     fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let plaintext = b"cli-secret-never-echo-me";

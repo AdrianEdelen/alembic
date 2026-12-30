@@ -68,14 +68,12 @@ impl WorkspaceExecutor for MockExecutor {
     ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
         match req.command.first().map(String::as_str) {
             Some("write") => {
-                let rel = req
-                    .command
-                    .get(1)
-                    .ok_or_else(|| alembic_control_api::BackendError::Invalid("missing file".into()))?;
-                let body = req
-                    .command
-                    .get(2)
-                    .ok_or_else(|| alembic_control_api::BackendError::Invalid("missing body".into()))?;
+                let rel = req.command.get(1).ok_or_else(|| {
+                    alembic_control_api::BackendError::Invalid("missing file".into())
+                })?;
+                let body = req.command.get(2).ok_or_else(|| {
+                    alembic_control_api::BackendError::Invalid("missing body".into())
+                })?;
                 let target = req.branch_path.join(rel);
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)
@@ -102,10 +100,9 @@ impl WorkspaceExecutor for MockExecutor {
                 })
             }
             Some("delete") => {
-                let rel = req
-                    .command
-                    .get(1)
-                    .ok_or_else(|| alembic_control_api::BackendError::Invalid("missing file".into()))?;
+                let rel = req.command.get(1).ok_or_else(|| {
+                    alembic_control_api::BackendError::Invalid("missing file".into())
+                })?;
                 fs::remove_file(req.branch_path.join(rel))
                     .map_err(|e| alembic_control_api::BackendError::Internal(e.to_string()))?;
                 Ok(WorkspaceExecOutcome {
@@ -1158,18 +1155,10 @@ fn volumes_import_diff_secret_cli_and_streaming_run() {
 
 #[test]
 fn cli_rejects_utf8_branch_id_dash_rewind_and_parses_timeout() {
-    let args: Vec<String> = [
-        "run",
-        "--volume",
-        "repo",
-        "--timeout",
-        "120",
-        "--",
-        "true",
-    ]
-    .iter()
-    .map(|s| (*s).to_string())
-    .collect();
+    let args: Vec<String> = ["run", "--volume", "repo", "--timeout", "120", "--", "true"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     match alembicctl::parse_cli(&args).unwrap().command {
         alembicctl::Command::Run { timeout_secs, .. } => assert_eq!(timeout_secs, Some(120)),
         other => panic!("expected Command::Run, got {other:?}"),

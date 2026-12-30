@@ -94,8 +94,8 @@ let
         fi
 
         cp -a ${binDir}/bin/. "$work/bin/"
-        printf 'root:x:0:0:root:/root:/bin/sh\n' > "$work/etc/passwd"
-        printf 'root:x:0:\n' > "$work/etc/group"
+        printf 'root:x:0:0:root:/root:/bin/sh\nalembic-planner:x:999:999:alembic-planner:/nonexistent:/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n' > "$work/etc/passwd"
+        printf 'root:x:0:\nalembic-planner:x:999:\nnogroup:x:65534:\n' > "$work/etc/group"
 
         cp ${kernel}/bzImage "$work/opt/alembic/bzImage"
         cp ${guestInitramfs} "$work/opt/alembic/guest-initramfs.cpio.gz"

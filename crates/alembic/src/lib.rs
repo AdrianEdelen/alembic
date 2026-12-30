@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use alembic_egress_proxy::{DnsResolver, EgressPolicy, EgressProxyHandle, ProxyConfig, ProxyServer};
+use alembic_egress_proxy::{
+    DnsResolver, EgressPolicy, EgressProxyHandle, ProxyConfig, ProxyServer,
+};
 use alembic_gatekeeper::{
     ActiveLease, AdmissionDecision, EgressClass, Integrity, LeaseKind, MountIntent, SystemSpec,
     VolumeMode as GateVolumeMode, admit_workspace_with_keys,
@@ -787,19 +789,20 @@ pub fn run_gated_workspace_with_runtime<D: CoWDriver, R: EphemeralRunner>(
             preallocated_run_dir = Some(run_dir);
         }
 
-        let pid_state = std::cell::RefCell::new(&mut *state);
-        let run_res = runner.run_with_caps_in_dir_pid_hook(
-            preallocated_run_dir.as_deref(),
-            &branch_dir,
-            injected_secrets.as_ref().map(InjectedSecretDir::dir),
-            egress_bridge.as_ref(),
-            command,
-            timeout,
-            &|vmm_pid| {
-                let _ = pid_state.borrow_mut().attach_branch(&branch_id, vmm_pid);
-            },
-        );
-        drop(pid_state);
+        let run_res = {
+            let pid_state = std::cell::RefCell::new(&mut *state);
+            runner.run_with_caps_in_dir_pid_hook(
+                preallocated_run_dir.as_deref(),
+                &branch_dir,
+                injected_secrets.as_ref().map(InjectedSecretDir::dir),
+                egress_bridge.as_ref(),
+                command,
+                timeout,
+                &|vmm_pid| {
+                    let _ = pid_state.borrow_mut().attach_branch(&branch_id, vmm_pid);
+                },
+            )
+        };
 
         // Wipe RAM secrets, shut down egress proxy thread/FD, and remove run dir once VM exits.
         drop(injected_secrets.take());

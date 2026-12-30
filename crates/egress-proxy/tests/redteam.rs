@@ -932,7 +932,10 @@ fn truncated_upstream_body_does_not_inject_502_mid_stream() {
     );
     let (st, resp) = send_raw(proxy, req.as_bytes());
     assert_eq!(st, 200, "initial status must remain 200: {resp}");
-    assert!(resp.contains("partial"), "partial bytes should arrive: {resp}");
+    assert!(
+        resp.contains("partial"),
+        "partial bytes should arrive: {resp}"
+    );
     assert!(
         !resp.contains("HTTP/1.1 502"),
         "proxy must never inject a second HTTP status mid-body: {resp}"

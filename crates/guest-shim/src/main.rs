@@ -226,25 +226,6 @@ fn forward_prefixed_to<R: Read, W: Write>(mut reader: R, prefix: &str, out: &mut
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn forward_prefixed_chunks_long_line_without_unbounded_alloc() {
-        let input = vec![b'A'; MAX_LOG_LINE_BYTES * 4];
-        let mut out = Vec::new();
-        forward_prefixed_to(io::Cursor::new(&input), "[app] ", &mut out);
-        let text = String::from_utf8(out).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 4);
-        for l in lines {
-            assert!(l.starts_with("[app] "));
-            assert_eq!(l.len(), "[app] ".len() + MAX_LOG_LINE_BYTES);
-        }
-    }
-}
-
 fn mount_pseudo_filesystems() -> Result<(), String> {
     let _ = fs::create_dir_all("/proc");
     if sys::mount_fs_opts("proc", "/proc", "proc", 0, Some("hidepid=2"), true).is_err() {
@@ -368,4 +349,23 @@ fn connect_loopback_with_retry(app_port: u16) -> io::Result<TcpStream> {
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("loopback connect failed")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_prefixed_chunks_long_line_without_unbounded_alloc() {
+        let input = vec![b'A'; MAX_LOG_LINE_BYTES * 4];
+        let mut out = Vec::new();
+        forward_prefixed_to(io::Cursor::new(&input), "[app] ", &mut out);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        for l in lines {
+            assert!(l.starts_with("[app] "));
+            assert_eq!(l.len(), "[app] ".len() + MAX_LOG_LINE_BYTES);
+        }
+    }
 }

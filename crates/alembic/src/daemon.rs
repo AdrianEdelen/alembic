@@ -423,9 +423,9 @@ impl VmmWorkspaceExecutor {
             let ram_dir = ram_guard.path().to_path_buf();
             drop(ram_guard);
             let injected = {
-                let guard = vault
-                    .lock()
-                    .map_err(|_| BackendError::Internal("secret vault lock poisoned".to_string()))?;
+                let guard = vault.lock().map_err(|_| {
+                    BackendError::Internal("secret vault lock poisoned".to_string())
+                })?;
                 guard
                     .inject_many_into_ram_dir(&ram_dir, &req.workspace.id, &req.workspace.secrets)
                     .map_err(|e| {
@@ -456,22 +456,21 @@ impl VmmWorkspaceExecutor {
             let mut proxy_cfg = ProxyConfig::new(pol);
             proxy_cfg.extra_ca_pem = self.extra_ca_pem.clone();
 
-            let proxy = Arc::new(match &self.dns_resolver {
-                Some(resolver) => ProxyServer::try_new(proxy_cfg, Arc::clone(resolver)).map_err(
-                    |e| BackendError::Internal(format!("invalid egress proxy TLS config: {e}")),
-                )?,
-                None => ProxyServer::try_new(proxy_cfg, Arc::new(SystemDnsResolver)).map_err(
-                    |e| BackendError::Internal(format!("invalid egress proxy TLS config: {e}")),
-                )?,
-            });
+            let proxy =
+                Arc::new(match &self.dns_resolver {
+                    Some(resolver) => ProxyServer::try_new(proxy_cfg, Arc::clone(resolver))
+                        .map_err(|e| {
+                            BackendError::Internal(format!("invalid egress proxy TLS config: {e}"))
+                        })?,
+                    None => ProxyServer::try_new(proxy_cfg, Arc::new(SystemDnsResolver)).map_err(
+                        |e| BackendError::Internal(format!("invalid egress proxy TLS config: {e}")),
+                    )?,
+                });
 
             let egress_sock = run_dir.join(format!("vsock.sock_{DEFAULT_EGRESS_VSOCK_PORT}"));
             let _ = fs::remove_file(&egress_sock);
             let listener = UnixListener::bind(&egress_sock).map_err(|e| {
-                BackendError::Internal(format!(
-                    "bind egress socket {}: {e}",
-                    egress_sock.display()
-                ))
+                BackendError::Internal(format!("bind egress socket {}: {e}", egress_sock.display()))
             })?;
             fs::set_permissions(&egress_sock, Permissions::from_mode(0o600)).map_err(|e| {
                 BackendError::Internal(format!(

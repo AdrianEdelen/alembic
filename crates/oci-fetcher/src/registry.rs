@@ -1538,9 +1538,14 @@ mod tests {
             ok,
             vec!["PATH=/usr/local/bin:/usr/bin:/bin", "APP_ENV=prod"]
         );
-        assert!(serde_json::from_str::<OciImageMeta>(r#"{
+        assert!(
+            serde_json::from_str::<OciImageMeta>(
+                r#"{
             "image_ref":"r","manifest_sha256":"m","config_digest":"c",
             "layer_digests":[],"argv":["sh"],"bogus":true
-        }"#).is_err());
+        }"#
+            )
+            .is_err()
+        );
     }
 }

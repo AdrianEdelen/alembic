@@ -466,9 +466,8 @@ fn stale_lock_from_dead_pid_recovers_cleanly() {
     // Persistent flock lockfile stays on disk and never blocks unlocked recovery.
     assert!(lock_path.exists());
 
-    store.clear_stale_lock().expect("clear_stale_lock");
     assert_eq!(
-        store.select_boot_slot().expect("select after clear"),
+        store.select_boot_slot().expect("select after recovery"),
         BootDecision::Confirmed {
             slot: Slot::A,
             generation: gen1,

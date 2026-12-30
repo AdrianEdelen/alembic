@@ -1,18 +1,17 @@
 //! Safe Rust helpers for appliance boot configuration, signed A/B slot verification,
 //! module discovery, and rootfs switching.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static SLOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
+use alembic_ab_boot::update_api::{atomic_install_verified_slot, slot_artifact_path};
 use alembic_ab_boot::{
     BootDecision, BootError, BootStore, GenerationMeta, Slot, parse_verifying_key_hex, sha256_file,
     verify_generation_signature,
 };
+use alembic_gatekeeper::persist::sweep_stale_tmps;
 
 /// Top-level execution mode parsed from `/proc/cmdline`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,28 +79,17 @@ pub fn load_min_security_version(path: &Path) -> Result<u64, String> {
 /// Remove leftover temporary files from prior crashes/ENOSPC before A/B state writes:
 /// `boot_state.json.tmp*`, `state.json.tmp*`, and `slots/{a,b}/.gen.tmp.*`.
 pub fn sweep_leftover_tmp_files(state_root: &Path) {
-    if let Ok(entries) = fs::read_dir(state_root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "boot_state.json.tmp"
-                || name.starts_with("boot_state.json.tmp.")
-                || name == "state.json.tmp"
-                || name.starts_with("state.json.tmp.")
-            {
-                let _ = fs::remove_file(entry.path());
-            }
+    let _ = sweep_stale_tmps(state_root, "boot_state.json");
+    let _ = sweep_stale_tmps(state_root, "state.json");
+    for bare in ["boot_state.json.tmp", "state.json.tmp"] {
+        let p = state_root.join(bare);
+        if p.exists() {
+            let _ = fs::remove_file(p);
         }
     }
     for slot in [Slot::A, Slot::B] {
         let dir = state_root.join("slots").join(slot.as_str());
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(".gen.tmp.") {
-                    let _ = fs::remove_file(entry.path());
-                }
-            }
-        }
+        let _ = sweep_stale_tmps(&dir, "");
     }
 }
 
@@ -113,37 +101,9 @@ pub fn load_generation_meta(path: &Path) -> Result<GenerationMeta, String> {
         .map_err(|e| format!("parse generation metadata {}: {e}", path.display()))
 }
 
-/// Path to the executable generation artifact for `slot`: `<state_root>/slots/<a|b>/gen`.
-pub fn slot_artifact_path(state_root: &Path, slot: Slot) -> PathBuf {
-    state_root.join("slots").join(slot.as_str()).join("gen")
-}
-
-/// Crash-safely copy `src` into `dst` with mode `0o755`, fsyncing file and parent dir.
-pub fn install_slot_artifact(src: &Path, dst: &Path) -> io::Result<()> {
-    let parent = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-
-    let seq = SLOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".gen.tmp.{}.{seq}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-
-    let copy_res = (|| -> io::Result<()> {
-        fs::copy(src, &tmp)?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-        File::open(&tmp)?.sync_all()?;
-        fs::rename(&tmp, dst)?;
-        Ok(())
-    })();
-    if let Err(err) = copy_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    OpenOptions::new().read(true).open(parent)?.sync_all()?;
-    Ok(())
+/// Crash-safely install `src` into `dst` (mode `0o755`), verifying `expected_sha256` before rename.
+pub fn install_slot_artifact(src: &Path, dst: &Path, expected_sha256: &str) -> Result<(), String> {
+    atomic_install_verified_slot(src, dst, expected_sha256)
 }
 
 /// Outcome of selecting and cryptographically verifying the active A/B slot generation.
@@ -297,7 +257,7 @@ pub fn select_and_verify_slot(
                 )));
             }
         } else {
-            install_slot_artifact(seed_binary, &slot_a).map_err(|e| {
+            install_slot_artifact(seed_binary, &slot_a, &seed_gen.image_sha256).map_err(|e| {
                 SlotVerifyError::Other(format!(
                     "install initial slot a artifact {} -> {}: {e}",
                     seed_binary.display(),
@@ -510,6 +470,7 @@ pub fn appliance_env_with_cgroup_strict(
 mod tests {
     use super::*;
     use alembic_ab_boot::{sign_generation, verifying_key_from_signing_key};
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const TEST_SK: [u8; 32] = [0x01; 32];
@@ -634,7 +595,7 @@ mod tests {
 
         // Stage signed gen-2 into Slot B with 2 tries, then corrupt Slot B binary on disk.
         let slot_b = slot_artifact_path(&state_root, Slot::B);
-        install_slot_artifact(&seed_v2, &slot_b).unwrap();
+        install_slot_artifact(&seed_v2, &slot_b, &sha256_file(&seed_v2).unwrap()).unwrap();
         let gen2 = write_signed_meta(&root.join("gen2.json"), "gen-2", 2, 6, &slot_b, &TEST_SK);
         boot_store.verify_and_stage_update(gen2, 2, &vk).unwrap();
         fs::write(&slot_b, b"corrupted-trial-binary").unwrap();
@@ -699,7 +660,7 @@ mod tests {
 
         // 1. Offline-forged Trial Slot B (signed with WRONG_SK) auto-rolls back to confirmed Slot A.
         let slot_b = slot_artifact_path(&state_root, Slot::B);
-        install_slot_artifact(&seed_v2, &slot_b).unwrap();
+        install_slot_artifact(&seed_v2, &slot_b, &sha256_file(&seed_v2).unwrap()).unwrap();
         let forged_gen = write_signed_meta(
             &root.join("forged.json"),
             "gen-forged",
@@ -911,7 +872,12 @@ mod tests {
 
         // 2. Missing boot_state.json with slots/b/gen present MUST fail closed.
         let state_b = root.join("state-slot-b");
-        install_slot_artifact(&seed_v2, &slot_artifact_path(&state_b, Slot::B)).unwrap();
+        install_slot_artifact(
+            &seed_v2,
+            &slot_artifact_path(&state_b, Slot::B),
+            &sha256_file(&seed_v2).unwrap(),
+        )
+        .unwrap();
         let store_b = BootStore::new(state_b.join("boot_state.json"));
         let err_b =
             select_and_verify_slot(&state_b, &store_b, &seed_v1, &seed_meta, &vk, 2).unwrap_err();
@@ -922,7 +888,12 @@ mod tests {
 
         // 3. Missing boot_state.json with slots/a/gen != seed MUST fail closed.
         let state_a_bad = root.join("state-slot-a-bad");
-        install_slot_artifact(&seed_v2, &slot_artifact_path(&state_a_bad, Slot::A)).unwrap();
+        install_slot_artifact(
+            &seed_v2,
+            &slot_artifact_path(&state_a_bad, Slot::A),
+            &sha256_file(&seed_v2).unwrap(),
+        )
+        .unwrap();
         let store_a_bad = BootStore::new(state_a_bad.join("boot_state.json"));
         let err_a =
             select_and_verify_slot(&state_a_bad, &store_a_bad, &seed_v1, &seed_meta, &vk, 2)
@@ -934,7 +905,12 @@ mod tests {
 
         // 4. Missing boot_state.json with slots/a/gen == seed (mid-first-boot power cut) recovers!
         let state_a_ok = root.join("state-slot-a-ok");
-        install_slot_artifact(&seed_v1, &slot_artifact_path(&state_a_ok, Slot::A)).unwrap();
+        install_slot_artifact(
+            &seed_v1,
+            &slot_artifact_path(&state_a_ok, Slot::A),
+            &sha256_file(&seed_v1).unwrap(),
+        )
+        .unwrap();
         let store_a_ok = BootStore::new(state_a_ok.join("boot_state.json"));
         let recovered =
             select_and_verify_slot(&state_a_ok, &store_a_ok, &seed_v1, &seed_meta, &vk, 2).unwrap();
@@ -949,14 +925,14 @@ mod tests {
         assert!(load_min_security_version(&sv_file).is_err());
         assert!(load_min_security_version(&root.join("missing")).is_err());
 
-        // 6. sweep_leftover_tmp_files removes crashed temp files while leaving real state intact.
-        fs::write(state_a_ok.join("boot_state.json.tmp.123.0"), b"x").unwrap();
-        fs::write(state_a_ok.join("state.json.tmp.123.0"), b"x").unwrap();
-        fs::write(state_a_ok.join("slots/a/.gen.tmp.123.0"), b"x").unwrap();
+        // 6. sweep_leftover_tmp_files removes crashed dead-PID temp files while leaving real state intact.
+        fs::write(state_a_ok.join("boot_state.json.tmp.99999999.0"), b"x").unwrap();
+        fs::write(state_a_ok.join("state.json.tmp.99999999.0"), b"x").unwrap();
+        fs::write(state_a_ok.join("slots/a/.gen.tmp.99999999.0"), b"x").unwrap();
         sweep_leftover_tmp_files(&state_a_ok);
-        assert!(!state_a_ok.join("boot_state.json.tmp.123.0").exists());
-        assert!(!state_a_ok.join("state.json.tmp.123.0").exists());
-        assert!(!state_a_ok.join("slots/a/.gen.tmp.123.0").exists());
+        assert!(!state_a_ok.join("boot_state.json.tmp.99999999.0").exists());
+        assert!(!state_a_ok.join("state.json.tmp.99999999.0").exists());
+        assert!(!state_a_ok.join("slots/a/.gen.tmp.99999999.0").exists());
         assert!(store_a_ok.path().exists());
         assert!(slot_artifact_path(&state_a_ok, Slot::A).exists());
 

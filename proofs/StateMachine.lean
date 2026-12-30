@@ -5,6 +5,10 @@
   Checked offline with `lean -DwarningAsError=true proofs/StateMachine.lean` (zero `sorry`).
 -/
 
+import Ids
+
+open Alembic.Ids
+
 namespace Alembic.StateMachine
 
 inductive VolumeMode where
@@ -84,29 +88,7 @@ inductive StepOutcome where
   | errCasConflict
   deriving DecidableEq, Repr
 
--- Identifier validation mirroring `alembic_gatekeeper::validate_id`.
-
-private def isAsciiAlphaNum (b : UInt8) : Bool :=
-  (0x30 <= b && b <= 0x39) || -- '0'..'9'
-  (0x41 <= b && b <= 0x5a) || -- 'A'..'Z'
-  (0x61 <= b && b <= 0x7a)    -- 'a'..'z'
-
-private def isValidIdByte (b : UInt8) : Bool :=
-  isAsciiAlphaNum b || b == 0x2d || b == 0x5f || b == 0x2e -- '-', '_', '.'
-
-private def hasDotDot : List UInt8 → Bool
-  | 0x2e :: 0x2e :: _ => true
-  | _ :: xs => hasDotDot xs
-  | [] => false
-
-def isValidId (id : String) : Bool :=
-  match id.toUTF8.toList with
-  | [] => false
-  | first :: rest =>
-    (first :: rest).length <= 64 &&
-    isAsciiAlphaNum first &&
-    !hasDotDot (first :: rest) &&
-    (first :: rest).all isValidIdByte
+-- Identifier validation re-exported from `Alembic.Ids` (mirrors `alembic_gatekeeper::validate_id`).
 
 -- Catalog lookup & update primitives
 

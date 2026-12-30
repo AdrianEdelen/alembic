@@ -129,11 +129,6 @@ def sha256Hex (s : String) : String :=
 
 -- Strict JSON Parsing (matching Rust `#[serde(deny_unknown_fields)]`)
 
-private def asBool (j : Json) : Except String Bool :=
-  match j with
-  | Json.bool b => pure b
-  | _ => throw "expected bool"
-
 private def asOptString (j : Json) : Except String (Option String) :=
   match j with
   | Json.null => pure none

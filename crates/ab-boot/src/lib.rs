@@ -56,6 +56,7 @@ impl FromStr for Slot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GenerationMeta {
     pub id: String,
     pub image_sha256: String,
@@ -81,6 +82,7 @@ impl GenerationMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BootState {
     pub active_slot: Slot,
     pub gen_a: Option<GenerationMeta>,
@@ -94,7 +96,7 @@ pub struct BootState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BootDecision {
     Confirmed {
         slot: Slot,
@@ -512,11 +514,6 @@ impl BootStore {
 
     fn lock_path(&self) -> PathBuf {
         lock_path_for(&self.path)
-    }
-
-    /// Retained as a no-op because locks are kernel-managed `flock(2)` handles.
-    pub fn clear_stale_lock(&self) -> Result<(), BootError> {
-        Ok(())
     }
 
     fn acquire_lock(&self) -> Result<AtomicFileLock, BootError> {

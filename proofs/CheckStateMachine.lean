@@ -34,44 +34,58 @@ private def parseStep (j : Json) : Except String Step := do
   let fields ← expectObject j
   match ← asString (← getReqField fields "op") with
   | "init_volume" =>
+    checkKnownFields fields ["op", "name", "mode"]
     pure (.initVolume (← asString (← getReqField fields "name"))
                       (← parseVolumeMode (← getReqField fields "mode")))
   | "acquire_permanent" =>
+    checkKnownFields fields ["op", "vol", "actor"]
     pure (.acquirePermanent (← asString (← getReqField fields "vol"))
                             (← asString (← getReqField fields "actor")))
   | "release_permanent" =>
+    checkKnownFields fields ["op", "vol", "actor"]
     pure (.releasePermanent (← asString (← getReqField fields "vol"))
                             (← asString (← getReqField fields "actor")))
   | "branch" =>
+    checkKnownFields fields ["op", "vol", "base_snap", "branch_id", "intent"]
     pure (.branchRw (← asString (← getReqField fields "vol"))
                     (← asString (← getReqField fields "base_snap"))
                     (← asString (← getReqField fields "branch_id"))
                     (← parseBranchIntent (← getReqField fields "intent")))
   | "seal" =>
+    checkKnownFields fields ["op", "branch_id", "new_snap_id"]
     pure (.sealRo (← asString (← getReqField fields "branch_id"))
                   (← asString (← getReqField fields "new_snap_id")))
   | "cas" =>
+    checkKnownFields fields ["op", "vol", "expected_base", "new_snap"]
     pure (.casHead (← asString (← getReqField fields "vol"))
                    (← asString (← getReqField fields "expected_base"))
                    (← asString (← getReqField fields "new_snap")))
   | "discard" =>
+    checkKnownFields fields ["op", "branch_id"]
     pure (.discardBranch (← asString (← getReqField fields "branch_id")))
   | "attach" =>
+    checkKnownFields fields ["op", "branch_id", "pid"]
     pure (.attachBranch (← asString (← getReqField fields "branch_id"))
                         (← asNat (← getReqField fields "pid")))
   | "detach" =>
+    checkKnownFields fields ["op", "branch_id"]
     pure (.detachBranch (← asString (← getReqField fields "branch_id")))
   | "set_tainted" =>
+    checkKnownFields fields ["op", "branch_id", "tainted"]
     pure (.setBranchTainted (← asString (← getReqField fields "branch_id"))
                             (← asBool (← getReqField fields "tainted")))
   | "rewind" =>
+    checkKnownFields fields ["op", "vol", "snapshot_id"]
     pure (.rewindVolume (← asString (← getReqField fields "vol"))
                         (← asString (← getReqField fields "snapshot_id")))
-  | "cleanup" => pure .cleanupUncommitted
+  | "cleanup" =>
+    checkKnownFields fields ["op"]
+    pure .cleanupUncommitted
   | other => throw s!"unknown StateMachine op '{other}'"
 
 private def parseTrace (j : Json) : Except String (List Step) := do
   let fields ← expectObject j
+  checkKnownFields fields ["steps"]
   let rawSteps ← asArray (← getReqField fields "steps")
   rawSteps.mapM parseStep
 

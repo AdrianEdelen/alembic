@@ -112,8 +112,7 @@ pub fn run_stage1_demo<D: CoWDriver>(
         state.commit_branch("notes", "seed-init")?
     };
 
-    let svc_run_guard =
-        alembic_vmm::create_private_run_dir(state_root, "runtime-notes-svc")?;
+    let svc_run_guard = alembic_vmm::create_private_run_dir(state_root, "runtime-notes-svc")?;
     let svc_cfg = BoxConfig {
         kernel: assets.kernel.clone(),
         initramfs: assets.initramfs.clone(),
@@ -154,8 +153,7 @@ pub fn run_stage1_demo<D: CoWDriver>(
         .to_string();
 
     let bad_spec = build_demo_spec("bad-exfil-ws", "bad-branch", EgressClass::Unrestricted);
-    let ws_run_guard =
-        alembic_vmm::create_private_run_dir(state_root, "runtime-ephemeral")?;
+    let ws_run_guard = alembic_vmm::create_private_run_dir(state_root, "runtime-ephemeral")?;
     let ws_runner = VmmEphemeralRunner {
         assets: assets.clone(),
         runtime_dir: ws_run_guard.path().to_path_buf(),
