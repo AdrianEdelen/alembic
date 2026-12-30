@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use alembic_egress_proxy::build_tls_client_config;
+use alembic_gatekeeper::persist::O_NOFOLLOW;
 use flate2::read::GzDecoder;
 use http::StatusCode;
 use rustls::pki_types::ServerName;
@@ -22,20 +23,22 @@ use serde::{Deserialize, Serialize};
 use crate::tar::{TarLimits, UnpackStats, unpack_oci_tar_with_limits};
 use crate::{OciError, sha256_bytes};
 
-#[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o400000;
-
 const ACCEPT_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json";
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_META_BODY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ENV_VARS: usize = 128;
+const MAX_ENV_ENTRY_BYTES: usize = 4096;
 const BLOCKED_ENV_KEYS: &[&str] = &[
     "LD_PRELOAD",
     "LD_AUDIT",
     "LD_DEBUG",
+    "LD_LIBRARY_PATH",
+    "GLIBC_TUNABLES",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "PROMPT_COMMAND",
     "GCONV_PATH",
     "IFS",
     "BASH_ENV",
@@ -226,6 +229,7 @@ pub struct OciImageConfig {
 
 /// Metadata written to `<out_dir>/oci-meta.json` alongside `<out_dir>/rootfs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OciImageMeta {
     pub image_ref: String,
     pub manifest_sha256: String,
@@ -617,15 +621,49 @@ fn is_valid_env_key(key: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn validate_path_env(path_val: &str) -> Result<(), OciError> {
+    if path_val.is_empty() {
+        return Err(OciError::InvalidConfig(
+            "OCI PATH must not be empty".to_string(),
+        ));
+    }
+    for seg in path_val.split(':') {
+        if seg.is_empty() || !seg.starts_with('/') {
+            return Err(OciError::InvalidConfig(format!(
+                "OCI PATH entry {seg:?} must be absolute"
+            )));
+        }
+        if Path::new(seg)
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        {
+            return Err(OciError::InvalidConfig(format!(
+                "OCI PATH entry {seg:?} must not contain '.' or '..'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn sanitize_oci_env(entries: Vec<String>) -> Result<Vec<String>, OciError> {
+    if entries.len() > MAX_ENV_VARS {
+        return Err(OciError::InvalidConfig(format!(
+            "OCI env exceeds {MAX_ENV_VARS} entries"
+        )));
+    }
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
+        if entry.len() > MAX_ENV_ENTRY_BYTES {
+            return Err(OciError::InvalidConfig(
+                "OCI env entry exceeds size limit".to_string(),
+            ));
+        }
         if entry.contains(['\0', '\r', '\n']) {
             return Err(OciError::InvalidConfig(format!(
                 "OCI env entry contains control characters: {entry:?}"
             )));
         }
-        let Some((key, _)) = entry.split_once('=') else {
+        let Some((key, val)) = entry.split_once('=') else {
             return Err(OciError::InvalidConfig(format!(
                 "OCI env entry missing '=': {entry:?}"
             )));
@@ -642,6 +680,9 @@ fn sanitize_oci_env(entries: Vec<String>) -> Result<Vec<String>, OciError> {
         }
         if PROXY_ENV_KEYS.contains(&key) {
             continue;
+        }
+        if key == "PATH" {
+            validate_path_env(val)?;
         }
         out.push(entry);
     }
@@ -1466,5 +1507,40 @@ fn read_crlf_line<R: Read>(reader: &mut R, max_len: usize) -> Result<String, Oci
                 message: "non-UTF-8 chunk header line".to_string(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_oci_env_matches_guest_shim_rules() {
+        for key in BLOCKED_ENV_KEYS {
+            assert!(
+                sanitize_oci_env(vec![format!("{key}=evil")]).is_err(),
+                "expected blocked key {key} to fail"
+            );
+        }
+        assert!(sanitize_oci_env(vec!["PATH=relative:/bin".into()]).is_err());
+        assert!(sanitize_oci_env(vec!["PATH=.:/bin".into()]).is_err());
+        assert!(sanitize_oci_env(vec!["PATH=/usr/../bin".into()]).is_err());
+        assert!(sanitize_oci_env(vec!["PATH=".into()]).is_err());
+        assert!(sanitize_oci_env(vec!["A=1".into(); MAX_ENV_VARS + 1]).is_err());
+        assert!(sanitize_oci_env(vec![format!("A={}", "x".repeat(MAX_ENV_ENTRY_BYTES))]).is_err());
+        let ok = sanitize_oci_env(vec![
+            "PATH=/usr/local/bin:/usr/bin:/bin".into(),
+            "HTTP_PROXY=http://evil.test".into(),
+            "APP_ENV=prod".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            ok,
+            vec!["PATH=/usr/local/bin:/usr/bin:/bin", "APP_ENV=prod"]
+        );
+        assert!(serde_json::from_str::<OciImageMeta>(r#"{
+            "image_ref":"r","manifest_sha256":"m","config_digest":"c",
+            "layer_digests":[],"argv":["sh"],"bogus":true
+        }"#).is_err());
     }
 }

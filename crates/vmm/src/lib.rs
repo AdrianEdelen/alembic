@@ -10,19 +10,99 @@ pub mod vsock;
 
 pub use cgroup::{BoxCgroup, CgroupStatus, ResourceLimits, setup_appliance_cgroup_hierarchy};
 
-use std::fmt;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::PermissionsExt;
+use std::fmt::{self, Write as _};
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-const SHIM_EXIT_MARKER: &str = "alembic-guest-shim: exit=";
+const MAX_CMDLINE_BYTES: usize = 32 * 1024;
+const FIRST_DYNAMIC_VSOCK_CID: u32 = 100;
+
+pub const DEFAULT_EGRESS_VSOCK_PORT: u32 = 3128;
+pub const DEFAULT_EGRESS_GUEST_LOCAL_PORT: u16 = 3128;
+pub const DEFAULT_BOX_MEMORY_MIB: u32 = 256;
+pub const DEFAULT_BOX_CPUS: u32 = 1;
+pub const UNTRUSTED_GUEST_UID: u32 = 65534;
+pub const UNTRUSTED_GUEST_GID: u32 = 65534;
+pub const VIRTIOFS_TAG_ROOTFS: &str = "rootfs";
+pub const VIRTIOFS_TAG_STATE: &str = "state";
+pub const VIRTIOFS_TAG_SECRETS: &str = "secrets";
+pub const CMDLINE_ROOT_TAG: &str = "alembic.root_tag=";
+pub const CMDLINE_STATE_RO: &str = "alembic.state_ro=";
+pub const CMDLINE_NO_STATE: &str = "alembic.no_state=1";
+pub const CMDLINE_SECRETS: &str = "alembic.secrets=1";
+pub const CMDLINE_VSOCK_PORT: &str = "alembic.vsock_port=";
+pub const CMDLINE_APP_PORT: &str = "alembic.app_port=";
+pub const CMDLINE_EGRESS_VSOCK_PORT: &str = "alembic.egress_vsock_port=";
+pub const CMDLINE_EGRESS_LOCAL_PORT: &str = "alembic.egress_local_port=";
+pub const CMDLINE_ARG_HEX: &str = "alembic.arg_hex=";
+pub const SHIM_EXIT_MARKER: &str = "alembic-guest-shim: exit=";
 /// Cap on serial console bytes read into host RAM (4 MiB tail) to defeat guest OOM DoS.
 const MAX_SERIAL_LOG_BYTES: u64 = 4 * 1024 * 1024;
+
+static NEXT_VSOCK_CID: AtomicU32 = AtomicU32::new(FIRST_DYNAMIC_VSOCK_CID);
+static RUN_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide dynamic `AF_VSOCK` CID allocator (`>= 100`, never returning reserved `0..=2`).
+pub fn next_vsock_cid() -> u32 {
+    loop {
+        let cur = NEXT_VSOCK_CID.load(Ordering::Relaxed);
+        let cid = if cur < FIRST_DYNAMIC_VSOCK_CID {
+            FIRST_DYNAMIC_VSOCK_CID
+        } else {
+            cur
+        };
+        let next = cid
+            .checked_add(1)
+            .filter(|&n| n >= FIRST_DYNAMIC_VSOCK_CID)
+            .unwrap_or(FIRST_DYNAMIC_VSOCK_CID);
+        if NEXT_VSOCK_CID
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cid;
+        }
+    }
+}
+
+/// RAII guard removing a per-run temporary runtime directory on drop.
+pub struct RunDirGuard(pub PathBuf);
+
+impl RunDirGuard {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Creates a unique `0o700` per-run directory under `root` wrapped in an RAII [`RunDirGuard`].
+pub fn create_private_run_dir(root: &Path, prefix: &str) -> io::Result<RunDirGuard> {
+    fs::create_dir_all(root)?;
+    let seq = RUN_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = root.join(format!("{prefix}-{}-{seq}", std::process::id()));
+    DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+    Ok(RunDirGuard(dir))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmmError {
@@ -127,11 +207,17 @@ impl BoxConfig {
             validate_ch_path("secrets_dir", sec)?;
         }
         for arg in &self.command_override {
-            if arg.contains(['"', '\n', '\r', '\0']) {
+            if arg.contains('\0') {
                 return Err(VmmError::InvalidConfig(format!(
-                    "command_override arg contains forbidden quote/control char: {arg:?}"
+                    "command_override arg contains NUL byte: {arg:?}"
                 )));
             }
+        }
+        let cmdline = build_cmdline(self);
+        if cmdline.len() > MAX_CMDLINE_BYTES {
+            return Err(VmmError::InvalidConfig(format!(
+                "generated kernel cmdline exceeds {MAX_CMDLINE_BYTES} bytes"
+            )));
         }
         if let Some(vs) = &self.vsock {
             if vs.cid < 3 {
@@ -228,9 +314,9 @@ pub fn build_virtiofsd_args(shared_dir: &Path, socket_path: &Path, read_only: bo
         shared_dir.display().to_string(),
         "--sandbox=namespace".into(),
         "--inode-file-handles=never".into(),
-        "--translate-uid=squash-host:0:65534:65536".into(),
+        format!("--translate-uid=squash-host:0:{UNTRUSTED_GUEST_UID}:65536"),
         "--translate-uid=squash-guest:0:0:65536".into(),
-        "--translate-gid=squash-host:0:65534:65536".into(),
+        format!("--translate-gid=squash-host:0:{UNTRUSTED_GUEST_GID}:65536"),
         "--translate-gid=squash-guest:0:0:65536".into(),
     ];
     if read_only {
@@ -245,51 +331,41 @@ pub fn build_cmdline(cfg: &BoxConfig) -> String {
 
     if cfg.initramfs.is_some() {
         parts.push("rdinit=/init".into());
-        parts.push("alembic.root_tag=rootfs".into());
+        parts.push(format!("{CMDLINE_ROOT_TAG}{VIRTIOFS_TAG_ROOTFS}"));
     } else {
-        parts.push("root=rootfs".into());
+        parts.push(format!("root={VIRTIOFS_TAG_ROOTFS}"));
         parts.push("rootfstype=virtiofs".into());
         parts.push("ro".into());
         parts.push("init=/init".into());
     }
 
     match &cfg.state {
-        Some(st) => parts.push(format!("alembic.state_ro={}", u8::from(st.read_only))),
-        None => parts.push("alembic.no_state=1".into()),
+        Some(st) => parts.push(format!("{CMDLINE_STATE_RO}{}", u8::from(st.read_only))),
+        None => parts.push(CMDLINE_NO_STATE.into()),
     }
 
     if cfg.secrets_dir.is_some() {
-        parts.push("alembic.secrets=1".into());
+        parts.push(CMDLINE_SECRETS.into());
     }
 
     if let Some(vs) = &cfg.vsock {
-        parts.push(format!("alembic.vsock_port={}", vs.guest_port));
-        parts.push(format!("alembic.app_port={}", vs.app_port));
+        parts.push(format!("{CMDLINE_VSOCK_PORT}{}", vs.guest_port));
+        parts.push(format!("{CMDLINE_APP_PORT}{}", vs.app_port));
     }
 
     if let Some(eg) = &cfg.egress_vsock {
-        parts.push(format!("alembic.egress_vsock_port={}", eg.host_vsock_port));
-        parts.push(format!("alembic.egress_local_port={}", eg.guest_local_port));
+        parts.push(format!("{CMDLINE_EGRESS_VSOCK_PORT}{}", eg.host_vsock_port));
+        parts.push(format!(
+            "{CMDLINE_EGRESS_LOCAL_PORT}{}",
+            eg.guest_local_port
+        ));
     }
 
-    if !cfg.command_override.is_empty() {
-        parts.push("--".into());
-        for arg in &cfg.command_override {
-            parts.push(quote_cmdline_arg(arg));
-        }
+    for arg in &cfg.command_override {
+        parts.push(format!("{CMDLINE_ARG_HEX}{}", encode_hex(arg.as_bytes())));
     }
 
     parts.join(" ")
-}
-
-fn quote_cmdline_arg(arg: &str) -> String {
-    if arg.is_empty() || arg.chars().any(char::is_whitespace) {
-        // Linux kernel `next_arg()` toggles quoting on `"` without unescaping `\\`,
-        // and `BoxConfig::validate` already rejects literal `"` inside `command_override`.
-        format!("\"{arg}\"")
-    } else {
-        arg.to_string()
-    }
 }
 
 /// Enforce the zero-NIC invariant on any Cloud Hypervisor argument vector.
@@ -330,14 +406,20 @@ pub fn build_ch_args(cfg: &BoxConfig, layout: &RuntimeLayout) -> Result<Vec<Stri
 
     args.push("--fs".into());
     args.push(format!(
-        "tag=rootfs,socket={}",
+        "tag={VIRTIOFS_TAG_ROOTFS},socket={}",
         layout.rootfs_socket.display()
     ));
     if let Some(state_sock) = &layout.state_socket {
-        args.push(format!("tag=state,socket={}", state_sock.display()));
+        args.push(format!(
+            "tag={VIRTIOFS_TAG_STATE},socket={}",
+            state_sock.display()
+        ));
     }
     if let Some(secrets_sock) = &layout.secrets_socket {
-        args.push(format!("tag=secrets,socket={}", secrets_sock.display()));
+        args.push(format!(
+            "tag={VIRTIOFS_TAG_SECRETS},socket={}",
+            secrets_sock.display()
+        ));
     }
 
     if let (Some(cid), Some(vsock_sock)) = (cfg.effective_vsock_cid(), &layout.vsock_socket) {
@@ -889,40 +971,44 @@ mod tests {
             read_only: false,
         });
         direct.command_override = vec![
-            "/bin/busybox".into(),
-            "sh".into(),
+            "python3".into(),
             "-c".into(),
-            "echo hi > /var/lib/app/out.txt".into(),
+            "print(\"hello world\")".into(),
         ];
         let direct_cmdline = build_cmdline(&direct);
         assert!(direct_cmdline.contains("root=rootfs rootfstype=virtiofs ro init=/init"));
         assert!(direct_cmdline.contains("alembic.state_ro=0"));
         assert!(
-            direct_cmdline.ends_with("-- /bin/busybox sh -c \"echo hi > /var/lib/app/out.txt\"")
+            direct_cmdline.contains(&format!(
+                "{CMDLINE_ARG_HEX}{}",
+                encode_hex(b"print(\"hello world\")")
+            )),
+            "expected hex-encoded quoted arg in cmdline: {direct_cmdline}"
         );
+        assert!(direct.validate().is_ok());
     }
 
     #[test]
     fn builds_virtiofsd_ro_and_rw_args() {
         let expected_translations = [
-            "--translate-uid=squash-host:0:65534:65536",
-            "--translate-uid=squash-guest:0:0:65536",
-            "--translate-gid=squash-host:0:65534:65536",
-            "--translate-gid=squash-guest:0:0:65536",
+            format!("--translate-uid=squash-host:0:{UNTRUSTED_GUEST_UID}:65536"),
+            "--translate-uid=squash-guest:0:0:65536".to_string(),
+            format!("--translate-gid=squash-host:0:{UNTRUSTED_GUEST_GID}:65536"),
+            "--translate-gid=squash-guest:0:0:65536".to_string(),
         ];
 
         let ro = build_virtiofsd_args(Path::new("/ro"), Path::new("/s.sock"), true);
         assert!(ro.contains(&"--readonly".to_string()));
         assert!(ro.contains(&"--sandbox=namespace".to_string()));
-        for flag in expected_translations {
-            assert!(ro.contains(&flag.to_string()), "missing {flag} in RO args");
+        for flag in &expected_translations {
+            assert!(ro.contains(flag), "missing {flag} in RO args");
         }
 
         let rw = build_virtiofsd_args(Path::new("/rw"), Path::new("/s.sock"), false);
         assert!(!rw.contains(&"--readonly".to_string()));
         assert!(rw.contains(&"--sandbox=namespace".to_string()));
-        for flag in expected_translations {
-            assert!(rw.contains(&flag.to_string()), "missing {flag} in RW args");
+        for flag in &expected_translations {
+            assert!(rw.contains(flag), "missing {flag} in RW args");
         }
     }
 
@@ -957,7 +1043,11 @@ mod tests {
 
         let mut quote_cfg = sample_config();
         quote_cfg.command_override = vec!["/bin/sh".into(), "-c".into(), "echo \"pwn\"".into()];
-        assert!(quote_cfg.validate().is_err());
+        assert!(quote_cfg.validate().is_ok());
+
+        let mut nul_cfg = sample_config();
+        nul_cfg.command_override = vec!["/bin/sh".into(), "bad\0arg".into()];
+        assert!(nul_cfg.validate().is_err());
 
         let mut bad_limits = sample_config();
         bad_limits.limits = Some(ResourceLimits {

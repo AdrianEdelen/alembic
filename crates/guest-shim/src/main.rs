@@ -1,13 +1,15 @@
 //! Alembic minimal PID 1 guest shim for Linux FFI microVMs.
 
+#![deny(unsafe_code)]
+
 mod config;
+#[allow(unsafe_code)]
 mod sys;
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -24,6 +26,7 @@ const STATE_MOUNT: &str = "/var/lib/app";
 const SECRETS_MOUNT: &str = "/run/alembic/secrets";
 const ARGV_PATH: &str = "/etc/alembic/argv";
 const OCI_META_PATH: &str = "/etc/alembic/oci-meta.json";
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
 
 #[cfg(target_arch = "aarch64")]
 const O_NOFOLLOW: i32 = 0o100000;
@@ -91,7 +94,11 @@ fn run() -> Result<i32, String> {
         start_egress_bridge(host_vsock_port, local_port)?;
     }
 
-    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_args: Vec<String> = if !cfg.arg_override.is_empty() {
+        cfg.arg_override.clone()
+    } else {
+        std::env::args().skip(1).collect()
+    };
     let oci_meta = load_oci_meta(Path::new(OCI_META_PATH))?;
     let argv_contents = fs::read_to_string(ARGV_PATH).ok();
     let argv = resolve_command_with_meta(&cli_args, oci_meta.as_ref(), argv_contents.as_deref())?;
@@ -127,11 +134,7 @@ fn run() -> Result<i32, String> {
         cmd.current_dir(wd);
     }
     if sys::is_pid_one() {
-        // SAFETY: `drop_untrusted_app_privileges` invokes only async-signal-safe Linux syscalls
-        // (`prctl`, `setgroups`, `setgid`, `setuid`) with scalar/null arguments.
-        unsafe {
-            cmd.pre_exec(sys::drop_untrusted_app_privileges);
-        }
+        sys::set_untrusted_pre_exec(&mut cmd);
     }
     let mut child = cmd
         .spawn()
@@ -188,19 +191,57 @@ fn load_oci_meta(path: &Path) -> Result<Option<GuestOciMeta>, String> {
 }
 
 fn forward_prefixed<R: Read>(reader: R, prefix: &str) {
-    let mut br = BufReader::new(reader);
-    let mut raw = Vec::new();
-    while let Ok(n) = br.read_until(b'\n', &mut raw) {
-        if n == 0 {
-            break;
+    let mut out = io::stdout().lock();
+    forward_prefixed_to(reader, prefix, &mut out);
+}
+
+fn forward_prefixed_to<R: Read, W: Write>(mut reader: R, prefix: &str, out: &mut W) {
+    let mut line = Vec::with_capacity(256);
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                if !line.is_empty() {
+                    let s = String::from_utf8_lossy(&line);
+                    let _ = writeln!(out, "{prefix}{s}");
+                }
+                break;
+            }
+            Ok(n) => {
+                for &byte in &buf[..n] {
+                    line.push(byte);
+                    if byte == b'\n' || line.len() >= MAX_LOG_LINE_BYTES {
+                        let s = String::from_utf8_lossy(&line);
+                        let _ = write!(out, "{prefix}{s}");
+                        if byte != b'\n' {
+                            let _ = writeln!(out);
+                        }
+                        line.clear();
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        let line = String::from_utf8_lossy(&raw);
-        let mut out = io::stdout().lock();
-        let _ = write!(out, "{prefix}{line}");
-        if !line.ends_with('\n') {
-            let _ = writeln!(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_prefixed_chunks_long_line_without_unbounded_alloc() {
+        let input = vec![b'A'; MAX_LOG_LINE_BYTES * 4];
+        let mut out = Vec::new();
+        forward_prefixed_to(io::Cursor::new(&input), "[app] ", &mut out);
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        for l in lines {
+            assert!(l.starts_with("[app] "));
+            assert_eq!(l.len(), "[app] ".len() + MAX_LOG_LINE_BYTES);
         }
-        raw.clear();
     }
 }
 

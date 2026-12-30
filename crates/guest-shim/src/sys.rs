@@ -452,6 +452,18 @@ pub fn drop_untrusted_app_privileges() -> io::Result<()> {
     Ok(())
 }
 
+/// Register `drop_untrusted_app_privileges` via `CommandExt::pre_exec`.
+///
+/// Keeps all `unsafe` code inside `sys.rs`.
+pub fn set_untrusted_pre_exec(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `drop_untrusted_app_privileges` invokes only async-signal-safe Linux syscalls
+    // (`prctl`, `setgroups`, `setgid`, `setuid`) with scalar/null arguments.
+    unsafe {
+        cmd.pre_exec(drop_untrusted_app_privileges);
+    }
+}
+
 /// Terminate all non-PID-1 processes inside the guest before emitting final exit status.
 pub fn kill_all_others() {
     if is_pid_one() {

@@ -16,14 +16,10 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
+use alembic_gatekeeper::persist::O_NOFOLLOW;
 use tar::{Archive, EntryType};
 
 use crate::OciError;
-
-#[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o400000;
 
 #[cfg(any(test, feature = "test-hooks"))]
 const BLOCK_SIZE: usize = 512;

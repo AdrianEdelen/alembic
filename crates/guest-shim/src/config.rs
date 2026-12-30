@@ -2,6 +2,8 @@
 //!
 //! Kept strictly free of syscalls and I/O so all parsing and validation logic is unit-testable.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,6 +22,7 @@ const BLOCKED_ENV_KEYS: &[&str] = &[
     "GLIBC_TUNABLES",
     "PYTHONSTARTUP",
     "NODE_OPTIONS",
+    "PROMPT_COMMAND",
     "GCONV_PATH",
     "IFS",
     "BASH_ENV",
@@ -221,6 +224,29 @@ pub struct ShimConfig {
     pub egress_vsock_port: Option<u32>,
     /// Guest `127.0.0.1:<port>` TCP port bridged to `egress_vsock_port` (`alembic.egress_local_port=<u16>`).
     pub egress_local_port: Option<u16>,
+    /// Hex-encoded command override arguments (`alembic.arg_hex=<hex>`).
+    pub arg_override: Vec<String>,
+}
+
+fn decode_hex_arg(hex: &str) -> Option<String> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    if out.contains(&0) {
+        return None;
+    }
+    String::from_utf8(out).ok()
 }
 
 impl ShimConfig {
@@ -250,6 +276,10 @@ impl ShimConfig {
                 cfg.egress_vsock_port = val.parse::<u32>().ok().filter(|&p| p > 0);
             } else if let Some(val) = token.strip_prefix("alembic.egress_local_port=") {
                 cfg.egress_local_port = val.parse::<u16>().ok().filter(|&p| p > 0);
+            } else if let Some(val) = token.strip_prefix("alembic.arg_hex=")
+                && let Some(decoded) = decode_hex_arg(val)
+            {
+                cfg.arg_override.push(decoded);
             }
         }
         cfg
@@ -373,6 +403,16 @@ mod tests {
 
         assert!(parse_argv_file("\n\n").is_err());
         assert!(resolve_command(&[], None).is_err());
+    }
+
+    #[test]
+    fn decodes_arg_hex_with_quotes_and_spaces() {
+        let cmdline = "alembic.arg_hex=707974686f6e33 alembic.arg_hex=2d63 alembic.arg_hex=7072696e742822686920776f726c642229 alembic.arg_hex= invalid_ignored";
+        let cfg = ShimConfig::parse_cmdline(cmdline);
+        assert_eq!(
+            cfg.arg_override,
+            vec!["python3", "-c", "print(\"hi world\")", ""]
+        );
     }
 
     #[test]

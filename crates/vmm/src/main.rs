@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use alembic_vmm::vsock::vsock_http_get;
 use alembic_vmm::{
-    BoxConfig, ResourceLimits, StateMount, VmmError, VsockBridge, boot_box, run_ephemeral, stop_box,
+    BoxConfig, DEFAULT_BOX_CPUS, DEFAULT_BOX_MEMORY_MIB, ResourceLimits, RunDirGuard, StateMount,
+    VmmError, VsockBridge, boot_box, create_private_run_dir, run_ephemeral, stop_box,
 };
 
 fn main() {
@@ -48,14 +49,14 @@ fn print_usage() {
 }
 
 fn cmd_run_ephemeral(args: &[String]) -> Result<i32, VmmError> {
-    let (cfg, timeout) = parse_box_args(args, false)?;
+    let (cfg, timeout, _run_guard) = parse_box_args(args, false)?;
     let res = run_ephemeral(&cfg, timeout)?;
     print!("{}", res.serial_log);
     Ok(res.exit_code)
 }
 
 fn cmd_serve(args: &[String]) -> Result<i32, VmmError> {
-    let (cfg, _timeout) = parse_box_args(args, true)?;
+    let (cfg, _timeout, _run_guard) = parse_box_args(args, true)?;
     let mut running = boot_box(&cfg)?;
     if let Some(sock) = &running.layout().vsock_socket {
         println!("vsock_socket={}", sock.display());
@@ -107,15 +108,18 @@ fn cmd_vsock_get(args: &[String]) -> Result<i32, VmmError> {
     Ok(0)
 }
 
-fn parse_box_args(args: &[String], require_vsock: bool) -> Result<(BoxConfig, Duration), VmmError> {
+fn parse_box_args(
+    args: &[String],
+    require_vsock: bool,
+) -> Result<(BoxConfig, Duration, Option<RunDirGuard>), VmmError> {
     let mut kernel: Option<PathBuf> = None;
     let mut initramfs: Option<PathBuf> = None;
     let mut rootfs_dir: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
     let mut state_ro = false;
     let mut runtime_dir: Option<PathBuf> = None;
-    let mut memory_mib: u32 = 256;
-    let mut cpus: u32 = 1;
+    let mut memory_mib: u32 = DEFAULT_BOX_MEMORY_MIB;
+    let mut cpus: u32 = DEFAULT_BOX_CPUS;
     let mut timeout_secs: u64 = 60;
     let mut vsock_cid: Option<u32> = None;
     let mut vsock_port: Option<u32> = None;
@@ -206,6 +210,16 @@ fn parse_box_args(args: &[String], require_vsock: bool) -> Result<(BoxConfig, Du
         }
     };
 
+    let (resolved_runtime_dir, run_guard) = match runtime_dir {
+        Some(dir) => (dir, None),
+        None => {
+            let guard = create_private_run_dir(&env::temp_dir(), "alembic-vmm")
+                .map_err(|e| VmmError::Io(e.to_string()))?;
+            let path = guard.path().to_path_buf();
+            (path, Some(guard))
+        }
+    };
+
     let cfg = BoxConfig {
         kernel: kernel.ok_or_else(|| VmmError::InvalidConfig("--kernel is required".into()))?,
         initramfs,
@@ -221,14 +235,13 @@ fn parse_box_args(args: &[String], require_vsock: bool) -> Result<(BoxConfig, Du
         memory_mib,
         cpus,
         limits: Some(ResourceLimits::default_for_box(memory_mib)),
-        runtime_dir: runtime_dir
-            .unwrap_or_else(|| env::temp_dir().join(format!("alembic-vmm-{}", process::id()))),
+        runtime_dir: resolved_runtime_dir,
         command_override,
         cloud_hypervisor_bin: ch_bin,
         virtiofsd_bin: vfsd_bin,
     };
     cfg.validate()?;
-    Ok((cfg, Duration::from_secs(timeout_secs)))
+    Ok((cfg, Duration::from_secs(timeout_secs), run_guard))
 }
 
 fn next_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, VmmError> {

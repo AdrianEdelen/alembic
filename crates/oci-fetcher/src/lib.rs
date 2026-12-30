@@ -75,13 +75,7 @@ fn next_fetcher_cid() -> u32 {
 
 /// Computes lowercase 64-character hex SHA-256 digest of `bytes`.
 pub fn sha256_bytes(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
+    alembic_gatekeeper::persist::encode_hex(&Sha256::digest(bytes))
 }
 
 #[derive(Debug)]
