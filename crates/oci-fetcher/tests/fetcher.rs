@@ -1126,6 +1126,8 @@ fn fetch_https_gzipped_oci_image_via_egress_proxy_connect_tunnel() {
             host: "registry.example".into(),
             port: reg_port,
             allow_connect: true,
+            force_tls: false,
+            auth_header: None,
         }],
     });
     proxy_cfg.allow_private_ips_for_test = true;
@@ -1223,16 +1225,22 @@ fn multi_arch_index_bearer_auth_and_blob_redirect_write_rootfs_oci_meta() {
                 host: "registry.example".into(),
                 port: reg.port(),
                 allow_connect: false,
+                force_tls: false,
+                auth_header: None,
             },
             AllowedTarget {
                 host: "auth.example".into(),
                 port: reg.port(),
                 allow_connect: false,
+                force_tls: false,
+                auth_header: None,
             },
             AllowedTarget {
                 host: "cdn.example".into(),
                 port: reg.port(),
                 allow_connect: false,
+                force_tls: false,
+                auth_header: None,
             },
         ],
     });
@@ -1450,6 +1458,8 @@ fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
             host: "registry.example".into(),
             port: reg.port(),
             allow_connect: false,
+            force_tls: false,
+            auth_header: None,
         }],
     });
     proxy_cfg.allow_private_ips_for_test = true;

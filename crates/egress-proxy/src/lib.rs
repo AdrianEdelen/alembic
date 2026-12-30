@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -21,6 +22,7 @@ use http::Method;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 pub use alembic_http1::{MAX_HEADER_BYTES, MAX_HEADERS as EGRESS_MAX_HEADERS};
 pub const MAX_REQ_BODY_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
@@ -29,6 +31,18 @@ const ALLOWED_METHODS: &[&str] = &["GET", "POST", "HEAD", "PUT", "DELETE", "CONN
 
 // --- 1. Fail-Closed L7 Policy & Proxy-Side DNS / SSRF Defense ---
 
+/// Host-side auth-header injection descriptor referencing a secret in `SecretVault`.
+/// The secret is NEVER mounted into the guest VM; `egress-proxy` upgrades upstream to TLS
+/// and injects `{header_name}: {value_prefix}{secret}` on requests to this exact target only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthHeaderSpec {
+    pub header_name: String,
+    #[serde(default)]
+    pub value_prefix: String,
+    pub secret_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AllowedTarget {
@@ -36,6 +50,75 @@ pub struct AllowedTarget {
     pub port: u16,
     #[serde(default)]
     pub allow_connect: bool,
+    #[serde(default)]
+    pub force_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_header: Option<AuthHeaderSpec>,
+}
+
+/// Resolved in-memory auth header injected onto upstream TLS requests for one `(host, port)`.
+#[derive(Clone)]
+pub struct ResolvedAuthHeader {
+    pub header_name: String,
+    pub header_value: Zeroizing<String>,
+}
+
+impl ResolvedAuthHeader {
+    pub fn from_prefix_and_secret(header_name: String, prefix: &str, secret: &str) -> Self {
+        Self {
+            header_name,
+            header_value: Zeroizing::new(format!("{prefix}{secret}")),
+        }
+    }
+}
+
+/// Validate an HTTP header name intended for host-side auth injection.
+/// Rejects empty, non-RFC7230 token characters, and framing/routing headers.
+pub fn validate_injected_header_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("injected header_name must not be empty".into());
+    }
+    let valid_token_char = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    };
+    if !name.bytes().all(valid_token_char) {
+        return Err(format!("invalid HTTP header token name {name:?}"));
+    }
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "te"
+    ) {
+        return Err(format!("forbidden injected header name {name:?}"));
+    }
+    Ok(())
+}
+
+/// Validate an HTTP header value intended for host-side auth injection (zero CR/LF/NUL).
+pub fn validate_injected_header_value(val: &str) -> Result<(), String> {
+    if val
+        .bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | 0) || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err("injected header value contains forbidden control characters".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,19 +130,26 @@ pub struct EgressPolicy {
 }
 
 impl EgressPolicy {
-    /// Fail-closed check: empty allowlist denies everything; raw IP literals are always rejected.
-    pub fn is_allowed(&self, raw_host: &str, port: u16, is_connect: bool) -> bool {
-        let Some(req) = (port != 0)
+    /// Look up the matching allowlisted target (fail closed; raw IP literals always rejected).
+    pub fn find_target(
+        &self,
+        raw_host: &str,
+        port: u16,
+        is_connect: bool,
+    ) -> Option<&AllowedTarget> {
+        let req = (port != 0)
             .then(|| normalize_domain_host(raw_host))
-            .flatten()
-        else {
-            return false;
-        };
-        self.allowed_targets.iter().any(|t| {
+            .flatten()?;
+        self.allowed_targets.iter().find(|t| {
             t.port == port
                 && (!is_connect || t.allow_connect)
                 && normalize_domain_host(&t.host).as_deref() == Some(req.as_str())
         })
+    }
+
+    /// Fail-closed check: empty allowlist denies everything; raw IP literals are always rejected.
+    pub fn is_allowed(&self, raw_host: &str, port: u16, is_connect: bool) -> bool {
+        self.find_target(raw_host, port, is_connect).is_some()
     }
 }
 
@@ -329,6 +419,26 @@ pub fn is_redirect_location_allowed(location: &str, policy: &EgressPolicy) -> bo
     })
 }
 
+fn is_same_origin_https_redirect(location: &str, norm_host: &str, port: u16) -> bool {
+    let loc = location.trim();
+    if loc.is_empty() || loc.contains('\\') {
+        return false;
+    }
+    if loc.starts_with('/') && !loc.starts_with("//") {
+        return true;
+    }
+    let Some(rest) = loc
+        .strip_prefix("https://")
+        .or_else(|| loc.strip_prefix("HTTPS://"))
+    else {
+        return false;
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    split_host_port(auth).is_some_and(|(h, p)| {
+        normalize_domain_host(h).as_deref() == Some(norm_host) && p.unwrap_or(443) == port
+    })
+}
+
 // --- 3. TLS Client Config & Proxy Server ---
 
 pub fn build_tls_client_config(extra_ca_pem: Option<&[u8]>) -> io::Result<Arc<ClientConfig>> {
@@ -365,11 +475,13 @@ pub fn build_tls_client_config(extra_ca_pem: Option<&[u8]>) -> io::Result<Arc<Cl
     Ok(Arc::new(config))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProxyConfig {
     pub policy: EgressPolicy,
     /// Optional additional trusted CA bundle (PEM) for deterministic offline TLS tests.
     pub extra_ca_pem: Option<Vec<u8>>,
+    /// In-memory resolved auth headers keyed by normalized `(host, port)`.
+    pub injected_headers: BTreeMap<(String, u16), ResolvedAuthHeader>,
     /// Test-only escape hatch for loopback mock upstreams. Never compiled into production builds.
     #[cfg(any(test, feature = "test-hooks"))]
     pub allow_private_ips_for_test: bool,
@@ -385,6 +497,7 @@ impl ProxyConfig {
         Self {
             policy,
             extra_ca_pem: None,
+            injected_headers: BTreeMap::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             allow_private_ips_for_test: false,
             io_timeout: DEFAULT_IO_TIMEOUT,
@@ -413,6 +526,29 @@ pub struct ProxyServer {
 
 impl ProxyServer {
     pub fn try_new(config: ProxyConfig, resolver: Arc<dyn DnsResolver>) -> io::Result<Self> {
+        for hdr in config.injected_headers.values() {
+            validate_injected_header_name(&hdr.header_name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            validate_injected_header_value(&hdr.header_value)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
+        for target in &config.policy.allowed_targets {
+            if let Some(ref spec) = target.auth_header {
+                validate_injected_header_name(&spec.header_name)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                validate_injected_header_value(&spec.value_prefix)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                if target.allow_connect {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "egress target '{}:{}' cannot combine allow_connect with auth_header",
+                            target.host, target.port
+                        ),
+                    ));
+                }
+            }
+        }
         let tls_config = build_tls_client_config(config.extra_ca_pem.as_deref())?;
         Ok(Self {
             config,
@@ -449,13 +585,22 @@ impl ProxyServer {
         let is_connect = req.method == Method::CONNECT;
         let norm_host = normalize_domain_host(&req.host)
             .ok_or((403, "raw IP literal or invalid host blocked"))?;
-        if !self
+        let target = self
             .config
             .policy
-            .is_allowed(&norm_host, req.port, is_connect)
-        {
-            return Err((403, "target host/port not in egress allowlist"));
+            .find_target(&norm_host, req.port, is_connect)
+            .ok_or((403, "target host/port not in egress allowlist"))?;
+        let injected = self
+            .config
+            .injected_headers
+            .get(&(norm_host.clone(), req.port));
+        if is_connect && (target.auth_header.is_some() || injected.is_some()) {
+            return Err((403, "CONNECT tunnel forbidden for auth-injected target"));
         }
+        if target.auth_header.is_some() && injected.is_none() {
+            return Err((502, "auth-injected target missing resolved secret"));
+        }
+        let use_tls = req.scheme_https || target.force_tls || injected.is_some();
 
         // Resolve DNS proxy-side AFTER allowlist validation, then connect to validated IP.
         let ips = self
@@ -484,7 +629,7 @@ impl ProxyServer {
 
         if is_connect {
             handle_connect(client, upstream, &leftover)
-        } else if req.scheme_https {
+        } else if use_tls {
             let tls_cfg = self
                 .tls_config
                 .clone()
@@ -503,6 +648,7 @@ impl ProxyServer {
                 &leftover,
                 &self.config.policy,
                 self.config.max_resp_bytes,
+                injected,
             )
         } else {
             let mut upstream = upstream;
@@ -515,6 +661,7 @@ impl ProxyServer {
                 &leftover,
                 &self.config.policy,
                 self.config.max_resp_bytes,
+                None,
             )
         }
     }
@@ -699,6 +846,7 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
     leftover: &[u8],
     policy: &EgressPolicy,
     max_resp_bytes: u64,
+    injected: Option<&ResolvedAuthHeader>,
 ) -> Result<(), HttpErr> {
     let host_val = if req.port == default_port {
         norm_host.to_string()
@@ -711,9 +859,13 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
     );
     let dyn_req_hop = collect_connection_tokens(&req.headers);
     for (k, v) in &req.headers {
-        if !is_hop_by_hop(k, &dyn_req_hop) && !k.eq_ignore_ascii_case("host") {
+        let skip_auth = injected.is_some_and(|hdr| k.eq_ignore_ascii_case(&hdr.header_name));
+        if !is_hop_by_hop(k, &dyn_req_hop) && !k.eq_ignore_ascii_case("host") && !skip_auth {
             out.push_str(&format!("{k}: {v}\r\n"));
         }
+    }
+    if let Some(hdr) = injected {
+        out.push_str(&format!("{}: {}\r\n", hdr.header_name, *hdr.header_value));
     }
     out.push_str("\r\n");
     upstream
@@ -748,7 +900,18 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
             .filter(|(k, _)| k.eq_ignore_ascii_case("location"))
             .map(|(_, v)| v.as_str())
             .collect();
-        if locs.len() > 1
+        if injected.is_some() {
+            if locs.len() > 1
+                || locs
+                    .iter()
+                    .any(|l| !is_same_origin_https_redirect(l, norm_host, req.port))
+            {
+                return Err((
+                    403,
+                    "redirect from auth-injected target to different origin blocked",
+                ));
+            }
+        } else if locs.len() > 1
             || locs
                 .iter()
                 .any(|l| !is_redirect_location_allowed(l, policy))

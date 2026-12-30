@@ -118,6 +118,8 @@ pub fn run_workflows<D: CoWDriver + Send + 'static>(
                 host: "api.allowed.test".into(),
                 port: tls_port,
                 allow_connect: true,
+                force_tls: false,
+                auth_header: None,
             }],
         },
     );
@@ -617,6 +619,8 @@ pub fn run_workstation_dogfooding<D: CoWDriver + Send + 'static>(
                 host: "api.allowed.test".into(),
                 port: tls_port,
                 allow_connect: true,
+                force_tls: false,
+                auth_header: None,
             }],
         },
     );

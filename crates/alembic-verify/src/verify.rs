@@ -638,6 +638,8 @@ pub fn run_m1_verify(work_root: &Path, assets: &RuntimeAssets) -> Result<()> {
             host: "allowed.example".into(),
             port: origin_port,
             allow_connect: false,
+            force_tls: false,
+            auth_header: None,
         }],
     };
     let mut proxy_cfg_a = ProxyConfig::new(policy_a);
@@ -716,6 +718,8 @@ pub fn run_m1_verify(work_root: &Path, assets: &RuntimeAssets) -> Result<()> {
             host: "rebind.example".into(),
             port: origin_port,
             allow_connect: false,
+            force_tls: false,
+            auth_header: None,
         }],
     };
     let proxy_b = Arc::new(ProxyServer::new(
@@ -800,6 +804,8 @@ pub fn run_m1_verify(work_root: &Path, assets: &RuntimeAssets) -> Result<()> {
                 host: "allowed.example".into(),
                 port: origin_port,
                 allow_connect: false,
+                force_tls: false,
+                auth_header: None,
             }],
         },
     );

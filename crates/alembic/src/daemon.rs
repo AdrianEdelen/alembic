@@ -17,7 +17,8 @@ use alembic_control_api::{
 };
 use alembic_egress_proxy::{
     AllowedTarget, DnsResolver, EgressPolicy, EgressProxyHandle, ProxyConfig, ProxyServer,
-    SystemDnsResolver, build_tls_client_config, normalize_domain_host,
+    ResolvedAuthHeader, SystemDnsResolver, build_tls_client_config, normalize_domain_host,
+    validate_injected_header_name, validate_injected_header_value,
 };
 use alembic_gatekeeper::{
     EgressClass, Integrity, Sensitivity, VolumeMode as GateVolumeMode, validate_id,
@@ -357,6 +358,39 @@ impl DaemonConfig {
                         pol.policy_id, t.host
                     ));
                 }
+                if let Some(ref auth) = t.auth_header {
+                    validate_id(&auth.secret_id).map_err(|e| {
+                        format!(
+                            "egress policy '{}' target '{}' invalid auth_header.secret_id: {e}",
+                            pol.policy_id, t.host
+                        )
+                    })?;
+                    validate_injected_header_name(&auth.header_name).map_err(|e| {
+                        format!(
+                            "egress policy '{}' target '{}' invalid auth_header.header_name: {e}",
+                            pol.policy_id, t.host
+                        )
+                    })?;
+                    validate_injected_header_value(&auth.value_prefix).map_err(|e| {
+                        format!(
+                            "egress policy '{}' target '{}' invalid auth_header.value_prefix: {e}",
+                            pol.policy_id, t.host
+                        )
+                    })?;
+                    if t.allow_connect {
+                        return Err(format!(
+                            "egress policy '{}' target '{}' cannot combine allow_connect with auth_header",
+                            pol.policy_id, t.host
+                        ));
+                    }
+                    let consumer_id = format!("egress-{}", pol.policy_id);
+                    validate_id(&consumer_id).map_err(|e| {
+                        format!(
+                            "egress policy '{}' too long for auth_header consumer binding: {e}",
+                            pol.policy_id
+                        )
+                    })?;
+                }
             }
         }
         for (key, path) in &self.allowed_rootfs {
@@ -476,6 +510,8 @@ impl VmmWorkspaceExecutor {
                             host,
                             port: t.port,
                             allow_connect: t.allow_connect,
+                            force_tls: false,
+                            auth_header: None,
                         });
                     }
                     EgressPolicy {
@@ -570,6 +606,59 @@ impl VmmWorkspaceExecutor {
             #[cfg(not(any(test, feature = "test-hooks")))]
             let mut proxy_cfg = ProxyConfig::new(pol);
             proxy_cfg.extra_ca_pem = self.extra_ca_pem.clone();
+            let consumer_id = format!("egress-{}", proxy_cfg.policy.policy_id);
+            for target in &proxy_cfg.policy.allowed_targets {
+                let Some(ref auth) = target.auth_header else {
+                    continue;
+                };
+                let Some((vault, _)) = &self.secret_vault else {
+                    return Err(BackendError::PolicyDenied(format!(
+                        "egress policy '{}' declares auth_header secret '{}' but alembicd has no secret_vault configured (fail closed)",
+                        proxy_cfg.policy.policy_id, auth.secret_id
+                    )));
+                };
+                let secret_bytes = {
+                    let guard = vault.lock().map_err(|_| {
+                        BackendError::Internal("secret vault lock poisoned".to_string())
+                    })?;
+                    guard
+                        .unseal_for_consumer(
+                            &auth.secret_id,
+                            &consumer_id,
+                            std::slice::from_ref(&auth.secret_id),
+                        )
+                        .map_err(|e| {
+                            BackendError::PolicyDenied(format!(
+                                "failed unsealing egress auth_header secret '{}': {e}",
+                                auth.secret_id
+                            ))
+                        })?
+                };
+                let secret_str = std::str::from_utf8(&secret_bytes).map_err(|_| {
+                    BackendError::PolicyDenied(format!(
+                        "egress auth_header secret '{}' is not valid UTF-8",
+                        auth.secret_id
+                    ))
+                })?;
+                let resolved_hdr = ResolvedAuthHeader::from_prefix_and_secret(
+                    auth.header_name.clone(),
+                    &auth.value_prefix,
+                    secret_str,
+                );
+                validate_injected_header_name(&resolved_hdr.header_name)
+                    .map_err(BackendError::PolicyDenied)?;
+                validate_injected_header_value(&resolved_hdr.header_value)
+                    .map_err(BackendError::PolicyDenied)?;
+                let norm_host = normalize_domain_host(&target.host).ok_or_else(|| {
+                    BackendError::PolicyDenied(format!(
+                        "invalid egress auth_header target host {:?}",
+                        target.host
+                    ))
+                })?;
+                proxy_cfg
+                    .injected_headers
+                    .insert((norm_host, target.port), resolved_hdr);
+            }
 
             let proxy =
                 Arc::new(match &self.dns_resolver {
@@ -1402,6 +1491,9 @@ mod tests {
             r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [ { "host": "a.example", "port": 0 } ] } ] }"#,
             r#"{ "egress_policies": [ { "policy_id": "dup", "allowed_targets": [ { "host": "a.example", "port": 443 } ] }, { "policy_id": "dup", "allowed_targets": [ { "host": "b.example", "port": 443 } ] } ] }"#,
             r#"{ "allowed_rootfs": { "../bad": "/opt/x" } }"#,
+            r#"{ "egress_policies": [ { "policy_id": "auth", "allowed_targets": [ { "host": "api.example", "port": 443, "allow_connect": true, "auth_header": { "header_name": "Authorization", "value_prefix": "Bearer ", "secret_id": "tok" } } ] } ] }"#,
+            r#"{ "egress_policies": [ { "policy_id": "auth", "allowed_targets": [ { "host": "api.example", "port": 443, "auth_header": { "header_name": "Bad\r\nHeader", "secret_id": "tok" } } ] } ] }"#,
+            r#"{ "egress_policies": [ { "policy_id": "auth", "allowed_targets": [ { "host": "api.example", "port": 443, "auth_header": { "header_name": "Authorization", "secret_id": "../evil" } } ] } ] }"#,
         ];
         for body in bad_cases {
             fs::write(&cfg_path, body).unwrap();
@@ -1492,5 +1584,62 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         let parsed: DoctorReport = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn executor_fails_closed_when_auth_header_secret_vault_missing() {
+        use alembic_egress_proxy::AuthHeaderSpec;
+        let mut exec = VmmWorkspaceExecutor::new(
+            RuntimeAssets {
+                kernel: PathBuf::from("/unused"),
+                initramfs: None,
+                notes_svc_rootfs: PathBuf::from("/unused"),
+                workspace_rootfs: PathBuf::from("/unused"),
+                sqlite_rootfs: PathBuf::from("/unused"),
+                oci_fetcher_rootfs: PathBuf::from("/unused"),
+                cloud_hypervisor_bin: PathBuf::from("/unused"),
+                virtiofsd_bin: PathBuf::from("/unused"),
+            },
+            std::env::temp_dir().join("alembic-daemon-test-auth-hdr"),
+        );
+        exec.egress_policies.insert(
+            "llm".into(),
+            EgressPolicy {
+                policy_id: "llm".into(),
+                allowed_targets: vec![AllowedTarget {
+                    host: "api.llm.example".into(),
+                    port: 443,
+                    allow_connect: false,
+                    force_tls: true,
+                    auth_header: Some(AuthHeaderSpec {
+                        header_name: "Authorization".into(),
+                        value_prefix: "Bearer ".into(),
+                        secret_id: "llm-key".into(),
+                    }),
+                }],
+            },
+        );
+        let req = WorkspaceExecRequest {
+            volume: "pub".into(),
+            branch_id: "b1".into(),
+            branch_path: std::env::temp_dir(),
+            workspace: alembic_gatekeeper::WorkspaceReq {
+                id: "ws-llm".into(),
+                integrity: alembic_gatekeeper::Integrity::Untrusted,
+                egress: EgressClass::Restricted {
+                    policy_id: "llm".into(),
+                },
+                mounts: vec![],
+                secrets: vec![],
+            },
+            rootfs: None,
+            egress_allow: vec![],
+            command: vec!["true".into()],
+            timeout: std::time::Duration::from_secs(5),
+        };
+        assert!(matches!(
+            exec.execute(&req).unwrap_err(),
+            BackendError::PolicyDenied(ref m) if m.contains("no secret_vault configured")
+        ));
     }
 }

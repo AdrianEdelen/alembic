@@ -1528,6 +1528,8 @@ mod tests {
                     host: "allowed.example".into(),
                     port: origin_port,
                     allow_connect: false,
+                    force_tls: false,
+                    auth_header: None,
                 }],
             },
         );
@@ -1824,6 +1826,8 @@ mod tests {
                     host: "allowed.example".into(),
                     port: 443,
                     allow_connect: true,
+                    force_tls: false,
+                    auth_header: None,
                 }],
             },
         );

@@ -253,6 +253,8 @@ pub fn build_registry_egress_policy_with_extras(
         host: norm_host.clone(),
         port: image_ref.registry_port,
         allow_connect: image_ref.registry_port == 443,
+        force_tls: false,
+        auth_header: None,
     }];
     let builtin_extras: &[&str] = match norm_host.as_str() {
         "registry-1.docker.io" => &["auth.docker.io", "production.cloudflare.docker.com"],
@@ -265,6 +267,8 @@ pub fn build_registry_egress_policy_with_extras(
             host: (*host).to_string(),
             port: 443,
             allow_connect: true,
+            force_tls: false,
+            auth_header: None,
         });
     }
     for extra in extra_targets {
@@ -278,6 +282,8 @@ pub fn build_registry_egress_policy_with_extras(
                 host: h,
                 port: extra.port,
                 allow_connect: extra.allow_connect,
+                force_tls: extra.force_tls,
+                auth_header: extra.auth_header.clone(),
             });
         }
     }

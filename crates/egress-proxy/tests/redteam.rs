@@ -104,6 +104,8 @@ fn base_policy(port: u16) -> EgressPolicy {
             host: "allowed.example".into(),
             port,
             allow_connect: false,
+            force_tls: false,
+            auth_header: None,
         }],
     }
 }
@@ -149,16 +151,22 @@ fn raw_ip_literals_and_obfuscated_ips_are_rejected_403() {
                 host: "127.0.0.1".into(),
                 port: 80,
                 allow_connect: true,
+                force_tls: false,
+                auth_header: None,
             },
             AllowedTarget {
                 host: "169.254.169.254".into(),
                 port: 80,
                 allow_connect: true,
+                force_tls: false,
+                auth_header: None,
             },
             AllowedTarget {
                 host: "[::1]".into(),
                 port: 80,
                 allow_connect: true,
+                force_tls: false,
+                auth_header: None,
             },
         ],
     };
@@ -394,11 +402,15 @@ fn connect_bypass_attacks_are_blocked_403() {
                 host: "allowed.example".into(),
                 port: 443,
                 allow_connect: true,
+                force_tls: false,
+                auth_header: None,
             },
             AllowedTarget {
                 host: "no-connect.example".into(),
                 port: 443,
                 allow_connect: false,
+                force_tls: false,
+                auth_header: None,
             },
         ],
     };
@@ -484,11 +496,15 @@ fn positive_happy_path_http_connect_and_unix_socket() {
                 host: "allowed.example".into(),
                 port: upstream_port,
                 allow_connect: false,
+                force_tls: false,
+                auth_header: None,
             },
             AllowedTarget {
                 host: "tunnel.example".into(),
                 port: tunnel_port,
                 allow_connect: true,
+                force_tls: false,
+                auth_header: None,
             },
         ],
     };
@@ -822,6 +838,8 @@ fn https_egress_verifies_ca_and_hostname_and_supports_connect_tunnel() {
             host: "api.allowed.example".into(),
             port: tls_port,
             allow_connect: true,
+            force_tls: false,
+            auth_header: None,
         }],
     };
 
@@ -852,6 +870,8 @@ fn https_egress_verifies_ca_and_hostname_and_supports_connect_tunnel() {
             host: "api.allowed.example".into(),
             port: bad_port,
             allow_connect: false,
+            force_tls: false,
+            auth_header: None,
         }],
     };
     let mut cfg_mismatch = ProxyConfig::new(bad_policy);
@@ -921,6 +941,8 @@ fn truncated_upstream_body_does_not_inject_502_mid_stream() {
             host: "trunc.example".into(),
             port: up_port,
             allow_connect: false,
+            force_tls: false,
+            auth_header: None,
         }],
     });
     cfg.allow_private_ips_for_test = true;
@@ -952,4 +974,157 @@ fn proxy_try_new_rejects_invalid_extra_ca_pem() {
     let resolver: Arc<dyn DnsResolver> =
         Arc::new(|_: &str, _: u16| Ok(vec!["127.0.0.1".parse().unwrap()]));
     assert!(ProxyServer::try_new(cfg, resolver).is_err());
+}
+
+#[test]
+fn host_side_auth_header_injection_upgrades_tls_strips_spoof_and_blocks_leaks() {
+    use alembic_egress_proxy::{AuthHeaderSpec, ResolvedAuthHeader};
+    use zeroize::Zeroizing;
+
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "api.llm.example".to_owned(),
+        "other.allowed.example".to_owned(),
+    ])
+    .unwrap();
+    let ca_pem = cert.cert.pem().into_bytes();
+    let cert_der = cert.cert.der().clone();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    #[expect(
+        deprecated,
+        reason = "ring provider intentionally used for compact offline Nix builds"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let cfg = Arc::clone(&server_cfg);
+            thread::spawn(move || {
+                let Ok(sc) = rustls::ServerConnection::new(cfg) else {
+                    return;
+                };
+                let mut stream = rustls::StreamOwned::new(sc, conn);
+                let mut buf = [0u8; 4096];
+                let mut raw = Vec::new();
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let resp = if text.starts_with("GET /redir ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://other.allowed.example:{tls_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+
+    let mut cfg = ProxyConfig::new(EgressPolicy {
+        policy_id: "llm-auth".into(),
+        allowed_targets: vec![
+            AllowedTarget {
+                host: "api.llm.example".into(),
+                port: tls_port,
+                allow_connect: false,
+                force_tls: true,
+                auth_header: Some(AuthHeaderSpec {
+                    header_name: "Authorization".into(),
+                    value_prefix: "Bearer ".into(),
+                    secret_id: "llm-key".into(),
+                }),
+            },
+            AllowedTarget {
+                host: "other.allowed.example".into(),
+                port: tls_port,
+                allow_connect: false,
+                force_tls: true,
+                auth_header: None,
+            },
+        ],
+    });
+    cfg.extra_ca_pem = Some(ca_pem.clone());
+    cfg.allow_private_ips_for_test = true;
+    cfg.injected_headers.insert(
+        ("api.llm.example".into(), tls_port),
+        ResolvedAuthHeader {
+            header_name: "Authorization".into(),
+            header_value: Zeroizing::new("Bearer real-host-secret".into()),
+        },
+    );
+    let resolver: Arc<dyn DnsResolver> =
+        Arc::new(|_: &str, _: u16| Ok(vec!["127.0.0.1".parse().unwrap()]));
+    let proxy = spawn_proxy(cfg, Arc::clone(&resolver));
+
+    // 1. Plain HTTP over proxy -> TLS upstream gets real secret and client spoof is stripped.
+    let req_auth = format!(
+        "GET http://api.llm.example:{tls_port}/v1/chat HTTP/1.1\r\nHost: api.llm.example:{tls_port}\r\nAuthorization: Bearer fake-client\r\n\r\n"
+    );
+    let (st, body) = send_raw(proxy, req_auth.as_bytes());
+    assert_eq!(st, 200, "unexpected status: {body}");
+    assert!(body.contains("Authorization: Bearer real-host-secret"));
+    assert!(!body.contains("fake-client"));
+
+    // 2. Second allowlisted host receives ZERO injected auth header.
+    let req_other = format!(
+        "GET http://other.allowed.example:{tls_port}/ok HTTP/1.1\r\nHost: other.allowed.example:{tls_port}\r\n\r\n"
+    );
+    let (st2, body2) = send_raw(proxy, req_other.as_bytes());
+    assert_eq!(st2, 200, "unexpected status: {body2}");
+    assert!(!body2.contains("real-host-secret"));
+    assert!(!body2.to_ascii_lowercase().contains("authorization:"));
+
+    // 3. CONNECT to auth-injected target returns 403.
+    let req_conn = format!(
+        "CONNECT api.llm.example:{tls_port} HTTP/1.1\r\nHost: api.llm.example:{tls_port}\r\n\r\n"
+    );
+    let (st3, _) = send_raw(proxy, req_conn.as_bytes());
+    assert_eq!(st3, 403);
+
+    // 4. 302 redirect from auth-injected target to second allowlisted host returns 403.
+    let req_redir = format!(
+        "GET http://api.llm.example:{tls_port}/redir HTTP/1.1\r\nHost: api.llm.example:{tls_port}\r\n\r\n"
+    );
+    let (st4, _) = send_raw(proxy, req_redir.as_bytes());
+    assert_eq!(st4, 403);
+
+    // 5. CR/LF in injected header name/value rejected by ProxyServer::try_new.
+    for (name, val) in [
+        ("Bad\r\nName", "ok"),
+        ("Authorization", "Bearer bad\r\nval"),
+    ] {
+        let mut bad_cfg = ProxyConfig::new(EgressPolicy {
+            policy_id: "bad".into(),
+            allowed_targets: vec![],
+        });
+        bad_cfg.extra_ca_pem = Some(ca_pem.clone());
+        bad_cfg.injected_headers.insert(
+            ("api.llm.example".into(), tls_port),
+            ResolvedAuthHeader {
+                header_name: name.into(),
+                header_value: Zeroizing::new(val.into()),
+            },
+        );
+        assert!(ProxyServer::try_new(bad_cfg, Arc::clone(&resolver)).is_err());
+    }
 }
