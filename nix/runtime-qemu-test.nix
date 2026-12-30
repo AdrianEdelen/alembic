@@ -18,6 +18,7 @@ let
     "btrfs"
     "vhost_vsock"
     "virtio_pci"
+    "loop"
   ];
 
   binDir = pkgs.symlinkJoin {
@@ -153,6 +154,7 @@ let
         "ALEMBIC_RUNTIME_SQUOTA_ENOSPC=PASS" \
         "ALEMBIC_RUNTIME_NONROOT_OPERATOR=PASS" \
         "ALEMBIC_RUNTIME_CROSS_UID=PASS" \
+        "ALEMBIC_RUNTIME_LOOPBACK_BTRFS=PASS" \
         "ALEMBIC_RUNTIME_QEMU_TEST=PASS"; do
         if ! grep -Fq "$marker" "$LOG"; then
           echo "FAIL: missing marker $marker" >&2

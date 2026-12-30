@@ -353,6 +353,218 @@ fn run_outsider_phase() -> Result<(), String> {
     Ok(())
 }
 
+fn run_loopback_btrfs_phase() -> Result<(), String> {
+    const LOOP_IMG: &str = "/tmp/alembic-loop.img";
+    const LOOP_MNT: &str = "/tmp/loop-btrfs";
+    const UNMOUNTED_DIR: &str = "/tmp/loop-unmounted";
+    const LOOP_OP_SOCK: &str = "/run/alembic/loop-op.sock";
+    const LOOP_PL_SOCK: &str = "/run/alembic/loop-pl.sock";
+
+    // 1. Failed-mount fail-closed: explicit `--driver btrfs` on tmpfs MUST exit non-zero
+    //    and never silently fall back to `dir` or create `state.json`.
+    fs::create_dir_all(UNMOUNTED_DIR).map_err(|e| e.to_string())?;
+    let (fail_code, fail_out) = run_cmd(
+        "/bin/alembicd",
+        &[
+            "--root",
+            UNMOUNTED_DIR,
+            "--driver",
+            "btrfs",
+            "--operator-sock",
+            LOOP_OP_SOCK,
+            "--planner-sock",
+            LOOP_PL_SOCK,
+            "--config",
+            CONFIG_PATH,
+        ],
+        None,
+    )?;
+    if fail_code == 0 {
+        return Err("expected alembicd --driver btrfs on tmpfs to fail closed".into());
+    }
+    if Path::new(UNMOUNTED_DIR).join("state.json").exists() {
+        return Err("failed --driver btrfs startup unexpectedly created state.json".into());
+    }
+    if !fail_out.contains("refusing to fall back to dir") {
+        return Err(format!(
+            "unexpected error output for failed-mount --driver btrfs:\n{fail_out}"
+        ));
+    }
+
+    // 2. Sparse 4 GiB loopback Btrfs (-O squota) image on 1.5 GiB tmpfs -> triggers real
+    //    sparse-overcommit warning in `alembicd doctor --json`.
+    let img_file = fs::File::create(LOOP_IMG).map_err(|e| format!("create loop img: {e}"))?;
+    img_file
+        .set_len(4 * 1024 * 1024 * 1024)
+        .map_err(|e| format!("set sparse loop img len: {e}"))?;
+    drop(img_file);
+
+    let (mkfs_code, mkfs_out) =
+        run_cmd("/bin/mkfs.btrfs", &["-f", "-O", "squota", LOOP_IMG], None)?;
+    if mkfs_code != 0 {
+        let _ = fs::remove_file(LOOP_IMG);
+        return Err(format!("mkfs.btrfs loopback failed:\n{mkfs_out}"));
+    }
+    fs::create_dir_all(LOOP_MNT).map_err(|e| e.to_string())?;
+    let (mnt_code, mnt_out) = run_cmd(
+        "/bin/mount",
+        &["-t", "btrfs", "-o", "loop", LOOP_IMG, LOOP_MNT],
+        None,
+    )?;
+    if mnt_code != 0 {
+        let _ = fs::remove_file(LOOP_IMG);
+        return Err(format!("mount loopback btrfs failed:\n{mnt_out}"));
+    }
+
+    let phase_res = (|| -> Result<(), String> {
+        let (doc_code, doc_out) = run_cmd(
+            "/bin/alembicd",
+            &[
+                "doctor",
+                "--root",
+                LOOP_MNT,
+                "--driver",
+                "btrfs",
+                "--config",
+                CONFIG_PATH,
+                "--json",
+            ],
+            None,
+        )?;
+        if doc_code != 0 {
+            return Err(format!(
+                "loopback doctor failed (exit {doc_code}):\n{doc_out}"
+            ));
+        }
+        let doc_json: serde_json::Value = serde_json::from_str(&doc_out)
+            .map_err(|e| format!("parse doctor json: {e}: {doc_out}"))?;
+        let checks = doc_json["checks"]
+            .as_array()
+            .ok_or_else(|| "doctor json missing checks array".to_string())?;
+        let storage_ok = checks
+            .iter()
+            .any(|c| c["name"] == "storage_driver" && c["status"] == "ok");
+        let loop_warn = checks
+            .iter()
+            .any(|c| c["name"] == "loopback_backing" && c["status"] == "warn");
+        if !storage_ok || !loop_warn {
+            return Err(format!(
+                "expected storage_driver=ok and loopback_backing=warn in doctor json:\n{doc_out}"
+            ));
+        }
+
+        // 3. Spawn alembicd with `--driver btrfs` on loopback image and prove squota ENOSPC.
+        let mut daemon = Command::new("/bin/alembicd")
+            .args([
+                "--root",
+                LOOP_MNT,
+                "--driver",
+                "btrfs",
+                "--operator-sock",
+                LOOP_OP_SOCK,
+                "--planner-sock",
+                LOOP_PL_SOCK,
+                "--config",
+                CONFIG_PATH,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("spawn loopback alembicd: {e}"))?;
+
+        let daemon_test = (|| -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if Path::new(LOOP_OP_SOCK).exists() && Path::new(LOOP_PL_SOCK).exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !Path::new(LOOP_OP_SOCK).exists() {
+                return Err("timed out waiting for loopback alembicd socket".into());
+            }
+            run_ctl(
+                LOOP_OP_SOCK,
+                &[
+                    "volumes",
+                    "init",
+                    "loop-work",
+                    "--mode",
+                    "branchable",
+                    "--sensitivity",
+                    "public",
+                    "--integrity",
+                    "trusted",
+                ],
+                None,
+            )?;
+            let fill_out = run_ctl(
+                LOOP_OP_SOCK,
+                &[
+                    "run",
+                    "--volume",
+                    "loop-work",
+                    "--no",
+                    "--",
+                    "/bin/busybox",
+                    "sh",
+                    "-c",
+                    "dd if=/dev/zero of=/var/lib/app/fill.bin bs=1M count=16",
+                ],
+                None,
+            )?;
+            if !fill_out.contains("No space left on device")
+                && !fill_out.contains("Disk quota exceeded")
+            {
+                return Err(format!(
+                    "expected loopback squota ENOSPC/EDQUOT:\n{fill_out}"
+                ));
+            }
+            let commit_out = run_ctl(
+                LOOP_OP_SOCK,
+                &[
+                    "run",
+                    "--volume",
+                    "loop-work",
+                    "--yes",
+                    "--",
+                    "/bin/busybox",
+                    "sh",
+                    "-c",
+                    "echo loop-ok > /var/lib/app/ok.txt",
+                ],
+                None,
+            )?;
+            if !commit_out.contains("Committed snapshot") {
+                return Err(format!(
+                    "loopback commit after squota ENOSPC failed:\n{commit_out}"
+                ));
+            }
+            Ok(())
+        })();
+
+        let pid_str = daemon.id().to_string();
+        let _ = run_cmd("/bin/busybox", &["kill", "-TERM", &pid_str], None);
+        let stop = daemon
+            .wait()
+            .map_err(|e| format!("wait loopback alembicd: {e}"))?;
+        daemon_test?;
+        if !stop.success() {
+            return Err(format!(
+                "loopback alembicd exited non-zero on SIGTERM: {stop}"
+            ));
+        }
+        Ok(())
+    })();
+
+    let _ = run_cmd("/bin/umount", &[LOOP_MNT], None);
+    let _ = fs::remove_file(LOOP_IMG);
+    phase_res?;
+    println!("ALEMBIC_RUNTIME_LOOPBACK_BTRFS=PASS");
+    Ok(())
+}
+
 fn run_root_suite() -> Result<(), String> {
     // 1. Move PID 1 out of root cgroup and delegate cpu/memory/pids into /sys/fs/cgroup/boxes.
     let boxes_dir =
@@ -584,6 +796,7 @@ fn run_root_suite() -> Result<(), String> {
             "alembicd exited non-zero on SIGTERM: {stop_status}"
         ));
     }
+    run_loopback_btrfs_phase()?;
     println!("ALEMBIC_RUNTIME_QEMU_TEST=PASS");
     Ok(())
 }
