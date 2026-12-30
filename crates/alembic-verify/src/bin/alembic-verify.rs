@@ -9,7 +9,9 @@ use std::process::ExitCode;
 use alembic::RuntimeAssets;
 use alembic_verify::oci::{oci_verify_assets, run_oci_verify};
 use alembic_verify::verify::{run_m1_verify, run_m2_verify, run_redteam_with};
-use alembic_verify::workflows::{run_workflows, run_workstation_dogfooding};
+use alembic_verify::workflows::{
+    run_planner_box_workflow, run_workflows, run_workstation_dogfooding,
+};
 use state_btrfs::{BtrfsDriver, DirCopyDriver};
 
 fn env_path(key: &str, default: &str) -> PathBuf {
@@ -126,14 +128,35 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        "workflows" => match parse_opts(rest).and_then(|o| match o.driver.as_str() {
-            "btrfs" => run_workflows(&o.root, BtrfsDriver, &assets).and_then(|()| {
-                run_workstation_dogfooding(&o.root.join("wf6"), BtrfsDriver, &assets)
-            }),
-            "dir" => run_workflows(&o.root, DirCopyDriver, &assets).and_then(|()| {
-                run_workstation_dogfooding(&o.root.join("wf6"), DirCopyDriver, &assets)
-            }),
-            other => Err(format!("unknown driver {other:?} (use btrfs or dir)")),
+        "workflows" => match parse_opts(rest).and_then(|o| {
+            let (fetcher_rootfs, _) = oci_verify_assets();
+            match o.driver.as_str() {
+                "btrfs" => run_workflows(&o.root, BtrfsDriver, &assets)
+                    .and_then(|()| {
+                        run_workstation_dogfooding(&o.root.join("wf6"), BtrfsDriver, &assets)
+                    })
+                    .and_then(|()| {
+                        run_planner_box_workflow(
+                            &o.root.join("wf7"),
+                            BtrfsDriver,
+                            &assets,
+                            &fetcher_rootfs,
+                        )
+                    }),
+                "dir" => run_workflows(&o.root, DirCopyDriver, &assets)
+                    .and_then(|()| {
+                        run_workstation_dogfooding(&o.root.join("wf6"), DirCopyDriver, &assets)
+                    })
+                    .and_then(|()| {
+                        run_planner_box_workflow(
+                            &o.root.join("wf7"),
+                            DirCopyDriver,
+                            &assets,
+                            &fetcher_rootfs,
+                        )
+                    }),
+                other => Err(format!("unknown driver {other:?} (use btrfs or dir)")),
+            }
         }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
