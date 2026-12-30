@@ -232,8 +232,19 @@ pub fn select_and_verify_slot(
             });
         }
 
-        let actual_seed_sha = sha256_file(seed_binary).map_err(|e| {
-            SlotVerifyError::Other(format!("hash seed binary {}: {e}", seed_binary.display()))
+        // Resolve read-only initramfs symlink (e.g. /bin/alembicd -> /nix/store/...) once so
+        // `atomic_install_verified_slot` can keep strict `O_NOFOLLOW` on untrusted upgrade inputs.
+        let resolved_seed = fs::canonicalize(seed_binary).map_err(|e| {
+            SlotVerifyError::Other(format!(
+                "canonicalize seed binary {}: {e}",
+                seed_binary.display()
+            ))
+        })?;
+        let actual_seed_sha = sha256_file(&resolved_seed).map_err(|e| {
+            SlotVerifyError::Other(format!(
+                "hash seed binary {}: {e}",
+                resolved_seed.display()
+            ))
         })?;
         if actual_seed_sha != seed_gen.image_sha256 {
             return Err(SlotVerifyError::Sha256Mismatch {
@@ -257,13 +268,15 @@ pub fn select_and_verify_slot(
                 )));
             }
         } else {
-            install_slot_artifact(seed_binary, &slot_a, &seed_gen.image_sha256).map_err(|e| {
-                SlotVerifyError::Other(format!(
-                    "install initial slot a artifact {} -> {}: {e}",
-                    seed_binary.display(),
-                    slot_a.display()
-                ))
-            })?;
+            install_slot_artifact(&resolved_seed, &slot_a, &seed_gen.image_sha256).map_err(
+                |e| {
+                    SlotVerifyError::Other(format!(
+                        "install initial slot a artifact {} -> {}: {e}",
+                        resolved_seed.display(),
+                        slot_a.display()
+                    ))
+                },
+            )?;
         }
         let installed_sha = sha256_file(&slot_a)
             .map_err(|e| SlotVerifyError::Other(format!("hash {}: {e}", slot_a.display())))?;
