@@ -255,6 +255,7 @@ in
             StateDirectoryMode = "0700";
             RuntimeDirectory = "alembic";
             RuntimeDirectoryMode = "0711";
+            UMask = "0077";
             CapabilityBoundingSet = [
               "CAP_SYS_ADMIN"
               "CAP_CHOWN"
@@ -302,19 +303,25 @@ in
           unitConfig = {
             ConditionPathExists = "!${cfg.loopbackBtrfs.imagePath}";
             DefaultDependencies = false;
+            RequiresMountsFor = [ (builtins.dirOf cfg.loopbackBtrfs.imagePath) ];
           };
           after = [ "local-fs-pre.target" ];
           before = [ "${lib.escapeSystemdPath cfg.stateDir}.mount" ];
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
+            UMask = "0077";
             ExecStart = pkgs.writeShellScript "alembic-loopback-init" ''
               set -euo pipefail
               tmp=${lib.escapeShellArg "${cfg.loopbackBtrfs.imagePath}.tmp"}
               img=${lib.escapeShellArg cfg.loopbackBtrfs.imagePath}
+              ${lib.getExe' pkgs.coreutils "mkdir"} -p "$(${lib.getExe' pkgs.coreutils "dirname"} "$img")"
               rm -f "$tmp"
+              ${lib.getExe' pkgs.coreutils "install"} -m 0600 /dev/null "$tmp"
               ${lib.getExe' pkgs.coreutils "truncate"} -s ${lib.escapeShellArg cfg.loopbackBtrfs.size} "$tmp"
               ${lib.getExe' pkgs.btrfs-progs "mkfs.btrfs"} -O squota "$tmp"
+              ${lib.getExe' pkgs.coreutils "chmod"} 0600 "$tmp"
+              ${lib.getExe' pkgs.coreutils "sync"} "$tmp"
               ${lib.getExe' pkgs.coreutils "mv"} "$tmp" "$img"
             '';
           };

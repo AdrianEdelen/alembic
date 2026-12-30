@@ -394,6 +394,11 @@ fn run_loopback_btrfs_phase() -> Result<(), String> {
     // 2. Sparse 4 GiB loopback Btrfs (-O squota) image on 1.5 GiB tmpfs -> triggers real
     //    sparse-overcommit warning in `alembicd doctor --json`.
     let img_file = fs::File::create(LOOP_IMG).map_err(|e| format!("create loop img: {e}"))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(LOOP_IMG, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 loop img: {e}"))?;
+    }
     img_file
         .set_len(4 * 1024 * 1024 * 1024)
         .map_err(|e| format!("set sparse loop img len: {e}"))?;

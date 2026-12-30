@@ -150,7 +150,7 @@ fn evaluate_loopback_backing(
     }
 }
 
-fn probe_loopback_backing(root: &Path, mountinfo: &str) -> Option<DoctorCheck> {
+fn loopback_backing_info(root: &Path, mountinfo: &str) -> Option<(String, PathBuf, fs::Metadata)> {
     let resolved = canonicalize_existing_prefix(root).unwrap_or_else(|| root.to_path_buf());
     let (_, source_dev) = mount_entry_for_path(&resolved, mountinfo)?;
     let loop_name = source_dev.strip_prefix("/dev/")?;
@@ -166,6 +166,64 @@ fn probe_loopback_backing(root: &Path, mountinfo: &str) -> Option<DoctorCheck> {
     }
     let backing_path = PathBuf::from(&backing_raw);
     let meta = fs::metadata(&backing_path).ok()?;
+    Some((source_dev, backing_path, meta))
+}
+
+/// Fail closed at `alembicd` startup if a loopback Btrfs backing file is group/world-accessible.
+pub fn check_loopback_backing_permissions(root: &Path) -> Result<(), String> {
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return Ok(());
+    };
+    let Some((_, backing_path, meta)) = loopback_backing_info(root, &mountinfo) else {
+        return Ok(());
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "loopback backing image {} has insecure mode {mode:04o}; expected 0600 (run chmod 0600)",
+            backing_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Recursively remove stale runtime directories (including Unix domain sockets) matching any
+/// prefix under `runtime_root` left behind after a prior `SIGKILL`/power loss.
+pub fn sweep_stale_runtime_dirs(runtime_root: &Path, prefixes: &[&str]) -> usize {
+    let Ok(entries) = fs::read_dir(runtime_root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !prefixes.iter().any(|p| name_str.starts_with(p)) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() && fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn probe_loopback_backing(root: &Path, mountinfo: &str) -> Option<DoctorCheck> {
+    let (source_dev, backing_path, meta) = loopback_backing_info(root, mountinfo)?;
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Some(DoctorCheck {
+            name: "loopback_backing".into(),
+            status: DoctorStatus::Fail,
+            detail: format!(
+                "{source_dev} -> {} has insecure mode {mode:04o} (expected 0600)",
+                backing_path.display()
+            ),
+        });
+    }
     let apparent = meta.len();
     let allocated = meta.blocks().saturating_mul(512);
     let parent = backing_path
@@ -1904,5 +1962,25 @@ mod tests {
             exec.execute(&req).unwrap_err(),
             BackendError::PolicyDenied(ref m) if m.contains("no secret_vault configured")
         ));
+    }
+
+    #[test]
+    fn sweep_stale_runtime_dirs_removes_socket_dirs_across_prefixes() {
+        let root = std::env::temp_dir().join(format!("alembic-sweep-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for name in ["run-1", "agent-2", "oci-fetcher-3", "keep-dir"] {
+            let d = root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            let sock = d.join("rootfs.sock");
+            let _ = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        }
+        let removed = sweep_stale_runtime_dirs(&root, &["run-", "agent-", "oci-fetcher-"]);
+        assert_eq!(removed, 3);
+        assert!(!root.join("run-1").exists());
+        assert!(!root.join("agent-2").exists());
+        assert!(!root.join("oci-fetcher-3").exists());
+        assert!(root.join("keep-dir").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

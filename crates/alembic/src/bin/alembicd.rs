@@ -13,8 +13,8 @@ use std::thread;
 use alembic::RuntimeAssets;
 use alembic::daemon::{
     DaemonConfig, DaemonImageManager, DaemonSecretManager, DriverKind, VmmWorkspaceExecutor,
-    bind_role_socket_with_group, default_transfer_limits, detect_driver, format_doctor_report,
-    run_doctor,
+    bind_role_socket_with_group, check_loopback_backing_permissions, default_transfer_limits,
+    detect_driver, format_doctor_report, run_doctor, sweep_stale_runtime_dirs,
 };
 use alembic_control_api::{
     ClientRole, ControlServer, current_euid, install_shutdown_handler, resolve_group_gid_from_etc,
@@ -181,6 +181,8 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         None => DaemonConfig::default(),
     };
 
+    check_loopback_backing_permissions(&opts.root)?;
+
     let mut state = StateManager::open(&opts.root, driver).map_err(|e| e.to_string())?;
     let quota_bytes = cfg.branch_quota_bytes.or_else(|| {
         env::var("ALEMBIC_BRANCH_QUOTA_BYTES")
@@ -219,8 +221,14 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     executor.allowed_rootfs = cfg.allowed_rootfs;
     executor.cgroup_strict = cfg.cgroup_strict.unwrap_or(true);
 
-    // Sweep stale per-run dirs left behind by a prior SIGKILL/crash.
-    let _ = sweep_stale_ram_dirs(&opts.root.join("runtime"), "run-");
+    // Sweep stale per-run dirs (including Unix domain sockets) left behind by a prior SIGKILL/crash.
+    let swept_rt = sweep_stale_runtime_dirs(
+        &opts.root.join("runtime"),
+        &["run-", "agent-", "oci-fetcher-"],
+    );
+    if swept_rt > 0 {
+        eprintln!("alembicd: swept {swept_rt} stale runtime dir(s) from prior crash");
+    }
 
     let mut secret_manager: Option<Arc<DaemonSecretManager>> = None;
     if let (Some(vault_path), Some(key_path)) = (&cfg.secrets_vault, &cfg.secrets_key_file) {
