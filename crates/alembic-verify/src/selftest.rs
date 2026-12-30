@@ -312,7 +312,7 @@ fn verify_live_cgroup_nonroot_vm(
 fn verify_btrfs_squota_enospc(state_root: &Path) -> Result<(), String> {
     let qtest_dir = state_root.join("branches").join("qtest");
     if qtest_dir.exists() {
-        let _ = BtrfsDriver.delete_subvol(&qtest_dir);
+        let _ = BtrfsDriver.delete_subvol(state_root, &qtest_dir);
     }
 
     BtrfsDriver
@@ -362,7 +362,7 @@ fn verify_btrfs_squota_enospc(state_root: &Path) -> Result<(), String> {
     })();
 
     let del_res = BtrfsDriver
-        .delete_subvol(&qtest_dir)
+        .delete_subvol(state_root, &qtest_dir)
         .map_err(|e| format!("selftest squota delete_subvol (qgroup destroy): {e}"));
 
     fill_result?;

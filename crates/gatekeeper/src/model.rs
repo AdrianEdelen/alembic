@@ -255,7 +255,8 @@ pub fn spec_hash(spec: &SystemSpec) -> String {
         volumes: &spec.volumes,
         workspace: &spec.workspace,
     };
-    let canonical = canonical_json(&topology).unwrap_or_default();
+    let canonical =
+        canonical_json(&topology).expect("SystemSpec topology serialization is infallible");
     let digest = Sha256::digest(canonical.as_bytes());
     encode_hex(&digest)
 }

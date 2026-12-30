@@ -16,6 +16,18 @@ pub const O_NOFOLLOW: i32 = 0o100000;
 #[cfg(not(target_arch = "aarch64"))]
 pub const O_NOFOLLOW: i32 = 0o400000;
 
+#[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+pub const O_NONBLOCK: i32 = 0o200;
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+pub const O_NONBLOCK: i32 = 0o40000;
+#[cfg(not(any(
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "sparc",
+    target_arch = "sparc64"
+)))]
+pub const O_NONBLOCK: i32 = 0o4000;
+
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -52,6 +64,20 @@ pub fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+pub fn decode_hex_vec(hex: &str) -> Result<Vec<u8>, String> {
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err("invalid hex length".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = decode_hex_nibble(pair[0]).ok_or_else(|| "invalid hex character".to_string())?;
+        let lo = decode_hex_nibble(pair[1]).ok_or_else(|| "invalid hex character".to_string())?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
 pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     OpenOptions::new()
         .read(true)
@@ -80,6 +106,8 @@ pub fn is_pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// Sweeps stale atomic-write temporary files matching `<prefix>*.tmp.<pid>.<seq>`.
+/// Skips entries with unparseable PIDs and preserves temp files owned by live processes.
 pub fn sweep_stale_tmps(dir: &Path, prefix: &str) -> io::Result<usize> {
     let mut removed = 0usize;
     let entries = match fs::read_dir(dir) {
@@ -93,8 +121,20 @@ pub fn sweep_stale_tmps(dir: &Path, prefix: &str) -> io::Result<usize> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with(prefix) && name_str.contains(".tmp.") {
-            let _ = fs::remove_file(entry.path());
+        if !name_str.starts_with(prefix) {
+            continue;
+        }
+        let Some((_, tail)) = name_str.rsplit_once(".tmp.") else {
+            continue;
+        };
+        let pid_str = tail.split('.').next().unwrap_or("");
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if is_pid_alive(pid) {
+            continue;
+        }
+        if fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
@@ -178,4 +218,60 @@ pub fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> io::Result<(
         serde_json::to_vec_pretty(value).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
     payload.push(b'\n');
     atomic_write_bytes(target, &payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "alembic-persist-{label}-{}-{}",
+                std::process::id(),
+                TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sweep_stale_tmps_preserves_live_and_malformed_and_removes_dead_pid() {
+        let tmp = TestDir::new("sweep");
+        let live = tmp
+            .0
+            .join(format!("state.json.tmp.{}.0", std::process::id()));
+        let dead = tmp.0.join("state.json.tmp.99999999.0");
+        let malformed = tmp.0.join("state.json.tmp.notapid.0");
+        let bare = tmp.0.join("state.json.tmp");
+        fs::write(&live, b"live").unwrap();
+        fs::write(&dead, b"dead").unwrap();
+        fs::write(&malformed, b"malformed").unwrap();
+        fs::write(&bare, b"bare").unwrap();
+
+        let removed = sweep_stale_tmps(&tmp.0, "state.json").unwrap();
+        assert_eq!(removed, 1);
+        assert!(live.exists());
+        assert!(malformed.exists());
+        assert!(bare.exists());
+        assert!(!dead.exists());
+    }
+
+    #[test]
+    fn decode_hex_vec_round_trips_and_rejects_bad_input() {
+        assert_eq!(decode_hex_vec("").unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_hex_vec("0aFf").unwrap(), vec![0x0a, 0xff]);
+        assert!(decode_hex_vec("abc").is_err());
+        assert!(decode_hex_vec("zz").is_err());
+    }
 }

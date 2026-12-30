@@ -5,11 +5,17 @@
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use http::{HeaderName, HeaderValue, StatusCode};
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_HEADERS: usize = 128;
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 64;
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 
 pub const HOP_HEADERS: &[&str] = &[
     "connection",
@@ -36,7 +42,7 @@ pub fn read_head<R: Read>(r: &mut R, overflow_code: u16) -> Result<Option<HeadBu
             return Ok(Some((buf, leftover)));
         }
         if buf.len() >= MAX_HEADER_BYTES {
-            return Err((overflow_code, "headers exceed 16 KiB limit"));
+            return Err((overflow_code, "headers exceed configured limit"));
         }
         let cap = (MAX_HEADER_BYTES - buf.len()).min(chunk.len());
         match r.read(&mut chunk[..cap]) {
@@ -159,6 +165,34 @@ pub fn is_hop_by_hop(name: &str, dynamic: &[&str]) -> bool {
         return false;
     }
     dynamic.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+pub fn relay_request_body<R: Read, W: Write>(
+    leftover: &[u8],
+    client: &mut R,
+    upstream: &mut W,
+    content_length: u64,
+    write_err_msg: &'static str,
+    read_err_msg: &'static str,
+) -> Result<(), HttpErr> {
+    let mut chain = io::Cursor::new(leftover).chain(client).take(content_length);
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        match chain.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                upstream.write_all(&buf[..n]).map_err(|_| (502, write_err_msg))?;
+                total += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err((400, read_err_msg)),
+        }
+    }
+    if total != content_length {
+        return Err((400, "truncated request body"));
+    }
+    Ok(())
 }
 
 pub struct ConnGuard(Arc<AtomicUsize>);

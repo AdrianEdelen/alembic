@@ -12,8 +12,10 @@ use std::thread;
 use std::time::Duration;
 
 use alembic_http1::{
-    HttpErr, MAX_HEADERS, OwnedHeaders, collect_connection_tokens, is_hop_by_hop, parse_response,
-    read_head, reject_bare_lf_or_nul, try_acquire_conn, validate_headers, write_error,
+    ACCEPT_ERROR_BACKOFF, ACCEPT_POLL_INTERVAL, DEFAULT_IO_TIMEOUT, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_CONCURRENT_CONNS, HttpErr, MAX_HEADERS, OwnedHeaders, collect_connection_tokens,
+    is_hop_by_hop, parse_response, read_head, reject_bare_lf_or_nul, relay_request_body,
+    try_acquire_conn, validate_headers, write_error,
 };
 use http::Method;
 use rustls::pki_types::ServerName;
@@ -21,9 +23,8 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 
 pub use alembic_http1::{MAX_HEADER_BYTES, MAX_HEADERS as EGRESS_MAX_HEADERS};
-pub const MAX_REQ_BODY_BYTES: u64 = 16 * 1024 * 1024;
-pub const MAX_RESP_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_CONCURRENT_CONNS: usize = 64;
+pub const MAX_REQ_BODY_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
+pub const MAX_RESP_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
 const ALLOWED_METHODS: &[&str] = &["GET", "POST", "HEAD", "PUT", "DELETE", "CONNECT"];
 
 // --- 1. Fail-Closed L7 Policy & Proxy-Side DNS / SSRF Defense ---
@@ -375,6 +376,8 @@ pub struct ProxyConfig {
     pub io_timeout: Duration,
     /// Maximum upstream HTTP response body size relayed per request (defaults to `MAX_RESP_BYTES`).
     pub max_resp_bytes: u64,
+    /// Maximum concurrent client connections handled by the proxy server.
+    pub max_concurrent: usize,
 }
 
 impl ProxyConfig {
@@ -384,8 +387,9 @@ impl ProxyConfig {
             extra_ca_pem: None,
             #[cfg(any(test, feature = "test-hooks"))]
             allow_private_ips_for_test: false,
-            io_timeout: Duration::from_secs(10),
+            io_timeout: DEFAULT_IO_TIMEOUT,
             max_resp_bytes: MAX_RESP_BYTES,
+            max_concurrent: DEFAULT_MAX_CONCURRENT_CONNS,
         }
     }
 
@@ -408,6 +412,15 @@ pub struct ProxyServer {
 }
 
 impl ProxyServer {
+    pub fn try_new(config: ProxyConfig, resolver: Arc<dyn DnsResolver>) -> io::Result<Self> {
+        let tls_config = build_tls_client_config(config.extra_ca_pem.as_deref())?;
+        Ok(Self {
+            config,
+            resolver,
+            tls_config: Some(tls_config),
+        })
+    }
+
     pub fn new(config: ProxyConfig, resolver: Arc<dyn DnsResolver>) -> Self {
         let tls_config = build_tls_client_config(config.extra_ca_pem.as_deref()).ok();
         Self {
@@ -429,7 +442,7 @@ impl ProxyServer {
     }
 
     fn serve_one<S: ClientStream>(&self, client: &mut S) -> Result<(), HttpErr> {
-        let Some((head_bytes, leftover)) = read_head(client, 400)? else {
+        let Some((head_bytes, leftover)) = read_head(client, 431)? else {
             return Ok(());
         };
         let req = parse_request(&head_bytes)?;
@@ -509,16 +522,17 @@ impl ProxyServer {
 
 pub fn serve_tcp(listener: TcpListener, server: Arc<ProxyServer>) -> io::Result<()> {
     let active = Arc::new(AtomicUsize::new(0));
+    let limit = server.config.max_concurrent;
     for conn in listener.incoming() {
         let stream = match conn {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("egress-proxy: transient tcp accept error: {e}");
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(ACCEPT_ERROR_BACKOFF);
                 continue;
             }
         };
-        let Some(guard) = try_acquire_conn(&active, MAX_CONCURRENT_CONNS) else {
+        let Some(guard) = try_acquire_conn(&active, limit) else {
             drop(stream);
             continue;
         };
@@ -531,10 +545,55 @@ pub fn serve_tcp(listener: TcpListener, server: Arc<ProxyServer>) -> io::Result<
     Ok(())
 }
 
+/// RAII handle owning a background Unix-socket egress proxy thread and optional socket path cleanup.
+pub struct EgressProxyHandle {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+    socket_path: Option<std::path::PathBuf>,
+}
+
+impl EgressProxyHandle {
+    pub fn spawn(listener: UnixListener, proxy: Arc<ProxyServer>) -> Self {
+        Self::spawn_with_path(listener, proxy, None)
+    }
+
+    pub fn spawn_with_path(
+        listener: UnixListener,
+        proxy: Arc<ProxyServer>,
+        socket_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_unix_listener_until(listener, proxy, flag);
+        });
+        Self {
+            shutdown,
+            thread: Some(handle),
+            socket_path,
+        }
+    }
+}
+
+impl Drop for EgressProxyHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(path) = &self.socket_path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub fn serve_unix(path: &Path, server: Arc<ProxyServer>) -> io::Result<()> {
+    let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    serve_unix_listener(listener, server)
+    let res = serve_unix_listener(listener, server);
+    let _ = fs::remove_file(path);
+    res
 }
 
 pub fn serve_unix_listener(listener: UnixListener, server: Arc<ProxyServer>) -> io::Result<()> {
@@ -548,6 +607,7 @@ pub fn serve_unix_listener_until(
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let active = Arc::new(AtomicUsize::new(0));
+    let limit = server.config.max_concurrent;
     while !shutdown.load(Ordering::Acquire) {
         let stream = match listener.accept() {
             Ok((s, _)) => {
@@ -555,16 +615,16 @@ pub fn serve_unix_listener_until(
                 s
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(ACCEPT_POLL_INTERVAL);
                 continue;
             }
             Err(e) => {
                 eprintln!("egress-proxy: transient unix accept error: {e}");
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(ACCEPT_ERROR_BACKOFF);
                 continue;
             }
         };
-        let Some(guard) = try_acquire_conn(&active, MAX_CONCURRENT_CONNS) else {
+        let Some(guard) = try_acquire_conn(&active, limit) else {
             drop(stream);
             continue;
         };
@@ -660,7 +720,14 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
         .write_all(out.as_bytes())
         .map_err(|_| (502, "upstream write or TLS handshake failed"))?;
     if req.content_length > 0 {
-        relay_request_body(leftover, client, upstream, req.content_length)?;
+        relay_request_body(
+            leftover,
+            client,
+            upstream,
+            req.content_length,
+            "upstream write failed",
+            "body read error",
+        )?;
     }
     let _ = upstream.flush();
 
@@ -709,48 +776,25 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
             && max_body > first as u64
         {
             let remaining = max_body - first as u64;
-            let copied = io::copy(&mut upstream.take(remaining), client)
-                .map_err(|_| (502, "upstream body relay error"))?;
-            if let Some(cl) = resp_cl
-                && (first as u64 + copied) < cl
-            {
-                eprintln!(
-                    "egress-proxy: upstream response body truncated ({} of {cl} bytes)",
-                    first as u64 + copied
-                );
-                return Err((502, "upstream response body truncated"));
+            match io::copy(&mut upstream.take(remaining), client) {
+                Ok(copied) => {
+                    if let Some(cl) = resp_cl
+                        && (first as u64 + copied) < cl
+                    {
+                        // Headers are already on the wire; close instead of injecting a second HTTP status.
+                        eprintln!(
+                            "egress-proxy: upstream response body truncated ({} of {cl} bytes)",
+                            first as u64 + copied
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("egress-proxy: upstream body relay error: {e}");
+                }
             }
         }
     }
     let _ = client.flush();
-    Ok(())
-}
-
-fn relay_request_body<R: Read, W: Write>(
-    leftover: &[u8],
-    client: &mut R,
-    upstream: &mut W,
-    content_length: u64,
-) -> Result<(), HttpErr> {
-    let mut chain = io::Cursor::new(leftover).chain(client).take(content_length);
-    let mut buf = [0u8; 8192];
-    let mut total = 0u64;
-    loop {
-        match chain.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                upstream
-                    .write_all(&buf[..n])
-                    .map_err(|_| (502, "upstream write failed"))?;
-                total += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err((400, "body read error")),
-        }
-    }
-    if total != content_length {
-        return Err((400, "truncated request body"));
-    }
     Ok(())
 }
 

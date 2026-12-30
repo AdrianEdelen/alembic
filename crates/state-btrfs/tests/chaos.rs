@@ -183,8 +183,8 @@ impl CoWDriver for MockQuotaDriver {
         self.inner.seal_ro(path)
     }
 
-    fn delete_subvol(&self, path: &Path) -> state_btrfs::Result<()> {
-        self.inner.delete_subvol(path)
+    fn delete_subvol(&self, root: &Path, path: &Path) -> state_btrfs::Result<()> {
+        self.inner.delete_subvol(root, path)
     }
 
     fn enable_quota(&self, root: &Path) -> state_btrfs::Result<()> {

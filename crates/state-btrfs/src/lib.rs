@@ -3,18 +3,20 @@
 pub mod diff;
 pub mod driver;
 
-use alembic_gatekeeper::persist::{AtomicFileLock, atomic_write_json, fsync_dir, is_pid_alive};
-use alembic_gatekeeper::{
-    HostPolicy, HostPolicyError, Integrity, Sensitivity, VolumeMode as GateVolumeMode, VolumeSpec,
+use alembic_gatekeeper::persist::{
+    AtomicFileLock, O_NOFOLLOW, atomic_write_json, fsync_dir, is_pid_alive, sweep_stale_tmps,
 };
+use alembic_gatekeeper::{HostPolicy, HostPolicyError, Integrity, Sensitivity, VolumeSpec};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub use alembic_gatekeeper::VolumeMode;
 pub use diff::{
     BranchPatch, DiffEntry, DiffKind, MAX_IMPORT_BYTES, MAX_PATCH_FILE_BYTES,
     MAX_PATCH_TOTAL_BYTES, copy_tree_safe, diff_trees, diff_trees_patch, find_hostile_entries,
@@ -22,18 +24,12 @@ pub use diff::{
 };
 use driver::fsync_tree;
 pub use driver::{
-    BtrfsDriver, CoWDriver, DirCopyDriver, build_btrfs_qgroup_destroy_args, build_btrfs_quota_args,
-    build_btrfs_quota_enable_args, build_btrfs_quota_enable_simple_args, parse_subvol_id,
+    BtrfsDriver, CoWDriver, DirCopyDriver, MAX_TREE_DEPTH, build_btrfs_qgroup_destroy_args,
+    build_btrfs_quota_args, build_btrfs_quota_enable_args, build_btrfs_quota_enable_simple_args,
+    parse_subvol_id,
 };
 
 pub type Result<T> = std::result::Result<T, StateError>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VolumeMode {
-    Exclusive,
-    Branchable,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "holder", rename_all = "snake_case")]
@@ -342,21 +338,6 @@ impl<D: CoWDriver> StateManager<D> {
         self.persist()
     }
 
-    /// Marks or clears whether `branch_id` was created by the untrusted Planner role,
-    /// persisted atomically under `CatalogLock`.
-    pub fn set_branch_created_by_planner(&mut self, branch_id: &str, v: bool) -> Result<()> {
-        validate_id(branch_id)?;
-        let _lock = CatalogLock::acquire(&self.root)?;
-        self.reload()?;
-        let branch = self
-            .catalog
-            .branches
-            .get_mut(branch_id)
-            .ok_or_else(|| StateError::NotFound(format!("branch {branch_id}")))?;
-        branch.created_by_planner = v;
-        self.persist()
-    }
-
     pub fn policy(&mut self) -> Result<HostPolicy> {
         let _lock = CatalogLock::acquire(&self.root)?;
         self.reload()?;
@@ -505,7 +486,7 @@ impl<D: CoWDriver> StateManager<D> {
         if let Some((sensitivity, integrity)) = labels {
             let spec = VolumeSpec {
                 id: name.to_string(),
-                mode: state_mode_to_gate(mode),
+                mode,
                 sensitivity,
                 integrity,
             };
@@ -675,7 +656,7 @@ impl<D: CoWDriver> StateManager<D> {
                 .enable_quota(&self.root)
                 .and_then(|()| self.driver.set_subvol_quota(&dst, limit_bytes))
         {
-            let _ = self.driver.delete_subvol(&dst);
+            let _ = self.driver.delete_subvol(&self.root, &dst);
             return Err(err);
         }
         fsync_dir(&self.root.join("branches"))?;
@@ -827,7 +808,7 @@ impl<D: CoWDriver> StateManager<D> {
         let dst = self.snapshot_path(&snap_id);
         self.driver.create_subvol(&dst)?;
         if let Err(err) = copy_tree_safe(host_dir, &dst) {
-            let _ = self.driver.delete_subvol(&dst);
+            let _ = self.driver.delete_subvol(&self.root, &dst);
             return Err(match err.kind() {
                 io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
                     StateError::PolicyViolation(err.to_string())
@@ -840,7 +821,7 @@ impl<D: CoWDriver> StateManager<D> {
             .and_then(|()| self.driver.seal_ro(&dst))
             .and_then(|()| fsync_dir(&self.root.join("snapshots")).map_err(StateError::Io))
         {
-            let _ = self.driver.delete_subvol(&dst);
+            let _ = self.driver.delete_subvol(&self.root, &dst);
             return Err(err);
         }
 
@@ -1079,7 +1060,7 @@ impl<D: CoWDriver> StateManager<D> {
 
         let branch_dir = self.branch_path(branch_id);
         if branch_dir.exists() {
-            self.driver.delete_subvol(&branch_dir)?;
+            self.driver.delete_subvol(&self.root, &branch_dir)?;
             fsync_dir(&self.root.join("branches"))?;
         }
 
@@ -1088,7 +1069,7 @@ impl<D: CoWDriver> StateManager<D> {
         {
             let snap_dir = self.snapshot_path(snap_id);
             if snap_dir.exists() {
-                self.driver.delete_subvol(&snap_dir)?;
+                self.driver.delete_subvol(&self.root, &snap_dir)?;
                 fsync_dir(&self.root.join("snapshots"))?;
             }
             self.catalog.snapshots.remove(snap_id);
@@ -1121,12 +1102,10 @@ impl<D: CoWDriver> StateManager<D> {
         let _lock = CatalogLock::acquire(&self.root)?;
         self.reload()?;
 
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "state.json.tmp" || name.starts_with("state.json.tmp.") {
-                let _ = fs::remove_file(entry.path());
-            }
+        let _ = sweep_stale_tmps(&self.root, "state.json");
+        let bare_tmp = self.root.join("state.json.tmp");
+        if bare_tmp.exists() {
+            let _ = fs::remove_file(&bare_tmp);
         }
 
         let mut dropped_branches = Vec::new();
@@ -1146,7 +1125,7 @@ impl<D: CoWDriver> StateManager<D> {
             }
             let branch_dir = self.branch_path(&branch.id);
             if branch_dir.exists() {
-                self.driver.delete_subvol(&branch_dir)?;
+                self.driver.delete_subvol(&self.root, &branch_dir)?;
             }
             if let Some(ref snap_id) = branch.sealed_snap {
                 let retained = self
@@ -1158,7 +1137,7 @@ impl<D: CoWDriver> StateManager<D> {
                 if !self.is_head(snap_id) && !retained {
                     let snap_dir = self.snapshot_path(snap_id);
                     if snap_dir.exists() {
-                        self.driver.delete_subvol(&snap_dir)?;
+                        self.driver.delete_subvol(&self.root, &snap_dir)?;
                     }
                     self.catalog.snapshots.remove(snap_id);
                 }
@@ -1216,7 +1195,7 @@ impl<D: CoWDriver> StateManager<D> {
             if is_orphan(&name) {
                 let path = entry.path();
                 if fs::symlink_metadata(&path)?.file_type().is_dir() {
-                    self.driver.delete_subvol(&path)?;
+                    self.driver.delete_subvol(&self.root, &path)?;
                 } else {
                     fs::remove_file(&path)?;
                 }
@@ -1346,13 +1325,6 @@ fn validate_id(id: &str) -> Result<()> {
     alembic_gatekeeper::validate_id(id).map_err(|_| StateError::InvalidId(id.to_string()))
 }
 
-fn state_mode_to_gate(mode: VolumeMode) -> GateVolumeMode {
-    match mode {
-        VolumeMode::Exclusive => GateVolumeMode::Exclusive,
-        VolumeMode::Branchable => GateVolumeMode::Branchable,
-    }
-}
-
 fn reconcile_policy_locked(catalog: &mut Catalog) -> Result<usize> {
     let missing: Vec<VolumeSpec> = catalog
         .volumes
@@ -1360,7 +1332,7 @@ fn reconcile_policy_locked(catalog: &mut Catalog) -> Result<usize> {
         .filter(|live_vol| !catalog.policy.volumes.iter().any(|v| v.id == live_vol.name))
         .map(|live_vol| VolumeSpec {
             id: live_vol.name.clone(),
-            mode: state_mode_to_gate(live_vol.mode),
+            mode: live_vol.mode,
             sensitivity: Sensitivity::Sensitive,
             integrity: Integrity::Untrusted,
         })
@@ -1396,16 +1368,31 @@ fn dir_has_entries(dir: &Path) -> bool {
 
 fn read_catalog(root: &Path) -> Result<Catalog> {
     let path = root.join("state.json");
-    if !path.exists() {
-        if dir_has_entries(&root.join("snapshots")) || dir_has_entries(&root.join("branches")) {
-            return Err(StateError::PolicyViolation(
-                "state.json is missing while snapshots/ or branches/ is non-empty; refusing to start with empty catalog to prevent data loss"
-                    .into(),
-            ));
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if dir_has_entries(&root.join("snapshots")) || dir_has_entries(&root.join("branches")) {
+                return Err(StateError::PolicyViolation(
+                    "state.json is missing while snapshots/ or branches/ is non-empty; refusing to start with empty catalog to prevent data loss"
+                        .into(),
+                ));
+            }
+            return Ok(Catalog::default());
         }
-        return Ok(Catalog::default());
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(StateError::PolicyViolation(
+            "state.json must be a regular file (symlink/special file rejected)".into(),
+        ));
     }
-    let catalog: Catalog = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    let catalog: Catalog = serde_json::from_slice(&raw)?;
     catalog.policy.validate()?;
     Ok(catalog)
 }
@@ -1427,17 +1414,50 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "alembic-state-test-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "alembic-state-test-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::ffi::OsStr> for TestDir {
+        fn as_ref(&self) -> &std::ffi::OsStr {
+            self.0.as_os_str()
+        }
+    }
+
+    fn temp_dir(label: &str) -> TestDir {
+        TestDir::new(label)
     }
 
     #[test]

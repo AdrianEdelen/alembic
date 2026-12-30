@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use alembic_gatekeeper::{
-    AdmissionDecision, SystemSpec, admit_workspace_with_keys, decode_hex_array,
+    AdmissionDecision, SystemSpec, admit_workspace_with_keys, parse_pubkey_hex,
 };
 
 const TRUSTED_KEYS_FILENAME: &str = "trusted_override_pubkeys.json";
@@ -18,9 +18,9 @@ fn load_trusted_pubkeys(path: &Path) -> Result<Vec<[u8; 32]>, String> {
         .map_err(|e| format!("failed to parse trusted keys '{}': {e}", path.display()))?;
     let mut keys = Vec::with_capacity(hex_keys.len());
     for (idx, hex) in hex_keys.iter().enumerate() {
-        let key = decode_hex_array::<32>(hex).ok_or_else(|| {
+        let key = parse_pubkey_hex(hex).map_err(|e| {
             format!(
-                "invalid 64-char hex Ed25519 pubkey at index {idx} in '{}'",
+                "invalid Ed25519 pubkey at index {idx} in '{}': {e}",
                 path.display()
             )
         })?;

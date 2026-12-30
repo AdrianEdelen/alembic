@@ -1,4 +1,4 @@
-use alembic_gatekeeper::persist::O_NOFOLLOW;
+use alembic_gatekeeper::persist::{O_NOFOLLOW, fsync_dir};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
@@ -7,14 +7,14 @@ use std::process::Command;
 
 use crate::{Result, StateError};
 
-const MAX_TREE_DEPTH: usize = 64;
+pub const MAX_TREE_DEPTH: usize = 64;
 
 /// Narrow CoW storage driver boundary with optional Btrfs qgroup quotas.
 pub trait CoWDriver {
     fn create_subvol(&self, path: &Path) -> Result<()>;
     fn snapshot(&self, src: &Path, dst: &Path, readonly: bool) -> Result<()>;
     fn seal_ro(&self, path: &Path) -> Result<()>;
-    fn delete_subvol(&self, path: &Path) -> Result<()>;
+    fn delete_subvol(&self, root: &Path, path: &Path) -> Result<()>;
 
     fn enable_quota(&self, _root: &Path) -> Result<()> {
         Ok(())
@@ -132,7 +132,7 @@ impl CoWDriver for BtrfsDriver {
         )
     }
 
-    fn delete_subvol(&self, path: &Path) -> Result<()> {
+    fn delete_subvol(&self, root: &Path, path: &Path) -> Result<()> {
         let subvol_id = Command::new("btrfs")
             .args(["subvolume", "show"])
             .arg(path)
@@ -148,14 +148,9 @@ impl CoWDriver for BtrfsDriver {
         )?;
 
         if let Some(id) = subvol_id {
-            let fs_root = path
-                .parent()
-                .and_then(|p| p.parent())
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("/var/lib/alembic"));
             let qgroupid = format!("0/{id}");
             let _ = Command::new("btrfs")
-                .args(build_btrfs_qgroup_destroy_args(&qgroupid, fs_root))
+                .args(build_btrfs_qgroup_destroy_args(&qgroupid, root))
                 .output();
         }
         Ok(())
@@ -230,7 +225,7 @@ impl CoWDriver for DirCopyDriver {
         Ok(())
     }
 
-    fn delete_subvol(&self, path: &Path) -> Result<()> {
+    fn delete_subvol(&self, _root: &Path, path: &Path) -> Result<()> {
         if path.exists() {
             set_tree_readonly(path, false)?;
             fs::remove_dir_all(path)?;
@@ -310,15 +305,6 @@ fn set_tree_readonly(path: &Path, readonly: bool) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Flushes a directory entry table to durable storage.
-pub(crate) fn fsync_dir(dir: &Path) -> io::Result<()> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(dir)?
-        .sync_all()
 }
 
 /// Recursively fsyncs all regular files and directories under `root` without following symlinks.

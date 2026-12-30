@@ -1,4 +1,4 @@
-use alembic_gatekeeper::persist::O_NOFOLLOW;
+use alembic_gatekeeper::persist::{O_NOFOLLOW, O_NONBLOCK};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
@@ -6,11 +6,9 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-const O_NONBLOCK: i32 = 0o4000;
-
 use serde::{Deserialize, Serialize};
 
-pub const MAX_DIFF_DEPTH: usize = 64;
+pub const MAX_DIFF_DEPTH: usize = crate::driver::MAX_TREE_DEPTH;
 pub const MAX_DIFF_ENTRIES: usize = 10_000;
 pub const MAX_IMPORT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_PATCH_FILE_BYTES: u64 = 256 * 1024;
@@ -975,17 +973,44 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "alembic-diff-test-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "alembic-diff-test-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    fn temp_dir(label: &str) -> TestDir {
+        TestDir::new(label)
     }
 
     #[test]
@@ -1047,7 +1072,8 @@ mod tests {
         assert!(copy_tree_safe(Path::new("relative/dir"), &dst).is_err());
 
         // Symlinked root rejected.
-        let link_root = temp_dir("import-root-parent").join("sym");
+        let link_parent = temp_dir("import-root-parent");
+        let link_root = link_parent.join("sym");
         symlink(&src, &link_root).unwrap();
         let dst2 = temp_dir("import-dst2");
         assert!(copy_tree_safe(&link_root, &dst2).is_err());

@@ -387,8 +387,22 @@ fn cli_seal_list_verify_roundtrip_and_tamper_detection() {
     let key_path = tmp.path().join("master.key");
     let key = SecretVault::generate_key();
     fs::write(&key_path, hex_encode(&*key)).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
 
     let bin = env!("CARGO_BIN_EXE_alembic-secrets");
+    let open_key = Command::new(bin)
+        .args([
+            "--vault",
+            vault_path.to_str().unwrap(),
+            "--key-file",
+            key_path.to_str().unwrap(),
+            "verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(!open_key.status.success(), "world-readable key must fail closed");
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
     let plaintext = b"cli-secret-never-echo-me";
 
     let mut child = Command::new(bin)

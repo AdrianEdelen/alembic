@@ -9,18 +9,20 @@ use std::thread;
 use std::time::Duration;
 
 use alembic_http1::{
-    HttpErr, MAX_HEADERS, OwnedHeaders, collect_connection_tokens, is_hop_by_hop, parse_response,
-    read_head, reject_bare_lf_or_nul, try_acquire_conn, validate_headers, write_error,
+    ACCEPT_ERROR_BACKOFF, DEFAULT_IO_TIMEOUT as HTTP_DEFAULT_IO_TIMEOUT, DEFAULT_MAX_BODY_BYTES,
+    DEFAULT_MAX_CONCURRENT_CONNS, HttpErr, MAX_HEADERS, OwnedHeaders, collect_connection_tokens,
+    is_hop_by_hop, parse_response, read_head, reject_bare_lf_or_nul, relay_request_body,
+    try_acquire_conn, validate_headers, write_error,
 };
 use alembic_vmm::vsock::vsock_connect;
 use http::Method;
 use serde::{Deserialize, Serialize};
 
 pub use alembic_http1::MAX_HEADER_BYTES;
-pub const MAX_REQ_BODY_BYTES: u64 = 16 * 1024 * 1024;
-pub const MAX_RESP_BYTES: u64 = 16 * 1024 * 1024;
-pub const DEFAULT_MAX_CONCURRENT: usize = 64;
-pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub const MAX_REQ_BODY_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
+pub const MAX_RESP_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
+pub const DEFAULT_MAX_CONCURRENT: usize = DEFAULT_MAX_CONCURRENT_CONNS;
+pub const DEFAULT_IO_TIMEOUT: Duration = HTTP_DEFAULT_IO_TIMEOUT;
 
 const ALLOWED_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE"];
 
@@ -262,7 +264,7 @@ fn parse_content_length(
                 .parse::<u64>()
                 .map_err(|_| (bad_code, "bad Content-Length"))?;
             if parsed > max_bytes {
-                return Err((too_large_code, "body exceeds 16 MiB limit"));
+                return Err((too_large_code, "body exceeds configured limit"));
             }
             cl = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
@@ -320,34 +322,6 @@ fn parse_request(raw: &[u8]) -> Result<Request, HttpErr> {
     })
 }
 
-fn relay_request_body<R: Read, W: Write>(
-    leftover: &[u8],
-    client: &mut R,
-    upstream: &mut W,
-    content_length: u64,
-) -> Result<(), HttpErr> {
-    let mut chain = io::Cursor::new(leftover).chain(client).take(content_length);
-    let mut buf = [0u8; 8192];
-    let mut total = 0u64;
-    loop {
-        match chain.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                upstream
-                    .write_all(&buf[..n])
-                    .map_err(|_| (502, "vsock backend write failed"))?;
-                total += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err((400, "request body read error")),
-        }
-    }
-    if total != content_length {
-        return Err((400, "truncated request body"));
-    }
-    Ok(())
-}
-
 // --- 3. Layer 2 Ingress Reverse Proxy Server (TCP -> AF_VSOCK) ---
 
 pub struct IngressServer {
@@ -402,7 +376,14 @@ impl IngressServer {
             .write_all(out.as_bytes())
             .map_err(|_| (502, "vsock backend write failed"))?;
         if req.content_length > 0 {
-            relay_request_body(&leftover, client, &mut upstream, req.content_length)?;
+            relay_request_body(
+                &leftover,
+                client,
+                &mut upstream,
+                req.content_length,
+                "vsock backend write failed",
+                "request body read error",
+            )?;
         }
         let _ = upstream.flush();
 
@@ -474,7 +455,7 @@ pub fn serve_tcp(listener: TcpListener, server: Arc<IngressServer>) -> io::Resul
             Ok(s) => s,
             Err(e) => {
                 eprintln!("ingress-proxy: transient tcp accept error: {e}");
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(ACCEPT_ERROR_BACKOFF);
                 continue;
             }
         };

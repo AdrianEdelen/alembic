@@ -371,10 +371,17 @@ fn http_smuggling_and_parser_attacks_are_rejected() {
 
     for (name, payload) in attacks {
         let (status, resp) = send_raw(proxy, payload);
-        assert!(
-            status == 400 || status == 403,
-            "smuggling attack '{name}' must return 400 or 403, got {status}: {resp}"
-        );
+        if *name == "oversized headers > 16 KiB" {
+            assert_eq!(
+                status, 431,
+                "smuggling attack '{name}' must return 431, got {status}: {resp}"
+            );
+        } else {
+            assert!(
+                status == 400 || status == 403,
+                "smuggling attack '{name}' must return 400 or 403, got {status}: {resp}"
+            );
+        }
     }
 }
 
@@ -893,4 +900,53 @@ fn https_egress_verifies_ca_and_hostname_and_supports_connect_tunnel() {
         inner_resp.starts_with("HTTP/1.1 200") && inner_resp.ends_with("tls-ok"),
         "CONNECT TLS tunnel failed: {inner_resp}"
     );
+}
+
+#[test]
+fn truncated_upstream_body_does_not_inject_502_mid_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind trunc upstream");
+    let up_port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial");
+            let _ = s.flush();
+        }
+    });
+
+    let mut cfg = ProxyConfig::new(EgressPolicy {
+        policy_id: "trunc".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "trunc.example".into(),
+            port: up_port,
+            allow_connect: false,
+        }],
+    });
+    cfg.allow_private_ips_for_test = true;
+    let resolver: Arc<dyn DnsResolver> =
+        Arc::new(|_: &str, _: u16| Ok(vec!["127.0.0.1".parse().unwrap()]));
+    let proxy = spawn_proxy(cfg, resolver);
+    let req = format!(
+        "GET http://trunc.example:{up_port}/data HTTP/1.1\r\nHost: trunc.example:{up_port}\r\n\r\n"
+    );
+    let (st, resp) = send_raw(proxy, req.as_bytes());
+    assert_eq!(st, 200, "initial status must remain 200: {resp}");
+    assert!(resp.contains("partial"), "partial bytes should arrive: {resp}");
+    assert!(
+        !resp.contains("HTTP/1.1 502"),
+        "proxy must never inject a second HTTP status mid-body: {resp}"
+    );
+}
+
+#[test]
+fn proxy_try_new_rejects_invalid_extra_ca_pem() {
+    let mut cfg = ProxyConfig::new(EgressPolicy {
+        policy_id: "ca".into(),
+        allowed_targets: vec![],
+    });
+    cfg.extra_ca_pem = Some(b"not a valid pem".to_vec());
+    let resolver: Arc<dyn DnsResolver> =
+        Arc::new(|_: &str, _: u16| Ok(vec!["127.0.0.1".parse().unwrap()]));
+    assert!(ProxyServer::try_new(cfg, resolver).is_err());
 }

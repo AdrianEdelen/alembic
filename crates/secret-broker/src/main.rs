@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fs;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use alembic_secret_broker::{SecretVault, decode_key_bytes, read_catalog};
+use alembic_gatekeeper::persist::O_NOFOLLOW;
+use alembic_secret_broker::{
+    KEY_LEN, MAX_SECRET_VALUE_BYTES, SecretVault, decode_key_bytes, read_catalog,
+};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
@@ -61,14 +65,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         Some("seal") if cmd.len() == 4 && cmd[2] == "--consumer" => {
-            const MAX_SECRET_BYTES: u64 = 1024 * 1024;
+            let max_bytes = MAX_SECRET_VALUE_BYTES as u64;
             let mut plain = Zeroizing::new(Vec::new());
             io::stdin()
-                .take(MAX_SECRET_BYTES + 1)
+                .take(max_bytes + 1)
                 .read_to_end(&mut plain)
                 .map_err(|e| format!("stdin read failed: {e}"))?;
-            if plain.len() as u64 > MAX_SECRET_BYTES {
-                return Err(format!("secret exceeds {MAX_SECRET_BYTES} byte limit"));
+            if plain.len() as u64 > max_bytes {
+                return Err(format!("secret exceeds {max_bytes} byte limit"));
             }
             let mut v = SecretVault::open(&vault_path, load_key(key_file.as_deref())?)
                 .map_err(|e| e.to_string())?;
@@ -90,8 +94,27 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn load_key(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>, String> {
+fn load_key(path: Option<&Path>) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
     let p = path.ok_or("missing --key-file <file>")?;
-    let raw = Zeroizing::new(fs::read(p).map_err(|e| format!("key read failed: {e}"))?);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(p)
+        .map_err(|e| format!("key read failed: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("key metadata failed: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("key file {} must be a regular file", p.display()));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "key file {} permissions too open (require mode 0600 or 0400)",
+            p.display()
+        ));
+    }
+    let mut raw = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut raw)
+        .map_err(|e| format!("key read failed: {e}"))?;
     decode_key_bytes(&raw).map_err(|e| e.to_string())
 }

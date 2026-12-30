@@ -8,7 +8,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use alembic_gatekeeper::persist::{
-    AtomicFileLock, O_NOFOLLOW, atomic_write_json, encode_hex, is_pid_alive, lock_path_for,
+    AtomicFileLock, O_NOFOLLOW, atomic_write_json, decode_hex_vec, encode_hex, is_pid_alive,
+    lock_path_for,
 };
 
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng, Payload};
@@ -18,7 +19,11 @@ use zeroize::Zeroizing;
 
 pub const VAULT_VERSION: u32 = 1;
 const NONCE_LEN: usize = 12;
-const KEY_LEN: usize = 32;
+pub const KEY_LEN: usize = 32;
+pub const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_RAM_ROOT: &str = "/run/alembic/secrets-ram";
+pub const RAM_DIR_PREFIX: &str = "alembic-sec-";
+const ELOOP: i32 = 40;
 
 pub type Result<T> = std::result::Result<T, SecretError>;
 
@@ -96,7 +101,7 @@ pub fn read_catalog(path: impl AsRef<Path>) -> Result<VaultCatalog> {
                 entries: BTreeMap::new(),
             });
         }
-        Err(e) if e.raw_os_error() == Some(40) => {
+        Err(e) if e.raw_os_error() == Some(ELOOP) => {
             return Err(SecretError::UnsafePath(
                 "vault must be a regular file (symlink rejected)".into(),
             ));
@@ -186,9 +191,10 @@ pub fn sweep_stale_ram_dirs(ram_root: &Path, prefix: &str) -> usize {
             continue;
         };
         let pid_part = rest.split('-').next().unwrap_or("");
-        if let Ok(pid) = pid_part.parse::<u32>()
-            && is_pid_alive(pid)
-        {
+        let Ok(pid) = pid_part.parse::<u32>() else {
+            continue;
+        };
+        if is_pid_alive(pid) {
             continue;
         }
         let dir = entry.path();
@@ -560,30 +566,54 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(s: &str) -> Result<Vec<u8>> {
-    if !s.is_ascii() || !s.len().is_multiple_of(2) {
-        return Err(SecretError::CorruptVault(
-            "invalid hex length or encoding".into(),
-        ));
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16)
-                .map_err(|_| SecretError::CorruptVault("invalid hex character".into()))
-        })
-        .collect()
+    decode_hex_vec(s).map_err(SecretError::CorruptVault)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "alembic-sec-{name}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sweep_stale_ram_dirs_skips_unparseable_and_live_pids() {
+        let tmp = TestDir::new("sweep-skip");
+        let malformed = tmp.0.join("alembic-sec-notapid-0");
+        let live = tmp.0.join(format!("alembic-sec-{}-0", std::process::id()));
+        let dead = tmp.0.join("alembic-sec-99999999-0");
+        fs::create_dir(&malformed).unwrap();
+        fs::create_dir(&live).unwrap();
+        fs::create_dir(&dead).unwrap();
+
+        let swept = sweep_stale_ram_dirs(&tmp.0, RAM_DIR_PREFIX);
+        assert_eq!(swept, 1);
+        assert!(malformed.exists());
+        assert!(live.exists());
+        assert!(!dead.exists());
+    }
+
     #[test]
     fn remove_deletes_secret_atomically_and_returns_false_when_missing() {
-        let dir = std::env::temp_dir().join(format!("alembic-sec-rm-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let vault_path = dir.join("vault.json");
+        let tmp = TestDir::new("rm");
+        let vault_path = tmp.0.join("vault.json");
         let key = SecretVault::generate_key();
         let mut vault = SecretVault::open(&vault_path, key).unwrap();
 
@@ -596,7 +626,5 @@ mod tests {
             vault.unseal_for_consumer("api-key", "agent-1", &["api-key"]),
             Err(SecretError::NotFound(_))
         ));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

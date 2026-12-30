@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::persist::decode_hex_array;
 
-const MAX_ID_LEN: usize = 64;
+pub const MAX_ID_LEN: usize = 64;
 
 /// Validate an identifier for volumes, secrets, services, pipes, branches, and policy IDs.
 ///
@@ -240,13 +240,6 @@ impl HostPolicy {
         } else {
             self.volumes.push(volume);
         }
-        Ok(())
-    }
-
-    /// Remove an authoritative volume definition if present.
-    pub fn remove_volume(&mut self, id: &str) -> Result<(), HostPolicyError> {
-        check_id("volume", id)?;
-        self.volumes.retain(|v| v.id != id);
         Ok(())
     }
 
