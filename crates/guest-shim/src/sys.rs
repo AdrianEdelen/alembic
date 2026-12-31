@@ -31,11 +31,13 @@ const IFF_RUNNING: i16 = 0x40;
 
 const O_RDWR: i32 = 2;
 const O_NOCTTY: i32 = 0o400;
+const O_NOFOLLOW: i32 = 0o400000;
 const O_CLOEXEC: i32 = 0o2000000;
 const TIOCSCTTY: u64 = 0x540e;
 const TIOCGPTN: u64 = 0x8004_5430;
 const TIOCSPTLCK: u64 = 0x4004_5431;
 
+const EINTR: i32 = 4;
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const EINVAL: i32 = 22;
@@ -113,7 +115,7 @@ unsafe extern "C" {
     fn setgid(gid: u32) -> i32;
     fn setuid(uid: u32) -> i32;
     fn open(path: *const i8, flags: i32, ...) -> i32;
-    fn chown(path: *const i8, uid: u32, gid: u32) -> i32;
+    fn lchown(path: *const i8, uid: u32, gid: u32) -> i32;
     fn fchown(fd: i32, uid: u32, gid: u32) -> i32;
     fn fchmod(fd: i32, mode: u32) -> i32;
     fn setsid() -> i32;
@@ -317,20 +319,26 @@ impl VsockListener {
     }
 
     pub fn accept(&self) -> io::Result<VsockStream> {
-        // SAFETY: Accepting on a valid listening `AF_VSOCK` fd with null peer addr and `SOCK_CLOEXEC`.
-        let raw: RawFd = unsafe {
-            accept4(
-                self.0.as_raw_fd(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                SOCK_CLOEXEC,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            // SAFETY: Accepting on a valid listening `AF_VSOCK` fd with null peer addr and `SOCK_CLOEXEC`.
+            let raw: RawFd = unsafe {
+                accept4(
+                    self.0.as_raw_fd(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    SOCK_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            // SAFETY: `raw` is a freshly accepted valid fd.
+            return Ok(VsockStream(unsafe { OwnedFd::from_raw_fd(raw) }));
         }
-        // SAFETY: `raw` is a freshly accepted valid fd.
-        Ok(VsockStream(unsafe { OwnedFd::from_raw_fd(raw) }))
     }
 }
 
@@ -378,24 +386,34 @@ impl VsockStream {
 
 impl Read for VsockStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: `buf` is valid writable memory of length `buf.len()`.
-        let n = unsafe { read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
+        loop {
+            // SAFETY: `buf` is valid writable memory of length `buf.len()`.
+            let n = unsafe { read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
         }
     }
 }
 
 impl Write for VsockStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // SAFETY: `buf` is valid readable memory of length `buf.len()`.
-        let n = unsafe { write(self.0.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
-        if n < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(n as usize)
+        loop {
+            // SAFETY: `buf` is valid readable memory of length `buf.len()`.
+            let n = unsafe { write(self.0.as_raw_fd(), buf.as_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
         }
     }
 
@@ -516,8 +534,13 @@ pub fn open_guest_pty() -> io::Result<GuestPty> {
     }
 
     let slave_path = cstr(&format!("/dev/pts/{pty_num}"))?;
-    // SAFETY: `slave_path` is a valid NUL-terminated `/dev/pts/<N>` path.
-    let slave_raw = unsafe { open(slave_path.as_ptr(), O_RDWR | O_NOCTTY | O_CLOEXEC) };
+    // SAFETY: `slave_path` is a valid NUL-terminated `/dev/pts/<N>` path; `O_NOFOLLOW` prevents symlink traversal.
+    let slave_raw = unsafe {
+        open(
+            slave_path.as_ptr(),
+            O_RDWR | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC,
+        )
+    };
     if slave_raw < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -547,14 +570,14 @@ pub fn open_guest_pty() -> io::Result<GuestPty> {
     })
 }
 
-/// Set ownership of `path` to `UNTRUSTED_UID:UNTRUSTED_GID` (`65534:65534`).
+/// Set ownership of `path` itself (never following symlinks) to `UNTRUSTED_UID:UNTRUSTED_GID` (`65534:65534`).
 pub fn chown_untrusted(path: &Path) -> io::Result<()> {
     let s = path
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF-8 path"))?;
     let cpath = cstr(s)?;
-    // SAFETY: `cpath` is a valid NUL-terminated path and UID/GID are scalars.
-    if unsafe { chown(cpath.as_ptr(), UNTRUSTED_UID, UNTRUSTED_GID) } == 0 {
+    // SAFETY: `cpath` is a valid NUL-terminated path and UID/GID are scalars; `lchown` never follows symlinks.
+    if unsafe { lchown(cpath.as_ptr(), UNTRUSTED_UID, UNTRUSTED_GID) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())

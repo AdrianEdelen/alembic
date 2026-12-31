@@ -12,6 +12,7 @@ const MS_MOVE: u64 = 0x2000;
 const RB_POWER_OFF: i32 = 0x4321_fedc_u32 as i32;
 const WNOHANG: i32 = 1;
 
+const EINTR: i32 = 4;
 const EBUSY: i32 = 16;
 const EEXIST: i32 = 17;
 const ENODEV: i32 = 19;
@@ -161,6 +162,8 @@ pub fn reap_zombies() -> usize {
         let pid = unsafe { waitpid(-1, &mut status, WNOHANG) };
         if pid > 0 {
             reaped += 1;
+        } else if pid < 0 && io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+            continue;
         } else {
             break;
         }
