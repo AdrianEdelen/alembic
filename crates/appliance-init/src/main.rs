@@ -38,7 +38,6 @@ const CONTROL_SOCK: &str = "/run/alembic/control.sock";
 const PLANNER_SOCK: &str = "/run/alembic/planner.sock";
 const OS_UPDATE_SOCK: &str = "/run/alembic/os-update.sock";
 const SEED_ALEMBICD_BIN: &str = "/bin/alembicd";
-const ALEMBIC_CLI_BIN: &str = "/bin/alembic";
 const AB_VERIFYING_KEY_FILE: &str = "/etc/alembic/ab-verifying-key.hex";
 const AB_MIN_SECURITY_VERSION_FILE: &str = "/etc/alembic/ab-min-security-version";
 const SEED_GEN_META_FILE: &str = "/opt/alembic/seed-gen.json";
@@ -250,33 +249,25 @@ fn run() -> Result<(), String> {
             let _ = os_update_thread.join();
         }
         BootMode::Demo => {
-            let status = Command::new(ALEMBIC_CLI_BIN)
-                .args([
-                    "demo",
-                    "--root",
-                    STATE_ROOT,
-                    "--driver",
-                    state_driver.as_str(),
-                ])
+            if !Path::new(TEST_RUNNER_BIN).exists() {
+                return Err(format!(
+                    "demo mode requested, but {TEST_RUNNER_BIN} is not present in this image"
+                ));
+            }
+            let status = Command::new(TEST_RUNNER_BIN)
                 .envs(env_vars)
                 .status()
-                .map_err(|e| format!("spawn {ALEMBIC_CLI_BIN} demo: {e}"))?;
+                .map_err(|e| format!("spawn {TEST_RUNNER_BIN}: {e}"))?;
             let code = status.code().unwrap_or(1);
             println!("ALEMBIC_APPLIANCE_DEMO_EXIT={code}");
             let _ = io::stdout().flush();
         }
         BootMode::Shell => {
-            let _ = Command::new(ALEMBIC_CLI_BIN)
-                .args([
-                    "shell",
-                    "--root",
-                    STATE_ROOT,
-                    "--driver",
-                    state_driver.as_str(),
-                ])
+            let _ = Command::new("/bin/sh")
+                .env("ALEMBIC_CONTROL_SOCK", CONTROL_SOCK)
                 .envs(env_vars)
                 .status()
-                .map_err(|e| format!("spawn {ALEMBIC_CLI_BIN} shell: {e}"))?;
+                .map_err(|e| format!("spawn /bin/sh: {e}"))?;
         }
     }
 

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod demo;
 pub mod oci;
 pub mod runtime_selftest;
 pub mod selftest;

@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 use alembic::{
     AlembicError, CommitPolicy, EphemeralRunner, Result, RuntimeAssets, VmmEphemeralRunner,
     WorkspaceOutcome, WorkspaceRuntime, current_epoch_s, format_diff_line, run_gated_workspace,
-    run_gated_workspace_with_runtime, wait_for_vsock_http,
+    run_gated_workspace_with_runtime,
 };
+use crate::demo::wait_for_vsock_http;
 use alembic_egress_proxy::{
     AllowedTarget, EgressPolicy, ProxyConfig, ProxyServer, serve_unix_listener_until,
 };

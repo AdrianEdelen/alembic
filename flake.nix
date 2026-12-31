@@ -129,7 +129,6 @@
       alembicPkg = mkCratePkg "alembic" {
         nativeBuildInputs = [ pkgs.makeWrapper ];
         postInstall = ''
-          wrapProgram $out/bin/alembic ${alembicEnvWrapperArgs}
           wrapProgram $out/bin/alembicd ${alembicEnvWrapperArgs}
         '';
       };

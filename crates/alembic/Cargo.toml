@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 homepage.workspace = true
-description = "Unified Layer 1 supervisor and Stage 1 vertical-slice CLI for Alembic"
+description = "Unified Layer 1 supervisor and host daemon (alembicd) for Alembic"
+
+[[bin]]
+name = "alembicd"
+path = "src/bin/alembicd.rs"
 
 [features]
 test-hooks = ["alembic-egress-proxy/test-hooks", "alembic-oci-fetcher/test-hooks"]

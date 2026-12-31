@@ -1,4 +1,4 @@
-//! Stage 1 vertical-slice live KVM demo (`alembic demo`).
+//! Stage 1 vertical-slice live KVM demo (`alembic-verify demo`).
 
 #![forbid(unsafe_code)]
 
@@ -7,6 +7,10 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use alembic::{
+    AlembicError, CommitPolicy, Result, RuntimeAssets, VmmEphemeralRunner, WorkspaceOutcome,
+    current_epoch_s, run_gated_workspace,
+};
 use alembic_gatekeeper::{
     EgressClass, Integrity, MountIntent, MountSpec, Sensitivity, ServiceSpec, SystemSpec,
     VolumeMode as GateVolumeMode, VolumeSpec, WorkspaceReq,
@@ -15,12 +19,7 @@ use alembic_vmm::vsock::vsock_http_get;
 use alembic_vmm::{BoxConfig, ResourceLimits, StateMount, VsockBridge, boot_box, stop_box};
 use state_btrfs::{BranchIntent, CoWDriver, StateManager, VolumeMode as StateVolumeMode};
 
-use crate::{
-    AlembicError, CommitPolicy, Result, RuntimeAssets, VmmEphemeralRunner, WorkspaceOutcome,
-    current_epoch_s, run_gated_workspace,
-};
-
-/// Summary printed by `alembic demo` after executing the full Stage 1 Exit Gate.
+/// Summary printed by `alembic-verify demo` after executing the full Stage 1 Exit Gate.
 #[derive(Debug)]
 pub struct DemoReport {
     pub service_response_body: String,

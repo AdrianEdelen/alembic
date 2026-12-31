@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 pub mod daemon;
-pub mod demo;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -33,8 +32,6 @@ use state_btrfs::{
     BranchIntent, CoWDriver, DiffEntry, DiffKind, Lease, StateError, StateManager,
     VolumeMode as StateVolumeMode,
 };
-
-pub use demo::{DemoReport, run_stage1_demo, wait_for_vsock_http};
 
 #[derive(Debug)]
 pub enum AlembicError {

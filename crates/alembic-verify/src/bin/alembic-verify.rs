@@ -1,12 +1,15 @@
-//! Off-TCB live KVM verification CLI (`redteam`, `m1-verify`, `m2-verify`).
+//! Off-TCB live KVM verification CLI (`demo`, `check`, `redteam`, `m1-verify`, `m2-verify`, `oci-verify`, `workflows`).
 
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use alembic::RuntimeAssets;
+use alembic::{CommitPolicy, RuntimeAssets, WorkspaceOutcome, format_diff_line};
+use alembic_gatekeeper::{SystemSpec, admit_workspace};
+use alembic_verify::demo::run_stage1_demo;
 use alembic_verify::oci::{oci_verify_assets, run_oci_verify};
 use alembic_verify::verify::{run_m1_verify, run_m2_verify, run_redteam_with};
 use alembic_verify::workflows::{
@@ -23,12 +26,14 @@ fn env_path(key: &str, default: &str) -> PathBuf {
 struct CliOpts {
     root: PathBuf,
     driver: String,
+    policy: CommitPolicy,
 }
 
 fn parse_opts(args: &[String]) -> Result<CliOpts, String> {
     let mut opts = CliOpts {
         root: env_path("ALEMBIC_STATE_ROOT", "/var/lib/alembic"),
         driver: env::var("ALEMBIC_STATE_DRIVER").unwrap_or_else(|_| "dir".into()),
+        policy: CommitPolicy::Commit,
     };
     let mut i = 0;
     while i < args.len() {
@@ -41,6 +46,14 @@ fn parse_opts(args: &[String]) -> Result<CliOpts, String> {
                 opts.driver = args[i + 1].clone();
                 i += 2;
             }
+            "--commit" => {
+                opts.policy = CommitPolicy::Commit;
+                i += 1;
+            }
+            "--discard" => {
+                opts.policy = CommitPolicy::Discard;
+                i += 1;
+            }
             other => return Err(format!("unknown flag: {other}")),
         }
     }
@@ -51,12 +64,85 @@ fn print_usage() {
     eprintln!(
         "Alembic Off-TCB Live KVM Verification CLI\n\
          Usage:\n\
+         \x20 alembic-verify demo [--root <dir>] [--driver btrfs|dir] [--discard]\n\
+         \x20 alembic-verify check <spec.json>\n\
          \x20 alembic-verify redteam [--root <dir>] [--driver btrfs|dir]\n\
          \x20 alembic-verify m1-verify [--root <dir>]\n\
          \x20 alembic-verify m2-verify [--root <dir>] [--driver btrfs|dir]\n\
          \x20 alembic-verify oci-verify [--root <dir>] [--driver btrfs|dir]\n\
          \x20 alembic-verify workflows [--root <dir>] [--driver btrfs|dir]"
     );
+}
+
+fn run_demo_cmd(
+    root: &Path,
+    driver: &str,
+    assets: &RuntimeAssets,
+    policy: CommitPolicy,
+) -> Result<(), String> {
+    let report = match driver {
+        "btrfs" => run_stage1_demo(root, BtrfsDriver, assets, policy),
+        "dir" => run_stage1_demo(root, DirCopyDriver, assets, policy),
+        other => return Err(format!("unknown driver {other:?} (use btrfs or dir)")),
+    }
+    .map_err(|e| e.to_string())?;
+
+    println!("=== Alembic Stage 1 Demo ===");
+    println!("[1/3] notes-svc over AF_VSOCK: {:?}", report.service_response_body);
+    println!(
+        "[2/3] Denied exfil workspace (hash={}): branches_after={}",
+        report.rejected_spec_hash, report.branches_after_rejection
+    );
+    for r in &report.rejected_reasons {
+        println!("      - {r}");
+    }
+    match &report.workspace_outcome {
+        WorkspaceOutcome::Committed {
+            branch_id,
+            new_snapshot,
+            exit_code,
+            diff,
+            ..
+        } => {
+            println!("      exit={exit_code}, branch={branch_id}, COMMITTED -> {new_snapshot}");
+            for d in diff {
+                println!("    {}", format_diff_line(d));
+            }
+        }
+        WorkspaceOutcome::Discarded {
+            branch_id,
+            exit_code,
+            diff,
+            ..
+        } => {
+            println!("      exit={exit_code}, branch={branch_id}, DISCARDED (zero drift)");
+            for d in diff {
+                println!("    {}", format_diff_line(d));
+            }
+        }
+        WorkspaceOutcome::Denied(d) => println!("      unexpectedly denied: {:?}", d.reasons),
+    }
+    println!(
+        "Final HEAD: {} (hello.txt = {:?})",
+        report.final_head_snapshot, report.final_hello_txt
+    );
+    Ok(())
+}
+
+fn run_check_cmd(path: &str) -> Result<bool, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let spec: SystemSpec = serde_json::from_str(&raw).map_err(|e| format!("parse {path}: {e}"))?;
+    let decision = admit_workspace(&spec);
+    if decision.admitted {
+        println!("ADMIT spec_hash={}", decision.spec_hash);
+        Ok(true)
+    } else {
+        println!("DENY spec_hash={}", decision.spec_hash);
+        for r in &decision.reasons {
+            println!("  - {r}");
+        }
+        Ok(false)
+    }
 }
 
 fn main() -> ExitCode {
@@ -68,6 +154,29 @@ fn main() -> ExitCode {
 
     let assets = RuntimeAssets::from_env();
     match cmd.as_str() {
+        "demo" => match parse_opts(rest)
+            .and_then(|o| run_demo_cmd(&o.root, &o.driver, &assets, o.policy))
+        {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "check" => match rest.first().map(String::as_str) {
+            Some(path) => match run_check_cmd(path) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::from(2),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            },
+            None => {
+                eprintln!("usage: alembic-verify check <spec.json>");
+                ExitCode::from(1)
+            }
+        },
         "redteam" => match parse_opts(rest).and_then(|o| match o.driver.as_str() {
             "btrfs" => run_redteam_with(&o.root, BtrfsDriver, &assets),
             "dir" => run_redteam_with(&o.root, DirCopyDriver, &assets),
