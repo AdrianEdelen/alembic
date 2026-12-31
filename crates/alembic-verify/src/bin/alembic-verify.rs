@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use alembic::{CommitPolicy, RuntimeAssets, WorkspaceOutcome, format_diff_line};
 use alembic_gatekeeper::{SystemSpec, admit_workspace};
+use alembic_verify::bench::run_bench;
 use alembic_verify::demo::run_stage1_demo;
 use alembic_verify::oci::{oci_verify_assets, run_oci_verify};
 use alembic_verify::verify::{run_m1_verify, run_m2_verify, run_redteam_with};
@@ -240,6 +241,59 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        "bench" => {
+            let mut runs = 5usize;
+            let mut files = 20_000usize;
+            let mut filtered = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--runs" => {
+                        let Some(v) = rest.get(i + 1) else {
+                            eprintln!("error: --runs requires a number");
+                            return ExitCode::from(2);
+                        };
+                        match v.parse::<usize>().ok().filter(|&n| n > 0) {
+                            Some(n) => runs = n,
+                            None => {
+                                eprintln!("error: invalid --runs value {v:?}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--files" => {
+                        let Some(v) = rest.get(i + 1) else {
+                            eprintln!("error: --files requires a number");
+                            return ExitCode::from(2);
+                        };
+                        match v.parse::<usize>() {
+                            Ok(n) => files = n,
+                            Err(_) => {
+                                eprintln!("error: invalid --files value {v:?}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                        i += 2;
+                    }
+                    _ => {
+                        filtered.push(rest[i].clone());
+                        i += 1;
+                    }
+                }
+            }
+            match parse_opts(&filtered).and_then(|o| match o.driver.as_str() {
+                "btrfs" => run_bench(&o.root, BtrfsDriver, &assets, runs, files),
+                "dir" => run_bench(&o.root, DirCopyDriver, &assets, runs, files),
+                other => Err(format!("unknown driver {other:?} (use btrfs or dir)")),
+            }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "workflows" => match parse_opts(rest).and_then(|o| {
             let (fetcher_rootfs, _) = oci_verify_assets();
             match o.driver.as_str() {
