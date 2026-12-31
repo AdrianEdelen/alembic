@@ -1706,11 +1706,13 @@ fn run_planner_taint_fuzz(count: usize, lean_script: &Path) -> Result<(), String
                             .map(|_| vol_pool[rng.pick(vol_pool.len())].clone())
                             .collect();
                         let dry = rng.coin();
-                        outs.push(if check_planner_workspace_taint(&st, &eg, &vols, dry).is_ok() {
-                            "ok"
-                        } else {
-                            "deny"
-                        });
+                        outs.push(
+                            if check_planner_workspace_taint(&st, &eg, &vols, dry).is_ok() {
+                                "ok"
+                            } else {
+                                "deny"
+                            },
+                        );
                         step_jsons.push(serde_json::json!({
                             "op": "check_ws",
                             "egress": eg,

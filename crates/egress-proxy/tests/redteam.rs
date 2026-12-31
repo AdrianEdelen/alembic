@@ -1390,7 +1390,12 @@ fn exhaustive_ssrf_ipv4_mapped_ipv6_and_redirect_matrix() {
             "IP {ip} must be blocked"
         );
     }
-    for pub_ip in ["1.1.1.1", "8.8.8.8", "::ffff:8.8.8.8", "2606:4700:4700::1111"] {
+    for pub_ip in [
+        "1.1.1.1",
+        "8.8.8.8",
+        "::ffff:8.8.8.8",
+        "2606:4700:4700::1111",
+    ] {
         let parsed: std::net::IpAddr = pub_ip.parse().unwrap();
         assert!(
             alembic_egress_proxy::is_public_routable_ip(parsed),

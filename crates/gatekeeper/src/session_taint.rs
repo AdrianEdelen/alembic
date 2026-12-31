@@ -129,9 +129,7 @@ pub fn check_agent_session_start(
             any_untr |= vol.untrusted;
         }
         if any_sens && any_untr {
-            return Err(
-                "online Planner Box cannot combine Sensitive and Untrusted volumes".into(),
-            );
+            return Err("online Planner Box cannot combine Sensitive and Untrusted volumes".into());
         }
     }
     Ok(())

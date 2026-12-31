@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use alembic_gatekeeper::persist::{decode_hex_vec, encode_hex};
 use alembic_gatekeeper::{
     EgressClass, HostPolicyError, Integrity, MountIntent, MountSpec, Sensitivity, SessionGrant,
-    VolumeTaintInfo, WorkspaceReq, admit_workspace_with_keys, check_agent_session_start, validate_id,
+    VolumeTaintInfo, WorkspaceReq, admit_workspace_with_keys, check_agent_session_start,
+    validate_id,
 };
 use serde::Serialize;
 use state_btrfs::{
