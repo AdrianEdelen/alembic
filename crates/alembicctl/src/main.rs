@@ -44,6 +44,13 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(alembicctl::CliError::PolicyDeniedPrinted) => ExitCode::FAILURE,
+        Err(alembicctl::CliError::AgentExited {
+            session_id,
+            exit_code,
+        }) => {
+            eprintln!("alembicctl: agent session {session_id} exited with code {exit_code}");
+            ExitCode::from(exit_code.clamp(1, 255) as u8)
+        }
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE

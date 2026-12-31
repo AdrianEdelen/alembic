@@ -1487,6 +1487,115 @@ fn agent_cli_validates_flags_and_streams_io() {
         "hi ",
     )
     .unwrap();
-    assert_eq!(out.0, "hi OK\n");
+    assert_eq!(out.0, "hi OK\n\x1b[0m\x1b[?25h\x1b[?1049l\x1b[?2004l");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn commit_cmd_and_run_diff_terminal_sanitization() {
+    use alembic_control_api::{ControlRequest, ControlResponse, ControlResult};
+    use alembic_gatekeeper::{Integrity, MountIntent, MountSpec, WorkspaceReq};
+    use state_btrfs::BranchIntent;
+
+    struct DirtyOutputExec;
+    impl WorkspaceExecutor for DirtyOutputExec {
+        fn execute(
+            &self,
+            req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, alembic_control_api::BackendError> {
+            fs::write(
+                req.branch_path.join("note.txt"),
+                "ok\x1b]52;c;ZXZpbA==\x07\x1b[3J\x1b[32mclean\x1b[0m\n",
+            )
+            .unwrap();
+            Ok(WorkspaceExecOutcome {
+                exit_code: 0,
+                output: "hi\x1b]52;c;ZXZpbA==\x07\x1bP1$r\x1b\\\x1b[32mSAFE\x1b[0m\n".into(),
+            })
+        }
+    }
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("alembicctl-commit-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    let sock = root.join("control.sock");
+    let server = Arc::new(ControlServer::new(state).with_executor(Arc::new(DirtyOutputExec)));
+    let listener = UnixListener::bind(&sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+    });
+
+    run_cli(
+        &sock,
+        &[
+            "volumes",
+            "init",
+            "repo",
+            "--sensitivity",
+            "sensitive",
+            "--integrity",
+            "trusted",
+        ],
+        "",
+    )
+    .unwrap();
+
+    // Run without committing so we can inspect sanitized diff then commit via `alembicctl commit`.
+    let (run_out, _) = run_cli(
+        &sock,
+        &[
+            "run", "--volume", "repo", "--branch", "b-term", "--no", "--", "true",
+        ],
+        "",
+    )
+    .unwrap();
+    assert!(run_out.contains("\x1b[32mSAFE\x1b[0m"));
+    assert!(!run_out.contains("ZXZpbA=="));
+    assert!(!run_out.contains("\x1bP1$r"));
+
+    // Create a commit-intent branch directly to test `alembicctl diff` and `alembicctl commit`.
+    let br_resp = alembic_control_api::call_unix(
+        &sock,
+        &ControlRequest::BranchVolume {
+            volume: "repo".into(),
+            branch_id: "b-commit".into(),
+            intent: BranchIntent::Commit,
+            workspace: WorkspaceReq {
+                id: "ws-dirty".into(),
+                integrity: Integrity::Untrusted,
+                egress: EgressClass::None,
+                mounts: vec![MountSpec {
+                    volume_id: "repo".into(),
+                    intent: MountIntent::BranchCommit,
+                    branch_id: Some("b-commit".into()),
+                }],
+                secrets: vec![],
+            },
+            override_grant: None,
+        },
+    )
+    .unwrap();
+    let br_path = match br_resp {
+        ControlResponse::Ok {
+            result: ControlResult::BranchVolume { path, .. },
+        } => PathBuf::from(path),
+        other => panic!("unexpected branch resp: {other:?}"),
+    };
+    fs::write(
+        br_path.join("evil.txt"),
+        "a\x1b]52;c;ZXZpbA==\x07\x1b[3Jb\n",
+    )
+    .unwrap();
+
+    let (diff_out, _) = run_cli(&sock, &["diff", "b-commit"], "").unwrap();
+    assert!(!diff_out.contains("ZXZpbA=="));
+    assert!(!diff_out.contains("\x1b[3J"));
+    assert!(diff_out.contains("ab"));
+
+    let (commit_out, _) =
+        run_cli(&sock, &["commit", "repo", "b-commit", "--declassify"], "").unwrap();
+    assert!(commit_out.contains("Committed branch 'b-commit'"));
+    assert!(commit_out.contains("tainted=false"));
     let _ = fs::remove_dir_all(&root);
 }

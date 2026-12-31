@@ -27,9 +27,8 @@ use alembic_gatekeeper::{
 use ed25519_dalek::SigningKey;
 use serde::Serialize;
 use state_btrfs::{
-    Branch, BranchIntent, DiffEntry, Lease, MAX_IMPORT_BYTES, MAX_IMPORT_ENTRIES, MAX_TREE_DEPTH,
-    STREAM_CHUNK_BYTES, Snapshot, Volume, VolumeMode, open_regular_nofollow,
-    validate_rel_path_strict,
+    Branch, BranchIntent, DiffEntry, Lease, MAX_TREE_DEPTH, STREAM_CHUNK_BYTES, Snapshot, Volume,
+    VolumeMode, open_regular_nofollow, validate_rel_path_strict,
 };
 use zeroize::Zeroizing;
 
@@ -52,6 +51,10 @@ pub enum CliError {
     },
     PolicyDenied(String),
     PolicyDeniedPrinted,
+    AgentExited {
+        session_id: String,
+        exit_code: i32,
+    },
 }
 
 impl fmt::Display for CliError {
@@ -64,8 +67,17 @@ impl fmt::Display for CliError {
             }
             Self::PolicyDenied(msg) => write!(f, "policy denied: {msg}"),
             Self::PolicyDeniedPrinted => write!(f, "policy denied"),
+            Self::AgentExited {
+                session_id,
+                exit_code,
+            } => write!(f, "agent session {session_id} exited with code {exit_code}"),
         }
     }
+}
+
+fn sanitize_for_terminal(s: &str) -> String {
+    let mut san = alembic_vmm::PtySanitizer::new();
+    String::from_utf8_lossy(&san.push(s.as_bytes())).into_owned()
 }
 
 impl std::error::Error for CliError {}
@@ -109,6 +121,11 @@ pub enum Command {
     },
     Diff {
         branch_id: String,
+    },
+    Commit {
+        volume: String,
+        branch_id: String,
+        declassify: bool,
     },
     SecretList,
     SecretSet {
@@ -197,6 +214,7 @@ pub fn usage_text() -> &'static str {
            [--egress-allow <host:port>]... [--integrity untrusted|trusted] [--secret <id>]...\n\
            [--override <grant.json>] [--rootfs <alias>] [--timeout <secs>] [--yes|--no] [--declassify] -- <cmd...>\n\
        diff <branch-id>\n\
+       commit <volume> <branch-id> [--declassify]\n\
        rewind <volume> <snapshot>\n\
        discard <branch-id>\n\
        secret list\n\
@@ -360,6 +378,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCli, CliError> {
         "label" => parse_label_cmd(&rest[1..])?,
         "run" => parse_run_cmd(&rest[1..])?,
         "diff" => parse_diff_cmd(&rest[1..])?,
+        "commit" => parse_commit_cmd(&rest[1..])?,
         "rewind" => parse_rewind_cmd(&rest[1..])?,
         "discard" => parse_discard_cmd(&rest[1..])?,
         "secret" => parse_secret_cmd(&rest[1..])?,
@@ -822,6 +841,34 @@ fn default_image_alias(image_ref: &str) -> String {
     let trimmed = out.trim_matches(|c| c == '-' || c == '.');
     let chosen = if trimmed.is_empty() { "image" } else { trimmed };
     chosen.chars().take(MAX_ID_LEN).collect()
+}
+
+fn parse_commit_cmd(args: &[String]) -> Result<Command, CliError> {
+    let mut positionals = Vec::new();
+    let mut declassify = false;
+    for a in args {
+        if a == "--declassify" {
+            declassify = true;
+        } else if a.starts_with('-') {
+            return Err(CliError::Usage(format!("unknown flag for commit: {a}")));
+        } else {
+            positionals.push(a.clone());
+        }
+    }
+    if positionals.len() != 2 {
+        return Err(CliError::Usage(
+            "commit requires <volume> <branch-id> [--declassify]".into(),
+        ));
+    }
+    validate_id(&positionals[0])
+        .map_err(|e| CliError::Usage(format!("invalid volume {:?}: {e}", positionals[0])))?;
+    validate_id(&positionals[1])
+        .map_err(|e| CliError::Usage(format!("invalid branch_id {:?}: {e}", positionals[1])))?;
+    Ok(Command::Commit {
+        volume: positionals[0].clone(),
+        branch_id: positionals[1].clone(),
+        declassify,
+    })
 }
 
 fn parse_agent_cmd(args: &[String]) -> Result<Command, CliError> {
@@ -1507,13 +1554,17 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
 
     let mut streamed_any = false;
     let mut streamed_ended_nl = true;
+    let mut stream_sanitizer = alembic_vmm::PtySanitizer::new();
     let rpc_res = if stream {
         let resp = call_unix_streaming(&global.socket, &run_req, |chunk| {
             if !chunk.is_empty() {
                 streamed_any = true;
-                streamed_ended_nl = chunk.ends_with('\n');
-                let _ = out.write_all(chunk.as_bytes());
-                let _ = out.flush();
+                let clean = stream_sanitizer.push(chunk.as_bytes());
+                if !clean.is_empty() {
+                    streamed_ended_nl = clean.ends_with(b"\n");
+                    let _ = out.write_all(&clean);
+                    let _ = out.flush();
+                }
             }
         })
         .map_err(|e| {
@@ -1595,8 +1646,9 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
                 writeln!(out).map_err(|e| CliError::Io(e.to_string()))?;
             }
         } else if !output.is_empty() {
-            write!(out, "{output}").map_err(|e| CliError::Io(e.to_string()))?;
-            if !output.ends_with('\n') {
+            let clean = sanitize_for_terminal(&output);
+            write!(out, "{clean}").map_err(|e| CliError::Io(e.to_string()))?;
+            if !clean.ends_with('\n') {
                 writeln!(out).map_err(|e| CliError::Io(e.to_string()))?;
             }
         }
@@ -1963,34 +2015,27 @@ fn handle_volumes_import<W: Write>(
             host_dir.display()
         )));
     }
-    let byte_cap = max_bytes.unwrap_or(MAX_IMPORT_BYTES).min(MAX_IMPORT_BYTES);
-    let entry_cap = max_entries
-        .unwrap_or(MAX_IMPORT_ENTRIES)
-        .min(MAX_IMPORT_ENTRIES);
+    // Let the server enforce its configured TransferLimits ceiling instead of clamping client-side.
+    let byte_cap = max_bytes.unwrap_or(u64::MAX);
+    let entry_cap = max_entries.unwrap_or(usize::MAX);
     let mut matcher = IgnoreMatcher::from_excludes(&excludes);
     let mut entries = 0usize;
     let mut bytes = 0u64;
 
-    let resp = call_unix_import(
-        &global.socket,
-        &volume,
-        Some(byte_cap),
-        Some(entry_cap),
-        |emit| {
-            stream_dir_for_import(
-                &host_dir,
-                "",
-                0,
-                &mut matcher,
-                no_gitignore,
-                byte_cap,
-                entry_cap,
-                &mut entries,
-                &mut bytes,
-                emit,
-            )
-        },
-    )
+    let resp = call_unix_import(&global.socket, &volume, max_bytes, max_entries, |emit| {
+        stream_dir_for_import(
+            &host_dir,
+            "",
+            0,
+            &mut matcher,
+            no_gitignore,
+            byte_cap,
+            entry_cap,
+            &mut entries,
+            &mut bytes,
+            emit,
+        )
+    })
     .map_err(|e| {
         if matches!(
             e.kind(),
@@ -2137,19 +2182,13 @@ impl ExportWriter {
                         format!("refusing setuid/setgid export dir {path:?}"),
                     ));
                 }
-                if self.entries >= MAX_IMPORT_ENTRIES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "export entry count exceeds local limit",
-                    ));
-                }
                 let (parts, dst) = self.resolve_target(&path)?;
                 fs::create_dir(&dst)?;
                 fs::set_permissions(&dst, fs::Permissions::from_mode((mode & 0o777) | 0o700))?;
                 if parts.len() == 1 {
                     self.created_top_level.push(dst);
                 }
-                self.entries += 1;
+                self.entries = self.entries.saturating_add(1);
                 Ok(())
             }
             ControlResponse::ExportFileBegin { path, mode, size } => {
@@ -2165,20 +2204,10 @@ impl ExportWriter {
                         format!("refusing setuid/setgid export file {path:?}"),
                     ));
                 }
-                if self.entries >= MAX_IMPORT_ENTRIES {
+                if self.bytes.checked_add(size).is_none() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "export entry count exceeds local limit",
-                    ));
-                }
-                if self
-                    .bytes
-                    .checked_add(size)
-                    .is_none_or(|t| t > MAX_IMPORT_BYTES)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "export exceeds local byte limit",
+                        "export byte counter overflow",
                     ));
                 }
                 let (parts, dst) = self.resolve_target(&path)?;
@@ -2373,9 +2402,10 @@ fn handle_diff<W: Write>(
         return writeln!(out, "No changes.").map_err(|e| CliError::Io(e.to_string()));
     }
     if !patch.is_empty() {
-        out.write_all(patch.as_bytes())
+        let clean = sanitize_for_terminal(&patch);
+        out.write_all(clean.as_bytes())
             .map_err(|e| CliError::Io(e.to_string()))?;
-        if !patch.ends_with('\n') {
+        if !clean.ends_with('\n') {
             writeln!(out).map_err(|e| CliError::Io(e.to_string()))?;
         }
     }
@@ -2841,19 +2871,78 @@ pub fn run_agent_with_stdin<R: Read + Send + 'static, W1: Write, W2: Write>(
                         timed_out,
                     },
                 )?;
-            } else if timed_out {
-                writeln!(stderr, "alembicctl: agent session {session_id} timed out")
-                    .map_err(|e| CliError::Io(e.to_string()))?;
+            } else {
+                // Restore safe host terminal state (reset SGR, show cursor, leave alt-screen & bracketed paste).
+                let _ = stdout.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l\x1b[?2004l");
+                let _ = stdout.flush();
+                if timed_out {
+                    writeln!(stderr, "alembicctl: agent session {session_id} timed out")
+                        .map_err(|e| CliError::Io(e.to_string()))?;
+                }
             }
             if exit_code != 0 {
-                return Err(CliError::Io(format!(
-                    "agent session {session_id} exited with code {exit_code}"
-                )));
+                return Err(CliError::AgentExited {
+                    session_id,
+                    exit_code,
+                });
             }
             Ok(())
         }
         other => Err(CliError::Io(format!(
             "unexpected StartAgentSession response: {other:?}"
+        ))),
+    }
+}
+
+fn handle_commit<W: Write>(
+    global: &GlobalOpts,
+    out: &mut W,
+    volume: String,
+    branch_id: String,
+    declassify: bool,
+) -> Result<(), CliError> {
+    match send_rpc(
+        &global.socket,
+        &ControlRequest::CommitBranch {
+            volume: volume.clone(),
+            branch_id: branch_id.clone(),
+            declassify,
+        },
+    )? {
+        ControlResult::CommitBranch {
+            volume,
+            branch_id,
+            snapshot,
+            tainted,
+        } => {
+            if global.json {
+                #[derive(Serialize)]
+                struct CommitOut {
+                    volume: String,
+                    branch_id: String,
+                    snapshot: String,
+                    tainted: bool,
+                    declassified: bool,
+                }
+                return write_json(
+                    out,
+                    &CommitOut {
+                        volume,
+                        branch_id,
+                        snapshot,
+                        tainted,
+                        declassified: declassify,
+                    },
+                );
+            }
+            writeln!(
+                out,
+                "Committed branch '{branch_id}' on '{volume}' -> snapshot '{snapshot}' (tainted={tainted})"
+            )
+            .map_err(|e| CliError::Io(e.to_string()))
+        }
+        other => Err(CliError::Io(format!(
+            "unexpected CommitBranch response: {other:?}"
         ))),
     }
 }
@@ -2901,6 +2990,11 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             snapshot,
         } => handle_volumes_export(&parsed.global, stdout, volume, dest_dir, snapshot),
         Command::Diff { branch_id } => handle_diff(&parsed.global, stdout, branch_id),
+        Command::Commit {
+            volume,
+            branch_id,
+            declassify,
+        } => handle_commit(&parsed.global, stdout, volume, branch_id, declassify),
         Command::SecretList => handle_secret_list(&parsed.global, stdout),
         Command::SecretSet {
             id,

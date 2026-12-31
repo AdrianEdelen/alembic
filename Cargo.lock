@@ -198,6 +198,7 @@ version = "0.1.0"
 dependencies = [
  "alembic-control-api",
  "alembic-gatekeeper",
+ "alembic-vmm",
  "ed25519-dalek",
  "serde",
  "serde_json",
