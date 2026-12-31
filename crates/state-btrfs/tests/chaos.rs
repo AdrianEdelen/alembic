@@ -450,3 +450,161 @@ fn cas_conflict_on_tainted_branch_preserves_host_policy_integrity() {
         Integrity::Trusted
     );
 }
+
+#[test]
+fn crash_interruption_matrix_across_import_branch_commit_and_rewind() {
+    use alembic_gatekeeper::{Integrity, Sensitivity};
+
+    let tmp = TempRoot::new("crash-matrix");
+    let mut mgr = StateManager::open(&tmp.0, DirCopyDriver).unwrap();
+    mgr.init_volume_with_policy(
+        "repo",
+        VolumeMode::Branchable,
+        Sensitivity::Sensitive,
+        Integrity::Trusted,
+    )
+    .unwrap();
+    mgr.init_volume_with_policy(
+        "other",
+        VolumeMode::Exclusive,
+        Sensitivity::Public,
+        Integrity::Trusted,
+    )
+    .unwrap();
+
+    let plant_crash_debris = |root: &Path| {
+        fs::write(root.join("state.json.tmp.999999"), b"{truncated-json").unwrap();
+        fs::write(root.join("state.json.lock"), b"999999\n").unwrap();
+    };
+
+    // 1. Interrupted import staging: partial files left in staging/imp-* are swept cleanly.
+    let staged = mgr.prepare_import_staging("repo").unwrap();
+    fs::write(staged.join("partial.bin"), b"half-written").unwrap();
+    plant_crash_debris(&tmp.0);
+    let report = mgr.cleanup_uncommitted().unwrap();
+    assert!(!staged.exists(), "orphaned staging dir must be swept");
+    assert!(report.dropped_branches.is_empty());
+    assert_eq!(
+        mgr.status()
+            .unwrap()
+            .volumes
+            .iter()
+            .find(|v| v.name == "repo")
+            .unwrap()
+            .head,
+        "repo-s0"
+    );
+
+    // 2. Crash debris before import_dir recovers cleanly.
+    let import_src = tmp.0.join("import-src");
+    fs::create_dir_all(&import_src).unwrap();
+    fs::write(import_src.join("a.txt"), b"v1").unwrap();
+    plant_crash_debris(&tmp.0);
+    let snap1 = mgr.import_dir("repo", &import_src).unwrap();
+    assert_eq!(
+        mgr.status()
+            .unwrap()
+            .volumes
+            .iter()
+            .find(|v| v.name == "repo")
+            .unwrap()
+            .head,
+        snap1
+    );
+
+    // 3. Crash debris before branch_rw and commit_branch recovers cleanly.
+    plant_crash_debris(&tmp.0);
+    let b1 = mgr
+        .branch_rw_with_intent("repo", &snap1, "b1", BranchIntent::Commit)
+        .unwrap();
+    fs::write(b1.join("b.txt"), b"v2").unwrap();
+    plant_crash_debris(&tmp.0);
+    let snap2 = mgr.commit_branch("repo", "b1").unwrap();
+    assert_eq!(
+        mgr.status()
+            .unwrap()
+            .volumes
+            .iter()
+            .find(|v| v.name == "repo")
+            .unwrap()
+            .head,
+        snap2
+    );
+
+    // 4. Mid-commit crash after seal_ro (before cas_head): cleanup removes uncommitted sealed snap
+    // while preserving HEAD and previously retained conflict snapshots.
+    let b_ret = mgr
+        .branch_rw_with_intent("repo", &snap1, "b-ret", BranchIntent::Commit)
+        .unwrap();
+    fs::write(b_ret.join("c.txt"), b"conflict").unwrap();
+    mgr.seal_ro("b-ret", "snap-retained").unwrap();
+    assert!(matches!(
+        mgr.cas_head("repo", &snap1, "snap-retained"),
+        Err(StateError::CasConflict(_))
+    ));
+
+    let b_mid = mgr
+        .branch_rw_with_intent("repo", &snap2, "b-mid", BranchIntent::Commit)
+        .unwrap();
+    fs::write(b_mid.join("d.txt"), b"uncommitted").unwrap();
+    mgr.seal_ro("b-mid", "snap-mid").unwrap();
+    plant_crash_debris(&tmp.0);
+    mgr.cleanup_uncommitted().unwrap();
+    let st = mgr.status().unwrap();
+    assert_eq!(
+        st.volumes.iter().find(|v| v.name == "repo").unwrap().head,
+        snap2
+    );
+    assert!(
+        !st.snapshots.iter().any(|s| s.id == "snap-mid"),
+        "uncommitted sealed snapshot must be dropped"
+    );
+    assert!(
+        st.snapshots
+            .iter()
+            .any(|s| s.id == "snap-retained" && s.retained_conflict),
+        "retained conflict snapshot must survive cleanup"
+    );
+
+    // 5. Dead vs. live attached_pid across branch/commit/discard.
+    let b_pid = mgr
+        .branch_rw_with_intent("repo", &snap2, "b-pid", BranchIntent::Commit)
+        .unwrap();
+    fs::write(b_pid.join("e.txt"), b"pid").unwrap();
+    mgr.attach_branch("b-pid", std::process::id()).unwrap();
+    assert!(matches!(
+        mgr.commit_branch("repo", "b-pid"),
+        Err(StateError::BranchInUse { .. })
+    ));
+    assert!(matches!(
+        mgr.discard_branch("b-pid"),
+        Err(StateError::BranchInUse { .. })
+    ));
+    mgr.detach_branch("b-pid").unwrap();
+    // Simulate dead PID (999999) recorded in catalog.
+    mgr.attach_branch("b-pid", 999_999).unwrap();
+    mgr.discard_branch("b-pid").unwrap();
+
+    // 6. Failed rewind_volume leaves state.json byte-for-byte unchanged.
+    mgr.acquire_permanent_lease("other", "svc-a").unwrap();
+    let state_path = tmp.0.join("state.json");
+    let before = fs::read(&state_path).unwrap();
+    assert!(matches!(
+        mgr.rewind_volume("other", "other-s0"),
+        Err(StateError::LeaseConflict { .. })
+    ));
+    assert!(matches!(
+        mgr.rewind_volume("repo", "other-s0"),
+        Err(StateError::PolicyViolation(_))
+    ));
+    assert!(matches!(
+        mgr.rewind_volume("repo", "nonexistent-snap"),
+        Err(StateError::NotFound(_))
+    ));
+    assert_eq!(fs::read(&state_path).unwrap(), before);
+
+    // Rewind succeeds cleanly after crash debris.
+    plant_crash_debris(&tmp.0);
+    let rewound = mgr.rewind_volume("repo", &snap1).unwrap();
+    assert_eq!(rewound.head, snap1);
+}
