@@ -409,26 +409,26 @@ impl OciCacheStore {
                     live_chain_ids.insert(cid);
                 }
             }
-            let dead_keys: Vec<String> = idx
+            let surviving_chain_snaps: BTreeSet<String> = idx
                 .chains
-                .keys()
-                .filter(|k| !live_chain_ids.contains(*k))
-                .cloned()
+                .iter()
+                .filter(|(k, _)| live_chain_ids.contains(*k))
+                .map(|(_, v)| v.clone())
                 .collect();
             let mut candidate_set = BTreeSet::new();
-            if !live_snaps.contains(&img.snapshot_id) {
+            if !live_snaps.contains(&img.snapshot_id)
+                && !surviving_chain_snaps.contains(&img.snapshot_id)
+            {
                 candidate_set.insert(img.snapshot_id);
             }
-            for k in dead_keys {
-                if let Some(snap_id) = idx.chains.remove(&k)
-                    && !live_snaps.contains(&snap_id)
+            for (k, snap_id) in &idx.chains {
+                if !live_chain_ids.contains(k)
+                    && !live_snaps.contains(snap_id)
+                    && !surviving_chain_snaps.contains(snap_id)
                 {
-                    candidate_set.insert(snap_id);
+                    candidate_set.insert(snap_id.clone());
                 }
             }
-            let surviving_chain_snaps: BTreeSet<&str> =
-                idx.chains.values().map(String::as_str).collect();
-            candidate_set.retain(|sid| !surviving_chain_snaps.contains(sid.as_str()));
             Ok((true, candidate_set.into_iter().collect::<Vec<_>>()))
         })?;
 
@@ -441,18 +441,23 @@ impl OciCacheStore {
         }
 
         // Delete snapshots leaf-first: repeat passes while at least one child snapshot is removed.
+        // Only drop chain entries from cache.json once their snapshot is deleted or confirmed absent
+        // so PolicyViolation-pinned snapshots remain tracked for later GC.
         let mut remaining = candidates;
         let mut pruned_snapshots = Vec::new();
+        let mut removed_or_absent = BTreeSet::new();
         loop {
             let mut next_remaining = Vec::new();
             let mut progress = false;
             for sid in remaining {
                 match state.delete_unreferenced_snapshot(&sid) {
                     Ok(true) => {
+                        removed_or_absent.insert(sid.clone());
                         pruned_snapshots.push(sid);
                         progress = true;
                     }
                     Ok(false) => {
+                        removed_or_absent.insert(sid);
                         progress = true;
                     }
                     Err(StateError::PolicyViolation(_)) => {
@@ -465,6 +470,20 @@ impl OciCacheStore {
                 break;
             }
             remaining = next_remaining;
+        }
+
+        if !removed_or_absent.is_empty() {
+            self.update(|idx| {
+                let mut live_chain_ids = BTreeSet::new();
+                for surviving in idx.images.values() {
+                    for cid in compute_chain_ids(&surviving.layer_digests) {
+                        live_chain_ids.insert(cid);
+                    }
+                }
+                idx.chains
+                    .retain(|k, sid| live_chain_ids.contains(k) || !removed_or_absent.contains(sid));
+                Ok(())
+            })?;
         }
 
         Ok(RemovedOciImage {
@@ -950,7 +969,7 @@ impl FetcherBoxHost {
             ));
         }
 
-        let live_snaps: BTreeSet<String> = state
+        let mut live_snaps: BTreeSet<String> = state
             .status()?
             .snapshots
             .into_iter()
@@ -1004,13 +1023,28 @@ impl FetcherBoxHost {
             }
         }
 
+        // Pin layer fetches to the resolved manifest digest so mutable tags cannot drift mid-pull.
+        let pinned_ref = format!(
+            "{}://{}/{}@sha256:{}",
+            if image_ref.use_https { "https" } else { "http" },
+            image_ref.authority(),
+            image_ref.repo,
+            meta.manifest_sha256
+        );
+
         // Fetch missing layers in at most two Fetcher Box runs (sealing base layer c_0 on cold miss
         // when total > 1 so subsequent images sharing layer 0 reuse it with zero re-downloads).
         let (base_snap, start_layer, reused) = match hit_idx {
             Some((k, snap_id)) if k + 1 < total => (snap_id, k + 1, k + 1),
             _ if total > 1 => {
                 let c0 = &chain_ids[0];
-                let snap0_id = format!("oci-chain-{}", &c0[..16]);
+                let base_snap0 = format!("oci-chain-{}", &c0[..16]);
+                let snap0_id = if live_snaps.contains(&base_snap0) {
+                    next_oci_unique_id(&base_snap0, &live_snaps)
+                } else {
+                    base_snap0
+                };
+                live_snaps.insert(snap0_id.clone());
                 let b0 = next_oci_unique_id("oci-l0", &live_branches);
                 let extra0 = vec![
                     "--layer-start".to_string(),
@@ -1027,7 +1061,7 @@ impl FetcherBoxHost {
                         branch_id: &b0,
                         intent: BranchIntent::Commit,
                         egress_policy: &egress_policy,
-                        image_ref: &image_ref.raw,
+                        image_ref: &pinned_ref,
                         extra_args: &extra0,
                         always_discard: false,
                     },
@@ -1067,7 +1101,7 @@ impl FetcherBoxHost {
                 branch_id: &bf,
                 intent: BranchIntent::Commit,
                 egress_policy: &egress_policy,
-                image_ref: &image_ref.raw,
+                image_ref: &pinned_ref,
                 extra_args: &extra_final,
                 always_discard: false,
             },

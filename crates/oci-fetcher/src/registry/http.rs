@@ -1,7 +1,7 @@
 //! Bounded HTTP/1.1 + rustls HTTPS client transport for OCI registry pulls.
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -198,7 +198,7 @@ impl HttpTransport {
                         }));
                     }
                     let next = resolve_redirect(&target, &loc).map_err(HttpFetchErr::Other)?;
-                    if next.host != target.host || next.port != target.port {
+                    if should_strip_auth(&target, &next) {
                         auth = None;
                     }
                     target = next;
@@ -237,12 +237,8 @@ impl HttpTransport {
             Some((ph, pp)) => (ph.as_str(), *pp, true),
             None => (target.host.as_str(), target.port, false),
         };
-        let mut stream = TcpStream::connect((conn_host, conn_port)).map_err(|e| {
-            HttpFetchErr::Other(OciError::Http {
-                status: 0,
-                message: format!("connect {conn_host}:{conn_port}: {e}"),
-            })
-        })?;
+        let mut stream = connect_with_timeout(conn_host, conn_port, self.timeout)
+            .map_err(HttpFetchErr::Other)?;
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
 
@@ -808,5 +804,68 @@ fn read_crlf_line<R: Read>(reader: &mut R, max_len: usize) -> Result<String, Oci
                 message: "non-UTF-8 chunk header line".to_string(),
             });
         }
+    }
+}
+
+pub(crate) fn should_strip_auth(current: &RequestTarget, next: &RequestTarget) -> bool {
+    next.host != current.host || next.port != current.port || (current.use_https && !next.use_https)
+}
+
+fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, OciError> {
+    let addrs = (host, port).to_socket_addrs().map_err(|e| OciError::Http {
+        status: 0,
+        message: format!("resolve {host}:{port}: {e}"),
+    })?;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(OciError::Http {
+        status: 0,
+        message: format!(
+            "connect {host}:{port}: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no resolved addresses".to_string())
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_strip_auth_on_scheme_downgrade_or_origin_change() {
+        let https_target = RequestTarget {
+            use_https: true,
+            host: "registry.example".into(),
+            port: 443,
+            path: "/v2/a".into(),
+        };
+        let same_https = RequestTarget {
+            use_https: true,
+            host: "registry.example".into(),
+            port: 443,
+            path: "/v2/b".into(),
+        };
+        let downgrade_http = RequestTarget {
+            use_https: false,
+            host: "registry.example".into(),
+            port: 443,
+            path: "/v2/b".into(),
+        };
+        let other_host = RequestTarget {
+            use_https: true,
+            host: "cdn.example".into(),
+            port: 443,
+            path: "/v2/b".into(),
+        };
+        assert!(!should_strip_auth(&https_target, &same_https));
+        assert!(should_strip_auth(&https_target, &downgrade_http));
+        assert!(should_strip_auth(&https_target, &other_host));
     }
 }

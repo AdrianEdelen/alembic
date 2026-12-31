@@ -1598,6 +1598,59 @@ fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
     let rm_missing = cache.remove_image_and_gc(&mut state, "missing").unwrap();
     assert!(!rm_missing.removed);
     assert!(rm_missing.pruned_snapshots.is_empty());
+
+    // Pre-existing unindexed `oci-chain-<c0[..16]>` snapshot (simulating a crash between
+    // seal_branch_retained and cache.json update) must not brick a subsequent pull.
+    let chain0 = alembic_oci_fetcher::compute_chain_ids(&[l0_digest.to_string()]);
+    let collided_snap = format!("oci-chain-{}", &chain0[0][..16]);
+    let vol_head = state
+        .status()
+        .unwrap()
+        .volumes
+        .into_iter()
+        .find(|v| v.name == "oci-cache")
+        .unwrap()
+        .head;
+    state
+        .branch_rw("oci-cache", &vol_head, "crash-b0")
+        .unwrap();
+    state
+        .seal_branch_retained("crash-b0", &collided_snap)
+        .unwrap();
+    let res_retry = host
+        .pull_cached_oci_via_microvm(
+            &mut state,
+            &runner,
+            &PullCachedOciReq {
+                host_policy: &policy,
+                cache: &cache,
+                alias: "app-retry",
+                image_ref: &reg.image_ref("registry.example", "org/app", "a"),
+                cache_volume: "oci-cache",
+                policy_id: "oci-registry",
+            },
+        )
+        .unwrap();
+    assert!(res_retry.image.rootfs_dir.join("base.txt").is_file());
+
+    // Removing an image whose snapshot is pinned by an active branch must preserve the
+    // chain entry in cache.json so later GC can reclaim it once unpinned.
+    state
+        .branch_rw("oci-cache", &res_retry.image.snapshot_id, "pin-branch")
+        .unwrap();
+    let rm_pinned = cache.remove_image_and_gc(&mut state, "app-retry").unwrap();
+    assert!(rm_pinned.removed);
+    assert!(
+        !rm_pinned
+            .pruned_snapshots
+            .contains(&res_retry.image.snapshot_id)
+    );
+    let cache_raw = fs::read_to_string(root.0.join("oci/cache.json")).unwrap();
+    assert!(
+        cache_raw.contains(&res_retry.image.snapshot_id),
+        "cache.json must keep pinned snapshot tracked for later GC: {cache_raw}"
+    );
+    state.discard_branch("pin-branch").unwrap();
 }
 
 #[test]
