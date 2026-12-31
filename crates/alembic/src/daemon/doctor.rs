@@ -222,8 +222,8 @@ pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport
                 let has_all = ["cpu", "memory", "pids"]
                     .iter()
                     .all(|c| ctrls.split(',').any(|x| x == *c));
-                let subtree_enabled = fs::read_to_string(parent.join("cgroup.subtree_control"))
-                    .unwrap_or_default();
+                let subtree_enabled =
+                    fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
                 let all_enabled = ["cpu", "memory", "pids"]
                     .iter()
                     .all(|c| subtree_enabled.split_whitespace().any(|x| x == *c));
@@ -430,10 +430,7 @@ pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport
         });
     }
 
-    if cfg.operator_group.is_some()
-        || cfg.planner_user.is_some()
-        || cfg.planner_group.is_some()
-    {
+    if cfg.operator_group.is_some() || cfg.planner_user.is_some() || cfg.planner_group.is_some() {
         let mut id_errs = Vec::new();
         if let Some(ref g) = cfg.operator_group
             && let Err(e) = resolve_group_gid_from_etc(g)

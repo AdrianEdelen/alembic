@@ -23,8 +23,8 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -480,8 +480,9 @@ impl OciCacheStore {
                         live_chain_ids.insert(cid);
                     }
                 }
-                idx.chains
-                    .retain(|k, sid| live_chain_ids.contains(k) || !removed_or_absent.contains(sid));
+                idx.chains.retain(|k, sid| {
+                    live_chain_ids.contains(k) || !removed_or_absent.contains(sid)
+                });
                 Ok(())
             })?;
         }

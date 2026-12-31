@@ -1611,9 +1611,7 @@ fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
         .find(|v| v.name == "oci-cache")
         .unwrap()
         .head;
-    state
-        .branch_rw("oci-cache", &vol_head, "crash-b0")
-        .unwrap();
+    state.branch_rw("oci-cache", &vol_head, "crash-b0").unwrap();
     state
         .seal_branch_retained("crash-b0", &collided_snap)
         .unwrap();

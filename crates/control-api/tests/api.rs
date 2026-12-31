@@ -3546,11 +3546,11 @@ fn agent_session_forwards_resize_events() {
 
 #[test]
 fn revoke_agent_session_cancels_inflight_worker_and_opted_in_policy_blocks_inline_egress_allow() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use alembic_control_api::{
         BackendError, EgressTarget, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
     };
     use alembic_gatekeeper::{MountSpec, SessionGrant, WorkspaceReq};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let ws_for = |id: &str, vol: &str, branch: &str, intent: MountIntent, egress: EgressClass| {
         WorkspaceReq {
@@ -3571,9 +3571,15 @@ fn revoke_agent_session_cancels_inflight_worker_and_opted_in_policy_blocks_inlin
         saw_cancel: Arc<AtomicBool>,
     }
     impl WorkspaceExecutor for CancelCaptureExecutor {
-        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, BackendError> {
+        fn execute(
+            &self,
+            req: &WorkspaceExecRequest,
+        ) -> Result<WorkspaceExecOutcome, BackendError> {
             self.started.store(true, Ordering::Release);
-            let cancel = req.cancel.as_ref().expect("planner worker must receive cancel token");
+            let cancel = req
+                .cancel
+                .as_ref()
+                .expect("planner worker must receive cancel token");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while std::time::Instant::now() < deadline {
                 if cancel.load(Ordering::Acquire) {
@@ -3589,8 +3595,7 @@ fn revoke_agent_session_cancels_inflight_worker_and_opted_in_policy_blocks_inlin
         }
     }
 
-    let root =
-        std::env::temp_dir().join(format!("alembic-revoke-cancel-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("alembic-revoke-cancel-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let mut state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
