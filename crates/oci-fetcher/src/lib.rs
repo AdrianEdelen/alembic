@@ -1023,7 +1023,11 @@ impl FetcherBoxHost {
                     extra_args,
                     self.timeout,
                     &|vmm_pid| {
-                        let _ = pid_state.borrow_mut().attach_branch(branch_id, vmm_pid);
+                        let _ = pid_state.borrow_mut().transfer_branch_attachment(
+                            branch_id,
+                            std::process::id(),
+                            vmm_pid,
+                        );
                     },
                 )
             };

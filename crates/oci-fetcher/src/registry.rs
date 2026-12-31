@@ -696,7 +696,7 @@ fn sanitize_oci_env(entries: Vec<String>) -> Result<Vec<String>, OciError> {
                 "blocked dangerous OCI env key {key:?}"
             )));
         }
-        if PROXY_ENV_KEYS.contains(&key) {
+        if PROXY_ENV_KEYS.contains(&key) || key == "ALEMBIC_PLANNER_SOCK" {
             continue;
         }
         if key == "PATH" {

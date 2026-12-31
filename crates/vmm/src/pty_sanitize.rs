@@ -156,8 +156,16 @@ impl PtySanitizer {
                     *remaining -= 1;
                     if *remaining == 0 {
                         let slice = &pending[..(*len as usize)];
-                        if std::str::from_utf8(slice).is_ok() {
-                            out.extend_from_slice(slice);
+                        if let Ok(s) = std::str::from_utf8(slice) {
+                            let is_bidi = s.chars().any(|c| {
+                                matches!(
+                                    c,
+                                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                                )
+                            });
+                            if !is_bidi {
+                                out.extend_from_slice(slice);
+                            }
                         }
                         self.state = State::Ground;
                     }
@@ -291,6 +299,11 @@ fn is_allowed_csi(params: &[u8], final_byte: u8) -> bool {
         return false;
     }
 
+    // Block CSI 3 J (erase terminal scrollback buffer).
+    if final_byte == b'J' && !matches!(params, b"" | b"0" | b"1" | b"2") {
+        return false;
+    }
+
     matches!(
         final_byte,
         b'm' // SGR
@@ -371,6 +384,15 @@ mod tests {
         let whole = sanitize_whole(input);
         let streamed = sanitize_byte_by_byte(input);
         assert_eq!(whole, b"hithere\n");
+        assert_eq!(streamed, whole);
+    }
+
+    #[test]
+    fn strips_csi_3j_and_unicode_bidi_overrides() {
+        let input = "ok\x1b[3J\x1b[2J\u{202E}evil\u{202C}\u{2066}iso\u{2069}!".as_bytes();
+        let whole = sanitize_whole(input);
+        let streamed = sanitize_byte_by_byte(input);
+        assert_eq!(whole, b"ok\x1b[2Jeviliso!");
         assert_eq!(streamed, whole);
     }
 }

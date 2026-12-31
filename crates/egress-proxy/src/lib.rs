@@ -557,6 +557,7 @@ impl ProxyServer {
         })
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(config: ProxyConfig, resolver: Arc<dyn DnsResolver>) -> Self {
         let tls_config = build_tls_client_config(config.extra_ca_pem.as_deref()).ok();
         Self {
@@ -566,6 +567,7 @@ impl ProxyServer {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn with_system_dns(config: ProxyConfig) -> Self {
         Self::new(config, Arc::new(SystemDnsResolver))
     }
@@ -853,10 +855,10 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
     } else {
         format!("{norm_host}:{}", req.port)
     };
-    let mut out = format!(
+    let mut out = zeroize::Zeroizing::new(format!(
         "{} {} HTTP/1.1\r\nHost: {host_val}\r\nConnection: close\r\n",
         req.method, req.path
-    );
+    ));
     let dyn_req_hop = collect_connection_tokens(&req.headers);
     for (k, v) in &req.headers {
         let skip_auth = injected.is_some_and(|hdr| k.eq_ignore_ascii_case(&hdr.header_name));

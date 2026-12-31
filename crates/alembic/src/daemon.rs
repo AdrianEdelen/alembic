@@ -35,8 +35,8 @@ use alembic_vmm::{
     BoxConfig, DEFAULT_BOX_CPUS, DEFAULT_BOX_MEMORY_MIB, DEFAULT_EGRESS_GUEST_LOCAL_PORT,
     DEFAULT_EGRESS_VSOCK_PORT, DEFAULT_PLANNER_VSOCK_PORT, DEFAULT_PTY_VSOCK_PORT,
     EgressVsockBridge, HostVsockBridge, PtySanitizer, ResourceLimits, StateMount, boot_box,
-    cgroup::detect_cgroup_parent, create_private_run_dir, next_vsock_cid, parse_guest_exit_code,
-    run_ephemeral_streaming, stop_box,
+    cgroup::detect_cgroup_parent, create_private_run_dir, next_vsock_cid,
+    run_ephemeral_cancellable, stop_box,
 };
 use serde::{Deserialize, Serialize};
 use state_btrfs::{
@@ -382,6 +382,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub cgroup_strict: Option<bool>,
     #[serde(default)]
+    pub egress_io_timeout_secs: Option<u64>,
+    #[serde(default)]
     pub assets: RuntimeAssetsConfig,
 }
 
@@ -477,6 +479,9 @@ impl DaemonConfig {
         if self.max_import_entries == Some(0) {
             return Err("max_import_entries must be > 0".into());
         }
+        if self.egress_io_timeout_secs == Some(0) {
+            return Err("egress_io_timeout_secs must be > 0".into());
+        }
         Ok(())
     }
 }
@@ -492,6 +497,8 @@ pub struct VmmWorkspaceExecutor {
     pub extra_ca_pem: Option<Vec<u8>>,
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
     pub cgroup_strict: bool,
+    pub egress_io_timeout: Option<Duration>,
+    pub shutdown: Option<&'static AtomicBool>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub allow_private_ips_for_test: bool,
 }
@@ -508,9 +515,17 @@ impl VmmWorkspaceExecutor {
             extra_ca_pem: None,
             dns_resolver: None,
             cgroup_strict: false,
+            egress_io_timeout: None,
+            shutdown: None,
             #[cfg(any(test, feature = "test-hooks"))]
             allow_private_ips_for_test: false,
         }
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
     }
 
     pub fn resolve_rootfs(&self, requested: Option<&str>) -> Result<PathBuf, BackendError> {
@@ -616,6 +631,9 @@ impl VmmWorkspaceExecutor {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let mut proxy_cfg = ProxyConfig::new(pol);
         proxy_cfg.extra_ca_pem = self.extra_ca_pem.clone();
+        if let Some(timeout) = self.egress_io_timeout {
+            proxy_cfg.io_timeout = timeout;
+        }
         let consumer_id = format!("egress-{}", proxy_cfg.policy.policy_id);
         for target in &proxy_cfg.policy.allowed_targets {
             let Some(ref auth) = target.auth_header else {
@@ -813,7 +831,11 @@ impl VmmWorkspaceExecutor {
             virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
         };
 
-        let res = run_ephemeral_streaming(&cfg, req.timeout, on_vmm_pid, |chunk| on_chunk(chunk));
+        let never = AtomicBool::new(false);
+        let cancel_flag = self.shutdown.unwrap_or(&never);
+        let res = run_ephemeral_cancellable(&cfg, req.timeout, cancel_flag, on_vmm_pid, |chunk| {
+            on_chunk(chunk)
+        });
         drop(injected_secrets);
         drop(egress_proxy_handle);
         let outcome = res.map_err(|e| BackendError::Internal(e.to_string()))?;
@@ -931,7 +953,6 @@ impl AgentSessionExecutor for VmmWorkspaceExecutor {
             }
         };
 
-        let serial_log_path = running.layout().serial_log.clone();
         let deadline = Instant::now() + req.ttl;
         let stop_pty = Arc::clone(&stop_flag);
         let cancel_pty = Arc::clone(&cancel);
@@ -1018,12 +1039,12 @@ impl AgentSessionExecutor for VmmWorkspaceExecutor {
                     let code = if !status.success() {
                         status.code().unwrap_or(1)
                     } else {
-                        let serial = fs::read_to_string(&serial_log_path).unwrap_or_default();
-                        parse_guest_exit_code(&serial).unwrap_or(1)
+                        let serial = running.read_bounded_serial_tail();
+                        alembic_vmm::parse_guest_exit_code(&serial).unwrap_or(1)
                     };
                     break code;
                 }
-                if cancel.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire) || self.is_shutdown() {
                     break 130;
                 }
                 if Instant::now() >= deadline {

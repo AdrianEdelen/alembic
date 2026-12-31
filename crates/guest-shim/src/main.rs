@@ -28,6 +28,7 @@ const SECRETS_MOUNT: &str = "/run/alembic/secrets";
 const ARGV_PATH: &str = "/etc/alembic/argv";
 const OCI_META_PATH: &str = "/etc/alembic/oci-meta.json";
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+const EIO: i32 = 5;
 
 #[cfg(target_arch = "aarch64")]
 const O_NOFOLLOW: i32 = 0o100000;
@@ -128,7 +129,13 @@ fn run() -> Result<i32, String> {
     if sys::is_pid_one() {
         // Unlink serial/console device nodes before launching the untrusted app.
         // PID 1 already owns open stdout/stderr fds, and the child loses CAP_MKNOD/CAP_SYS_ADMIN.
-        for dev in ["/dev/ttyS0", "/dev/console", "/dev/tty0", "/dev/tty"] {
+        // In PTY mode keep `/dev/tty` intact so the child can access its isolated controlling PTY.
+        let serial_devs: &[&str] = if cfg.pty_vsock_port.is_some() {
+            &["/dev/ttyS0", "/dev/console", "/dev/tty0"]
+        } else {
+            &["/dev/ttyS0", "/dev/console", "/dev/tty0", "/dev/tty"]
+        };
+        for dev in serial_devs {
             let _ = fs::remove_file(dev);
         }
     }
@@ -136,6 +143,9 @@ fn run() -> Result<i32, String> {
     let program = resolve_executable(&argv[0], &launch.path_env);
     let mut cmd = Command::new(&program);
     cmd.args(&argv[1..]).env_clear().envs(&launch.env);
+    if cfg.pty_vsock_port.is_some() && !launch.env.contains_key("TERM") {
+        cmd.env("TERM", "xterm-256color");
+    }
     if let Some(wd) = &launch.working_dir {
         let meta =
             fs::symlink_metadata(wd).map_err(|e| format!("stat OCI working_dir {wd}: {e}"))?;
@@ -228,8 +238,8 @@ fn run_child_with_pty(mut cmd: Command, program: &Path, pty_port: u32) -> Result
                         break;
                     }
                 }
-                // Linux returns EIO (5) on PTY master read once all slave fds close.
-                Err(e) if e.raw_os_error() == Some(5) => break,
+                // Linux returns EIO on PTY master read once all slave fds close.
+                Err(e) if e.raw_os_error() == Some(EIO) => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }

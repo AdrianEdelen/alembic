@@ -47,7 +47,16 @@ fn main() -> ExitCode {
         policy.policy_id,
         policy.allowed_targets.len()
     );
-    let server = Arc::new(ProxyServer::with_system_dns(ProxyConfig::new(policy)));
+    let server = match ProxyServer::try_new(
+        ProxyConfig::new(policy),
+        Arc::new(alembic_egress_proxy::SystemDnsResolver),
+    ) {
+        Ok(srv) => Arc::new(srv),
+        Err(err) => {
+            eprintln!("error: init egress proxy: {err}");
+            return ExitCode::from(1);
+        }
+    };
     let unix_path = listen.strip_prefix("unix:").or_else(|| {
         (listen.starts_with('/') || listen.starts_with("./")).then_some(listen.as_str())
     });

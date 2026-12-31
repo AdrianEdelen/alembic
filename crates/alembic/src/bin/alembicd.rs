@@ -211,6 +211,7 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
         return Err("missing /dev/kvm: KVM hardware virtualization is required".into());
     }
 
+    let shutdown = install_shutdown_handler();
     let assets = RuntimeAssets::resolve(Some(&cfg.assets));
     let oci_cache = OciCacheStore::new(opts.root.join("oci/cache.json"));
     let mut executor = VmmWorkspaceExecutor::new(assets.clone(), opts.root.join("runtime"));
@@ -220,6 +221,10 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     }
     executor.allowed_rootfs = cfg.allowed_rootfs;
     executor.cgroup_strict = cfg.cgroup_strict.unwrap_or(true);
+    executor.egress_io_timeout = cfg
+        .egress_io_timeout_secs
+        .map(|s| std::time::Duration::from_secs(s.clamp(1, 300)));
+    executor.shutdown = Some(shutdown);
 
     // Sweep stale per-run dirs (including Unix domain sockets) left behind by a prior SIGKILL/crash.
     let swept_rt = sweep_stale_runtime_dirs(
@@ -375,7 +380,6 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     let pl_listener = bind_role_socket_with_group(&opts.planner_sock, planner_gid)
         .map_err(|e| format!("bind planner socket {}: {e}", opts.planner_sock.display()))?;
 
-    let shutdown = install_shutdown_handler();
     eprintln!(
         "alembicd: ready (root={}, driver={driver_name}, operator={} (gid={operator_gid:?}), planner={} (uid={planner_uid}, gid={planner_gid:?}))",
         opts.root.display(),

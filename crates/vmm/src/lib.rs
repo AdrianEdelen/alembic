@@ -550,6 +550,11 @@ impl RunningBox {
             .map_err(|e| VmmError::Io(format!("poll cloud-hypervisor: {e}")))
     }
 
+    /// Read at most `MAX_SERIAL_LOG_BYTES` from the tail of this box's serial console log.
+    pub fn read_bounded_serial_tail(&self) -> String {
+        read_bounded_tail(&self.layout.serial_log, MAX_SERIAL_LOG_BYTES)
+    }
+
     fn shutdown_children(&mut self) {
         if let Ok(None) = self.ch_child.try_wait() {
             let _ = self.ch_child.kill();
@@ -792,6 +797,22 @@ pub fn run_ephemeral_streaming<F, G>(
     cfg: &BoxConfig,
     timeout: Duration,
     on_vmm_pid: F,
+    on_output_chunk: G,
+) -> Result<EphemeralResult, VmmError>
+where
+    F: FnOnce(u32),
+    G: FnMut(&str),
+{
+    let never = std::sync::atomic::AtomicBool::new(false);
+    run_ephemeral_cancellable(cfg, timeout, &never, on_vmm_pid, on_output_chunk)
+}
+
+/// Like [`run_ephemeral_streaming`], terminating the microVM promptly if `cancel` becomes `true`.
+pub fn run_ephemeral_cancellable<F, G>(
+    cfg: &BoxConfig,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_vmm_pid: F,
     mut on_output_chunk: G,
 ) -> Result<EphemeralResult, VmmError>
 where
@@ -813,6 +834,10 @@ where
         );
         if let Some(status) = running.try_wait_vmm()? {
             break status;
+        }
+        if cancel.load(Ordering::Acquire) {
+            stop_box(running)?;
+            return Err(VmmError::ProcessExitedEarly("cancelled by shutdown".into()));
         }
         if Instant::now() >= deadline {
             stop_box(running)?;
