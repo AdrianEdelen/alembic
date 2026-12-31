@@ -12,7 +12,7 @@ use alembic_egress_proxy::{AllowedTarget, DnsResolver};
 use alembic_gatekeeper::{Integrity, Sensitivity, VolumeMode as GateVolumeMode};
 use alembic_oci_fetcher::{FetcherBoxHost, OciCacheStore, VmmFetcherRunner};
 use alembic_secret_broker::SecretVault;
-use alembic_vmm::DEFAULT_BOX_CPUS;
+use alembic_vmm::{DEFAULT_BOX_CPUS, DEFAULT_FETCHER_MEMORY_MIB};
 use state_btrfs::{BtrfsDriver, CoWDriver, DirCopyDriver, StateManager, VolumeMode};
 
 use crate::RuntimeAssets;
@@ -179,7 +179,7 @@ impl DaemonImageManager {
             runtime_dir: self.runtime_dir.clone(),
             cloud_hypervisor_bin: self.assets.cloud_hypervisor_bin.clone(),
             virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
-            memory_mib: 512,
+            memory_mib: DEFAULT_FETCHER_MEMORY_MIB,
             cpus: DEFAULT_BOX_CPUS,
             cgroup_strict: self.cgroup_strict,
         };

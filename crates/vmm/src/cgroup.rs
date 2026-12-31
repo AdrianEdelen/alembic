@@ -13,6 +13,8 @@ const CGROUP_FS_ROOT: &str = "/sys/fs/cgroup";
 pub const ALEMBIC_CGROUP_ROOT_ENV: &str = "ALEMBIC_CGROUP_ROOT";
 const APPLIANCE_CONTROLLERS: &[&str] = &["cpu", "memory", "pids"];
 const CPU_PERIOD_US: u64 = 100_000;
+/// Default host `pids.max` ceiling per microVM (`cloud-hypervisor` + `virtiofsd` threads).
+pub const DEFAULT_BOX_PIDS_MAX: u32 = 128;
 #[cfg(test)]
 const MOCK_CONTROL_FILES: &[&str] = &["cpu.max", "memory.max", "pids.max", "cgroup.procs"];
 
@@ -38,7 +40,7 @@ impl ResourceLimits {
         Self {
             cpu_quota_pct: Some(100),
             memory_max_mib: Some(memory_mib.saturating_add(128)),
-            pids_max: Some(64),
+            pids_max: Some(DEFAULT_BOX_PIDS_MAX),
             strict: false,
         }
     }
@@ -435,7 +437,7 @@ mod tests {
         let lim = ResourceLimits::default_for_box(256);
         assert_eq!(lim.cpu_quota_pct, Some(100));
         assert_eq!(lim.memory_max_mib, Some(384));
-        assert_eq!(lim.pids_max, Some(64));
+        assert_eq!(lim.pids_max, Some(DEFAULT_BOX_PIDS_MAX));
         assert!(!lim.strict);
 
         let sat = ResourceLimits::default_for_box(u32::MAX);
@@ -465,7 +467,7 @@ mod tests {
             );
             assert_eq!(
                 fs::read_to_string(cg_dir.join("pids.max")).unwrap().trim(),
-                "64"
+                DEFAULT_BOX_PIDS_MAX.to_string()
             );
 
             cg.add_pid(1001).unwrap();
@@ -658,7 +660,7 @@ mod tests {
             fs::read_to_string(cg.dir().join("pids.max"))
                 .unwrap()
                 .trim(),
-            "64"
+            DEFAULT_BOX_PIDS_MAX.to_string()
         );
         cg.add_pid(4242).unwrap();
         assert_eq!(

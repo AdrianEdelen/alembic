@@ -28,10 +28,11 @@ use alembic_secret_broker::{
     InjectedSecretDir, RAM_DIR_PREFIX, SecretVault, is_ram_backed_mount, sweep_stale_ram_dirs,
 };
 use alembic_vmm::{
-    BoxConfig, DEFAULT_BOX_CPUS, DEFAULT_BOX_MEMORY_MIB, DEFAULT_EGRESS_GUEST_LOCAL_PORT,
-    DEFAULT_EGRESS_VSOCK_PORT, DEFAULT_PLANNER_VSOCK_PORT, DEFAULT_PTY_VSOCK_PORT,
-    EgressVsockBridge, HostVsockBridge, PtySanitizer, ResourceLimits, StateMount, boot_box,
-    create_private_run_dir, next_vsock_cid, run_ephemeral_cancellable, stop_box,
+    BoxConfig, DEFAULT_AGENT_MEMORY_MIB, DEFAULT_BOX_CPUS, DEFAULT_BOX_MEMORY_MIB,
+    DEFAULT_BOX_PIDS_MAX, DEFAULT_EGRESS_GUEST_LOCAL_PORT, DEFAULT_EGRESS_VSOCK_PORT,
+    DEFAULT_PLANNER_VSOCK_PORT, DEFAULT_PTY_VSOCK_PORT, EgressVsockBridge, HostVsockBridge,
+    PtySanitizer, ResourceLimits, StateMount, boot_box, create_private_run_dir, next_vsock_cid,
+    run_ephemeral_cancellable, stop_box,
 };
 
 use crate::RuntimeAssets;
@@ -47,6 +48,10 @@ pub struct VmmWorkspaceExecutor {
     pub extra_ca_pem: Option<Vec<u8>>,
     pub dns_resolver: Option<Arc<dyn DnsResolver>>,
     pub cgroup_strict: bool,
+    pub box_memory_mib: u32,
+    pub agent_memory_mib: u32,
+    pub box_cpus: u32,
+    pub box_pids_max: u32,
     pub egress_io_timeout: Option<Duration>,
     pub shutdown: Option<&'static AtomicBool>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -65,6 +70,10 @@ impl VmmWorkspaceExecutor {
             extra_ca_pem: None,
             dns_resolver: None,
             cgroup_strict: false,
+            box_memory_mib: DEFAULT_BOX_MEMORY_MIB,
+            agent_memory_mib: DEFAULT_AGENT_MEMORY_MIB,
+            box_cpus: DEFAULT_BOX_CPUS,
+            box_pids_max: DEFAULT_BOX_PIDS_MAX,
             egress_io_timeout: None,
             shutdown: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -76,6 +85,14 @@ impl VmmWorkspaceExecutor {
         self.shutdown
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Acquire))
+    }
+
+    fn build_limits(&self, memory_mib: u32) -> ResourceLimits {
+        let mut limits = ResourceLimits::default_for_box(memory_mib);
+        limits.pids_max = Some(self.box_pids_max);
+        limits.strict =
+            self.cgroup_strict || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
+        limits
     }
 
     pub fn resolve_rootfs(&self, requested: Option<&str>) -> Result<PathBuf, BackendError> {
@@ -354,9 +371,7 @@ impl VmmWorkspaceExecutor {
             None => (None, None),
         };
 
-        let mut limits = ResourceLimits::default_for_box(DEFAULT_BOX_MEMORY_MIB);
-        limits.strict =
-            self.cgroup_strict || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
+        let limits = self.build_limits(self.box_memory_mib);
 
         let cfg = BoxConfig {
             kernel: self.assets.kernel.clone(),
@@ -371,8 +386,8 @@ impl VmmWorkspaceExecutor {
             egress_vsock: egress_bridge,
             planner_vsock: None,
             pty_vsock: None,
-            memory_mib: DEFAULT_BOX_MEMORY_MIB,
-            cpus: DEFAULT_BOX_CPUS,
+            memory_mib: self.box_memory_mib,
+            cpus: self.box_cpus,
             limits: Some(limits),
             runtime_dir: run_dir,
             command_override: req.command.clone(),
@@ -463,9 +478,7 @@ impl AgentSessionExecutor for VmmWorkspaceExecutor {
             .set_nonblocking(true)
             .map_err(|e| BackendError::Internal(format!("set pty listener nonblocking: {e}")))?;
 
-        let mut limits = ResourceLimits::default_for_box(DEFAULT_BOX_MEMORY_MIB);
-        limits.strict =
-            self.cgroup_strict || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
+        let limits = self.build_limits(self.agent_memory_mib);
 
         let cfg = BoxConfig {
             kernel: self.assets.kernel.clone(),
@@ -483,8 +496,8 @@ impl AgentSessionExecutor for VmmWorkspaceExecutor {
                 cid,
                 host_vsock_port: DEFAULT_PTY_VSOCK_PORT,
             }),
-            memory_mib: DEFAULT_BOX_MEMORY_MIB,
-            cpus: DEFAULT_BOX_CPUS,
+            memory_mib: self.agent_memory_mib,
+            cpus: self.box_cpus,
             limits: Some(limits),
             runtime_dir: run_dir,
             command_override: req.command.clone(),

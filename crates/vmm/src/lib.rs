@@ -9,7 +9,9 @@ pub mod cgroup;
 pub mod pty_sanitize;
 pub mod vsock;
 
-pub use cgroup::{BoxCgroup, CgroupStatus, ResourceLimits, setup_appliance_cgroup_hierarchy};
+pub use cgroup::{
+    BoxCgroup, CgroupStatus, DEFAULT_BOX_PIDS_MAX, ResourceLimits, setup_appliance_cgroup_hierarchy,
+};
 pub use pty_sanitize::PtySanitizer;
 
 use std::fmt::{self, Write as _};
@@ -32,6 +34,8 @@ pub const DEFAULT_EGRESS_GUEST_LOCAL_PORT: u16 = 3128;
 pub const DEFAULT_PLANNER_VSOCK_PORT: u32 = 3129;
 pub const DEFAULT_PTY_VSOCK_PORT: u32 = 3130;
 pub const DEFAULT_BOX_MEMORY_MIB: u32 = 256;
+pub const DEFAULT_AGENT_MEMORY_MIB: u32 = 512;
+pub const DEFAULT_FETCHER_MEMORY_MIB: u32 = 512;
 pub const DEFAULT_BOX_CPUS: u32 = 1;
 pub const UNTRUSTED_GUEST_UID: u32 = 65534;
 pub const UNTRUSTED_GUEST_GID: u32 = 65534;

@@ -279,6 +279,14 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub cgroup_strict: Option<bool>,
     #[serde(default)]
+    pub box_memory_mib: Option<u32>,
+    #[serde(default)]
+    pub agent_memory_mib: Option<u32>,
+    #[serde(default)]
+    pub box_cpus: Option<u32>,
+    #[serde(default)]
+    pub box_pids_max: Option<u32>,
+    #[serde(default)]
     pub egress_io_timeout_secs: Option<u64>,
     #[serde(default)]
     pub assets: RuntimeAssetsConfig,
@@ -378,6 +386,18 @@ impl DaemonConfig {
         }
         if self.egress_io_timeout_secs == Some(0) {
             return Err("egress_io_timeout_secs must be > 0".into());
+        }
+        if self.box_memory_mib == Some(0) {
+            return Err("box_memory_mib must be > 0".into());
+        }
+        if self.agent_memory_mib == Some(0) {
+            return Err("agent_memory_mib must be > 0".into());
+        }
+        if self.box_cpus == Some(0) {
+            return Err("box_cpus must be > 0".into());
+        }
+        if self.box_pids_max == Some(0) {
+            return Err("box_pids_max must be > 0".into());
         }
         Ok(())
     }

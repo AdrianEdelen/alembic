@@ -186,7 +186,11 @@ mod tests {
             "secrets_ram_root": "/dev/shm",
             "planner_uid": 1001,
             "branch_quota_bytes": 1048576,
-            "cgroup_strict": true
+            "cgroup_strict": true,
+            "box_memory_mib": 384,
+            "agent_memory_mib": 768,
+            "box_cpus": 2,
+            "box_pids_max": 256
         }"#;
         fs::write(&cfg_path, valid).unwrap();
         let parsed = DaemonConfig::load(&cfg_path).unwrap();
@@ -195,6 +199,10 @@ mod tests {
         assert_eq!(parsed.planner_uid, Some(1001));
         assert_eq!(parsed.branch_quota_bytes, Some(1048576));
         assert_eq!(parsed.cgroup_strict, Some(true));
+        assert_eq!(parsed.box_memory_mib, Some(384));
+        assert_eq!(parsed.agent_memory_mib, Some(768));
+        assert_eq!(parsed.box_cpus, Some(2));
+        assert_eq!(parsed.box_pids_max, Some(256));
 
         let bad_cases = [
             r#"{ "unknown_field": true }"#,
@@ -202,6 +210,10 @@ mod tests {
             r#"{ "branch_quota_bytes": 0 }"#,
             r#"{ "max_import_bytes": 0 }"#,
             r#"{ "max_import_entries": 0 }"#,
+            r#"{ "box_memory_mib": 0 }"#,
+            r#"{ "agent_memory_mib": 0 }"#,
+            r#"{ "box_cpus": 0 }"#,
+            r#"{ "box_pids_max": 0 }"#,
             r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [] } ] }"#,
             r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [ { "host": "127.0.0.1", "port": 80 } ] } ] }"#,
             r#"{ "egress_policies": [ { "policy_id": "p1", "allowed_targets": [ { "host": "a.example", "port": 0 } ] } ] }"#,

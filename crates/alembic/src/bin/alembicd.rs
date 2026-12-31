@@ -221,6 +221,18 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     }
     executor.allowed_rootfs = cfg.allowed_rootfs;
     executor.cgroup_strict = cfg.cgroup_strict.unwrap_or(true);
+    if let Some(m) = cfg.box_memory_mib {
+        executor.box_memory_mib = m;
+    }
+    if let Some(m) = cfg.agent_memory_mib {
+        executor.agent_memory_mib = m;
+    }
+    if let Some(c) = cfg.box_cpus {
+        executor.box_cpus = c;
+    }
+    if let Some(p) = cfg.box_pids_max {
+        executor.box_pids_max = p;
+    }
     executor.egress_io_timeout = cfg
         .egress_io_timeout_secs
         .map(|s| std::time::Duration::from_secs(s.clamp(1, 300)));
