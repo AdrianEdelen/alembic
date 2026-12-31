@@ -1,6 +1,6 @@
 //! Host-side tree diffing, bounded unified text patches, and symlink-safe file reads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
@@ -81,34 +81,65 @@ pub fn diff_trees(base_root: &Path, target_root: &Path) -> io::Result<Vec<DiffEn
     collect_tree(base_root, "", 0, &mut base_entries)?;
     collect_tree(target_root, "", 0, &mut target_entries)?;
 
-    let all_paths: BTreeSet<&String> = base_entries.keys().chain(target_entries.keys()).collect();
-
+    // Linear two-iterator merge over sorted BTreeMaps (zero extra BTreeSet allocation).
+    let mut base_it = base_entries.into_iter().peekable();
+    let mut target_it = target_entries.into_iter().peekable();
+    let mut buf1 = vec![0u8; 16 * 1024];
+    let mut buf2 = vec![0u8; 16 * 1024];
     let mut diffs = Vec::new();
-    for rel in all_paths {
-        match (base_entries.get(rel), target_entries.get(rel)) {
-            (None, Some(new_e)) => diffs.push(DiffEntry {
-                kind: DiffKind::Added,
-                path: rel.clone(),
-                old_size: None,
-                new_size: Some(new_e.size()),
-            }),
-            (Some(old_e), None) => diffs.push(DiffEntry {
-                kind: DiffKind::Deleted,
-                path: rel.clone(),
-                old_size: Some(old_e.size()),
-                new_size: None,
-            }),
-            (Some(old_e), Some(new_e)) => {
-                if entries_differ(old_e, new_e)? {
+    loop {
+        match (base_it.peek(), target_it.peek()) {
+            (None, None) => break,
+            (Some(_), None) => {
+                let (rel, old_e) = base_it.next().unwrap();
+                diffs.push(DiffEntry {
+                    kind: DiffKind::Deleted,
+                    path: rel,
+                    old_size: Some(old_e.size()),
+                    new_size: None,
+                });
+            }
+            (None, Some(_)) => {
+                let (rel, new_e) = target_it.next().unwrap();
+                diffs.push(DiffEntry {
+                    kind: DiffKind::Added,
+                    path: rel,
+                    old_size: None,
+                    new_size: Some(new_e.size()),
+                });
+            }
+            (Some((bk, _)), Some((tk, _))) => match bk.cmp(tk) {
+                std::cmp::Ordering::Less => {
+                    let (rel, old_e) = base_it.next().unwrap();
                     diffs.push(DiffEntry {
-                        kind: DiffKind::Modified,
-                        path: rel.clone(),
+                        kind: DiffKind::Deleted,
+                        path: rel,
                         old_size: Some(old_e.size()),
+                        new_size: None,
+                    });
+                }
+                std::cmp::Ordering::Greater => {
+                    let (rel, new_e) = target_it.next().unwrap();
+                    diffs.push(DiffEntry {
+                        kind: DiffKind::Added,
+                        path: rel,
+                        old_size: None,
                         new_size: Some(new_e.size()),
                     });
                 }
-            }
-            (None, None) => {}
+                std::cmp::Ordering::Equal => {
+                    let (rel, old_e) = base_it.next().unwrap();
+                    let (_, new_e) = target_it.next().unwrap();
+                    if entries_differ(&old_e, &new_e, &mut buf1, &mut buf2)? {
+                        diffs.push(DiffEntry {
+                            kind: DiffKind::Modified,
+                            path: rel,
+                            old_size: Some(old_e.size()),
+                            new_size: Some(new_e.size()),
+                        });
+                    }
+                }
+            },
         }
     }
 
@@ -172,7 +203,12 @@ fn collect_tree(
     Ok(())
 }
 
-fn entries_differ(a: &TreeEntry, b: &TreeEntry) -> io::Result<bool> {
+fn entries_differ(
+    a: &TreeEntry,
+    b: &TreeEntry,
+    buf1: &mut [u8],
+    buf2: &mut [u8],
+) -> io::Result<bool> {
     match (a, b) {
         (
             TreeEntry::File {
@@ -191,7 +227,7 @@ fn entries_differ(a: &TreeEntry, b: &TreeEntry) -> io::Result<bool> {
                 // Fail conservatively on huge/sparse files rather than letting a guest DoS host diff.
                 return Ok(true);
             }
-            files_differ(p1, p2)
+            files_differ(p1, p2, buf1, buf2)
         }
         (TreeEntry::Symlink { target: t1, .. }, TreeEntry::Symlink { target: t2, .. }) => {
             Ok(t1 != t2)
@@ -608,14 +644,18 @@ pub fn open_regular_nofollow(p: &Path) -> io::Result<File> {
     Ok(f)
 }
 
-fn files_differ(p1: &Path, p2: &Path) -> io::Result<bool> {
+fn files_differ(p1: &Path, p2: &Path, buf1: &mut [u8], buf2: &mut [u8]) -> io::Result<bool> {
     let mut f1 = open_regular_nofollow(p1)?;
     let mut f2 = open_regular_nofollow(p2)?;
-    let mut buf1 = [0u8; 8192];
-    let mut buf2 = [0u8; 8192];
+    let m1 = f1.metadata()?;
+    let m2 = f2.metadata()?;
+    // Kernel-authoritative identical inode fast-path (never skip based on forgeable mtime).
+    if m1.dev() == m2.dev() && m1.ino() == m2.ino() {
+        return Ok(false);
+    }
     loop {
-        let n1 = read_chunk(&mut f1, &mut buf1)?;
-        let n2 = read_chunk(&mut f2, &mut buf2)?;
+        let n1 = read_chunk(&mut f1, buf1)?;
+        let n2 = read_chunk(&mut f2, buf2)?;
         if n1 != n2 || buf1[..n1] != buf2[..n2] {
             return Ok(true);
         }

@@ -29,6 +29,7 @@ struct ImportWalkCtx<'a> {
     max_entries: usize,
     entries: usize,
     bytes: u64,
+    buf: Vec<u8>,
 }
 
 fn stream_dir_for_import(
@@ -110,10 +111,9 @@ fn stream_dir_for_import(
                     mode: mode & 0o777,
                     size,
                 })?;
-                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
                 let mut sent = 0u64;
                 loop {
-                    let n = file.read(&mut buf)?;
+                    let n = file.read(&mut ctx.buf)?;
                     if n == 0 {
                         break;
                     }
@@ -125,7 +125,7 @@ fn stream_dir_for_import(
                         ));
                     }
                     emit(&ImportFrame::FileChunk {
-                        data_hex: encode_hex(&buf[..n]),
+                        data_hex: encode_hex(&ctx.buf[..n]),
                     })?;
                 }
                 if sent != size {
@@ -198,6 +198,7 @@ pub(crate) fn handle_volumes_import<W: Write>(
         max_entries: opts.max_entries.unwrap_or(usize::MAX),
         entries: 0,
         bytes: 0,
+        buf: vec![0u8; STREAM_CHUNK_BYTES],
     };
 
     let resp = call_unix_import(

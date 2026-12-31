@@ -359,19 +359,28 @@ where
             ),
         )));
     }
-    let mut entries = 0usize;
-    let mut bytes = 0u64;
-    walk_export_dir(root, "", 0, limits, &mut entries, &mut bytes, &mut emit)?;
-    Ok((entries, bytes))
+    let mut ctx = ExportWalkCtx {
+        limits,
+        entries: 0,
+        bytes: 0,
+        buf: vec![0u8; STREAM_CHUNK_BYTES],
+    };
+    walk_export_dir(root, "", 0, &mut ctx, &mut emit)?;
+    Ok((ctx.entries, ctx.bytes))
+}
+
+struct ExportWalkCtx {
+    limits: TransferLimits,
+    entries: usize,
+    bytes: u64,
+    buf: Vec<u8>,
 }
 
 fn walk_export_dir<F, E>(
     dir: &Path,
     prefix: &str,
     depth: usize,
-    limits: TransferLimits,
-    entries: &mut usize,
-    bytes: &mut u64,
+    ctx: &mut ExportWalkCtx,
     emit: &mut F,
 ) -> std::result::Result<(), E>
 where
@@ -392,10 +401,13 @@ where
     names.sort();
 
     for name in names {
-        if *entries >= limits.max_entries {
+        if ctx.entries >= ctx.limits.max_entries {
             return Err(E::from(io::Error::new(
                 ErrorKind::InvalidData,
-                format!("export entry count exceeds limit ({})", limits.max_entries),
+                format!(
+                    "export entry count exceeds limit ({})",
+                    ctx.limits.max_entries
+                ),
             )));
         }
         let name_str = name.to_string_lossy();
@@ -428,7 +440,7 @@ where
                     format!("refusing to export {reason} {rel:?} -> {target_str:?}"),
                 )));
             }
-            *entries += 1;
+            ctx.entries += 1;
             emit(ExportEvent::Symlink {
                 path: rel,
                 target: target_str.to_string(),
@@ -447,23 +459,24 @@ where
                 format!("refusing to export setuid/setgid entry {rel:?}"),
             )));
         }
-        *entries += 1;
+        ctx.entries += 1;
         if ft.is_dir() {
             emit(ExportEvent::Dir {
                 path: rel.clone(),
                 mode: mode & 0o777,
             })?;
-            walk_export_dir(&full, &rel, depth + 1, limits, entries, bytes, emit)?;
+            walk_export_dir(&full, &rel, depth + 1, ctx, emit)?;
         } else {
             let mut file = open_regular_nofollow(&full).map_err(E::from)?;
             let size = file.metadata().map_err(E::from)?.len();
-            if bytes
+            if ctx
+                .bytes
                 .checked_add(size)
-                .is_none_or(|total| total > limits.max_bytes)
+                .is_none_or(|total| total > ctx.limits.max_bytes)
             {
                 return Err(E::from(io::Error::new(
                     ErrorKind::InvalidData,
-                    format!("export exceeds {} byte limit", limits.max_bytes),
+                    format!("export exceeds {} byte limit", ctx.limits.max_bytes),
                 )));
             }
             emit(ExportEvent::FileBegin {
@@ -471,10 +484,9 @@ where
                 mode: mode & 0o777,
                 size,
             })?;
-            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
             let mut sent = 0u64;
             loop {
-                let n = file.read(&mut buf).map_err(E::from)?;
+                let n = file.read(&mut ctx.buf).map_err(E::from)?;
                 if n == 0 {
                     break;
                 }
@@ -485,7 +497,7 @@ where
                         format!("export file {rel:?} grew during read"),
                     )));
                 }
-                emit(ExportEvent::FileChunk(buf[..n].to_vec()))?;
+                emit(ExportEvent::FileChunk(ctx.buf[..n].to_vec()))?;
             }
             if sent != size {
                 return Err(E::from(io::Error::new(
@@ -493,7 +505,7 @@ where
                     format!("export file {rel:?} changed size during read ({sent} != {size})"),
                 )));
             }
-            *bytes += sent;
+            ctx.bytes += sent;
             emit(ExportEvent::FileEnd)?;
         }
     }

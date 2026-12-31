@@ -5,7 +5,7 @@ mod patch;
 mod transfer;
 
 pub const MAX_DIFF_DEPTH: usize = crate::driver::MAX_TREE_DEPTH;
-pub const MAX_DIFF_ENTRIES: usize = 10_000;
+pub const MAX_DIFF_ENTRIES: usize = 100_000;
 pub const MAX_IMPORT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_IMPORT_ENTRIES: usize = MAX_DIFF_ENTRIES;
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;

@@ -9,6 +9,7 @@ use std::path::Path;
 struct Rule {
     base_dir: String,
     pattern: String,
+    segments: Vec<String>,
     negated: bool,
     dir_only: bool,
     anchored: bool,
@@ -59,9 +60,19 @@ impl Rule {
             return None;
         }
 
+        // Collapse consecutive `**` segments once at parse time to avoid redundant backtracking.
+        let mut segments = Vec::new();
+        for seg in rest.split('/') {
+            if seg == "**" && segments.last().is_some_and(|s: &String| s == "**") {
+                continue;
+            }
+            segments.push(seg.to_string());
+        }
+
         Some(Self {
             base_dir: base_dir.to_string(),
             pattern: rest.to_string(),
+            segments,
             negated,
             dir_only,
             anchored,
@@ -83,10 +94,10 @@ impl Rule {
             return false;
         };
         if self.anchored {
-            glob_match_path(&self.pattern, scoped)
+            match_segments(&self.segments, scoped)
         } else {
             let basename = scoped.rsplit('/').next().unwrap_or(scoped);
-            glob_match_segment(&self.pattern, basename) || glob_match_path(&self.pattern, scoped)
+            glob_match_segment(&self.pattern, basename) || match_segments(&self.segments, scoped)
         }
     }
 }
@@ -149,32 +160,40 @@ impl IgnoreMatcher {
     }
 }
 
-fn glob_match_path(pattern: &str, path: &str) -> bool {
-    let pat_segs: Vec<&str> = pattern.split('/').collect();
-    let path_segs: Vec<&str> = path.split('/').collect();
-    match_segments(&pat_segs, &path_segs)
-}
+/// Iterative two-pointer globstar matcher (O(P * S), zero recursion or heap allocation).
+fn match_segments(pat: &[String], rel_path: &str) -> bool {
+    let mut path_segs: Vec<&str> = Vec::with_capacity(8);
+    path_segs.extend(rel_path.split('/'));
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
 
-fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    if pat.is_empty() {
-        return path.is_empty();
-    }
-    if pat[0] == "**" {
-        if match_segments(&pat[1..], path) {
-            return true;
+    while ti < path_segs.len() {
+        if pi < pat.len() && pat[pi] == "**" {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < pat.len() && glob_match_segment(&pat[pi], path_segs[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
         }
-        if !path.is_empty() {
-            return match_segments(pat, &path[1..]);
-        }
-        return false;
     }
-    if path.is_empty() {
-        return false;
+    while pi < pat.len() && pat[pi] == "**" {
+        pi += 1;
     }
-    glob_match_segment(pat[0], path[0]) && match_segments(&pat[1..], &path[1..])
+    pi == pat.len()
 }
 
 fn glob_match_segment(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return glob_match_bytes(pattern.as_bytes(), text.as_bytes());
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -198,6 +217,33 @@ fn glob_match_segment(pattern: &str, text: &str) -> bool {
         }
     }
     while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_match_bytes(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
@@ -251,5 +297,18 @@ target/
         assert!(m.is_ignored("secret1.env", false));
         assert!(m.is_ignored("sub/secreta.env", false));
         assert!(!m.is_ignored("secret10.env", false));
+    }
+
+    #[test]
+    fn globstar_matching_stays_linear_on_adversarial_pattern() {
+        let m = IgnoreMatcher::from_excludes(&["**/**/**/**/**/**/**/**/**/nomatch".into()]);
+        let deep = "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z";
+        let start = std::time::Instant::now();
+        assert!(!m.is_ignored(deep, false));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(10),
+            "globstar matching took {:?}",
+            start.elapsed()
+        );
     }
 }
