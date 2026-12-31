@@ -52,6 +52,7 @@ structure Branch where
   sealedSnap : Option String
   attachedPid : Option Nat := none
   tainted : Bool := false
+  ownerSession : Option String := none
   deriving DecidableEq, Repr
 
 structure Catalog where
@@ -67,6 +68,7 @@ inductive Step where
   | acquirePermanent (vol : String) (actor : String)
   | releasePermanent (vol : String) (actor : String)
   | branchRw (vol : String) (baseSnap : String) (branchId : String) (intent : BranchIntent)
+      (ownerSession : Option String := none)
   | sealRo (branchId : String) (newSnapId : String)
   | casHead (vol : String) (expectedBase : String) (newSnap : String)
   | discardBranch (branchId : String)
@@ -74,6 +76,7 @@ inductive Step where
   | detachBranch (branchId : String)
   | setBranchTainted (branchId : String) (tainted : Bool)
   | rewindVolume (vol : String) (snapshotId : String)
+  | deleteSnapshot (snapId : String)
   | cleanupUncommitted
   deriving DecidableEq, Repr
 
@@ -165,9 +168,14 @@ def stepReleasePermanent (cat : Catalog) (vol actor : String) : StepOutcome × C
       else
         (.ok, { cat with volumes := updateVolume cat.volumes vol (fun x => { x with lease := .none }) })
 
+def optIdValid : Option String → Bool
+  | none => true
+  | some s => isValidId s
+
 def stepBranchRw
-    (cat : Catalog) (vol baseSnap branchId : String) (intent : BranchIntent) : StepOutcome × Catalog :=
-  if !isValidId vol || !isValidId baseSnap || !isValidId branchId then
+    (cat : Catalog) (vol baseSnap branchId : String) (intent : BranchIntent)
+    (ownerSession : Option String := none) : StepOutcome × Catalog :=
+  if !isValidId vol || !isValidId baseSnap || !isValidId branchId || !optIdValid ownerSession then
     (.errInvalidId, cat)
   else
     match findVolume cat vol with
@@ -191,7 +199,8 @@ def stepBranchRw
               else
                 let br : Branch :=
                   { id := branchId, volume := vol, base := baseSnap,
-                    intent := intent, frozen := false, sealedSnap := none }
+                    intent := intent, frozen := false, sealedSnap := none,
+                    ownerSession := ownerSession }
                 (.ok, { cat with branches := br :: cat.branches })
             | .exclusive, .maint =>
               if v.lease != .none then
@@ -201,13 +210,15 @@ def stepBranchRw
               else
                 let br : Branch :=
                   { id := branchId, volume := vol, base := baseSnap,
-                    intent := .maint, frozen := false, sealedSnap := none }
+                    intent := .maint, frozen := false, sealedSnap := none,
+                    ownerSession := ownerSession }
                 let vols' := updateVolume cat.volumes vol (fun x => { x with lease := .maint branchId })
                 (.ok, { cat with volumes := vols', branches := br :: cat.branches })
             | _, .discard =>
               let br : Branch :=
                 { id := branchId, volume := vol, base := baseSnap,
-                  intent := .discard, frozen := false, sealedSnap := none }
+                  intent := .discard, frozen := false, sealedSnap := none,
+                  ownerSession := ownerSession }
               (.ok, { cat with branches := br :: cat.branches })
 
 def stepSealRo (cat : Catalog) (branchId newSnapId : String) : StepOutcome × Catalog :=
@@ -227,7 +238,8 @@ def stepSealRo (cat : Catalog) (branchId newSnapId : String) : StepOutcome × Ca
         let branches' := updateBranch cat.branches branchId (fun x =>
           { x with frozen := true, sealedSnap := some newSnapId })
         let snap : Snapshot :=
-          { id := newSnapId, volume := b.volume, parent := some b.base, retainedConflict := false }
+          { id := newSnapId, volume := b.volume, parent := some b.base,
+            retainedConflict := false, tainted := b.tainted }
         (.ok, { cat with branches := branches', snapshots := snap :: cat.snapshots })
 
 def validateCasCommit (v : Volume) (expectedBase : String) (owning : Option Branch) : StepOutcome :=
@@ -374,11 +386,24 @@ def stepCleanupUncommitted (cat : Catalog) : StepOutcome × Catalog :=
   let vols' := cat.volumes.map (fun v => { v with lease := .none })
   (.ok, { volumes := vols', snapshots := snaps', branches := [] })
 
+def stepDeleteSnapshot (cat : Catalog) (snapId : String) : StepOutcome × Catalog :=
+  if !isValidId snapId then
+    (.errInvalidId, cat)
+  else if (findSnapshot cat snapId).isNone then
+    (.ok, cat)
+  else if cat.volumes.any (fun v => v.head == snapId) ||
+          cat.branches.any (fun b => b.base == snapId || b.sealedSnap == some snapId) ||
+          cat.snapshots.any (fun s => s.parent == some snapId) then
+    (.errPolicyViolation, cat)
+  else
+    (.ok, { cat with snapshots := removeSnapshot cat.snapshots snapId })
+
 def step (cat : Catalog) : Step → StepOutcome × Catalog
   | .initVolume name mode => stepInitVolume cat name mode
   | .acquirePermanent vol actor => stepAcquirePermanent cat vol actor
   | .releasePermanent vol actor => stepReleasePermanent cat vol actor
-  | .branchRw vol baseSnap branchId intent => stepBranchRw cat vol baseSnap branchId intent
+  | .branchRw vol baseSnap branchId intent ownerSession =>
+    stepBranchRw cat vol baseSnap branchId intent ownerSession
   | .sealRo branchId newSnapId => stepSealRo cat branchId newSnapId
   | .casHead vol expectedBase newSnap => stepCasHead cat vol expectedBase newSnap
   | .discardBranch branchId => stepDiscardBranch cat branchId
@@ -386,6 +411,7 @@ def step (cat : Catalog) : Step → StepOutcome × Catalog
   | .detachBranch branchId => stepDetachBranch cat branchId
   | .setBranchTainted branchId tainted => stepSetBranchTainted cat branchId tainted
   | .rewindVolume vol snapshotId => stepRewindVolume cat vol snapshotId
+  | .deleteSnapshot snapId => stepDeleteSnapshot cat snapId
   | .cleanupUncommitted => stepCleanupUncommitted cat
 
 def runTrace (cat : Catalog) : List Step → List StepOutcome × Catalog
@@ -799,8 +825,9 @@ private theorem stepReleasePermanent_preserves (cat : Catalog) (vol actor : Stri
             exact hInv.headExists v hv
 
 private theorem stepBranchRw_preserves (cat : Catalog) (vol baseSnap branchId : String) (intent : BranchIntent)
+    (ownerSession : Option String := none)
     (hInv : ExclusivityInvariant cat) :
-    ExclusivityInvariant (stepBranchRw cat vol baseSnap branchId intent).2 := by
+    ExclusivityInvariant (stepBranchRw cat vol baseSnap branchId intent ownerSession).2 := by
   unfold stepBranchRw
   split
   · exact hInv
@@ -849,7 +876,8 @@ private theorem stepBranchRw_preserves (cat : Catalog) (vol baseSnap branchId : 
                     simpa [bne_eq_false_iff_eq] using this
                   let newBr : Branch :=
                     { id := branchId, volume := vol, base := baseSnap,
-                      intent := .maint, frozen := false, sealedSnap := none }
+                      intent := .maint, frozen := false, sealedSnap := none,
+                      ownerSession := ownerSession }
                   dsimp only
                   refine ⟨?_, hInv.snapUnique, ⟨hBrFresh, hInv.branchUnique⟩, ?_, ?_, ?_, ?_⟩
                   · dsimp only
@@ -1472,6 +1500,33 @@ private theorem stepRewindVolume_preserves (cat : Catalog) (vol snapshotId : Str
               · simp only [beq_false_of_ne hEq, Bool.false_eq_true, ↓reduceIte]
                 exact hInv.headExists v hv
 
+private theorem stepDeleteSnapshot_preserves (cat : Catalog) (snapId : String)
+    (hInv : ExclusivityInvariant cat) :
+    ExclusivityInvariant (stepDeleteSnapshot cat snapId).2 := by
+  unfold stepDeleteSnapshot
+  split
+  · exact hInv
+  · split
+    · exact hInv
+    · split
+      · exact hInv
+      · rename_i _ _ hNotPinned
+        have hNotHead : cat.volumes.any (fun v => v.head == snapId) = false := by
+          simp only [Bool.or_eq_true, not_or] at hNotPinned
+          exact Bool.eq_false_iff.mpr hNotPinned.1.1
+        refine ⟨hInv.volUnique,
+          uniqueKeys_filter Snapshot.id (fun s => s.id != snapId) cat.snapshots hInv.snapUnique,
+          hInv.branchUnique, hInv.branchableNoLease, hInv.maintLeaseHasBranch, hInv.branchValid, ?_⟩
+        intro v hv
+        rcases hInv.headExists v hv with ⟨s, hs, hSid, hSvol⟩
+        have hNe : s.id ≠ snapId := by
+          intro hEq
+          have hAny : cat.volumes.any (fun w => w.head == snapId) = true :=
+            List.any_eq_true.mpr ⟨v, hv, beq_iff_eq.mpr (hSid.symm.trans hEq)⟩
+          rw [hNotHead] at hAny
+          cases hAny
+        exact ⟨s, List.mem_filter.mpr ⟨hs, bne_iff_ne.mpr hNe⟩, hSid, hSvol⟩
+
 private theorem stepCleanupUncommitted_preserves (cat : Catalog)
     (hInv : ExclusivityInvariant cat) :
     ExclusivityInvariant (stepCleanupUncommitted cat).2 := by
@@ -1520,8 +1575,8 @@ theorem exclusivity_preserved_step (cat : Catalog) (s : Step)
   | initVolume name mode => exact stepInitVolume_preserves cat name mode hInv
   | acquirePermanent vol actor => exact stepAcquirePermanent_preserves cat vol actor hInv
   | releasePermanent vol actor => exact stepReleasePermanent_preserves cat vol actor hInv
-  | branchRw vol baseSnap branchId intent =>
-    exact stepBranchRw_preserves cat vol baseSnap branchId intent hInv
+  | branchRw vol baseSnap branchId intent ownerSession =>
+    exact stepBranchRw_preserves cat vol baseSnap branchId intent ownerSession hInv
   | sealRo branchId newSnapId => exact stepSealRo_preserves cat branchId newSnapId hInv
   | casHead vol expectedBase newSnap => exact stepCasHead_preserves cat vol expectedBase newSnap hInv
   | discardBranch branchId => exact stepDiscardBranch_preserves cat branchId hInv
@@ -1529,7 +1584,29 @@ theorem exclusivity_preserved_step (cat : Catalog) (s : Step)
   | detachBranch branchId => exact stepDetachBranch_preserves cat branchId hInv
   | setBranchTainted branchId tainted => exact stepSetBranchTainted_preserves cat branchId tainted hInv
   | rewindVolume vol snapshotId => exact stepRewindVolume_preserves cat vol snapshotId hInv
+  | deleteSnapshot snapId => exact stepDeleteSnapshot_preserves cat snapId hInv
   | cleanupUncommitted => exact stepCleanupUncommitted_preserves cat hInv
+
+/-- Unreferenced snapshot deletion guard: deleting a valid snapshot that exists and is pinned by
+    any volume HEAD, active branch (`base` or `sealedSnap`), or child snapshot (`parent`) always
+    returns `.errPolicyViolation` and leaves the catalog unchanged. -/
+theorem deleteSnapshot_never_removes_head_or_pinned
+    (cat : Catalog) (snapId : String)
+    (hValid : isValidId snapId = true)
+    (hExists : (findSnapshot cat snapId).isSome = true)
+    (hPinned :
+      cat.volumes.any (fun v => v.head == snapId) = true ∨
+      cat.branches.any (fun b => b.base == snapId || b.sealedSnap == some snapId) = true ∨
+      cat.snapshots.any (fun s => s.parent == some snapId) = true) :
+    step cat (.deleteSnapshot snapId) = (.errPolicyViolation, cat) := by
+  have hPinBool :
+      (cat.volumes.any (fun v => v.head == snapId) ||
+       cat.branches.any (fun b => b.base == snapId || b.sealedSnap == some snapId) ||
+       cat.snapshots.any (fun s => s.parent == some snapId)) = true := by
+    rcases hPinned with h | h | h <;> simp [h]
+  have hNotNone : (findSnapshot cat snapId).isNone = false := by
+    cases h : findSnapshot cat snapId <;> simp [h] at hExists ⊢
+  simp [step, stepDeleteSnapshot, hValid, hNotNone, hPinBool]
 
 /-- Multi-step trace soundness (§4 Invariants #3 & #4): by induction over arbitrary finite command
     sequences `List Step`, any execution starting from a valid catalog preserves

@@ -46,11 +46,16 @@ private def parseStep (j : Json) : Except String Step := do
     pure (.releasePermanent (← asString (← getReqField fields "vol"))
                             (← asString (← getReqField fields "actor")))
   | "branch" =>
-    checkKnownFields fields ["op", "vol", "base_snap", "branch_id", "intent"]
+    checkKnownFields fields ["op", "vol", "base_snap", "branch_id", "intent", "owner_session"]
+    let ownerSession ← match getOptField fields "owner_session" with
+      | none => pure none
+      | some Json.null => pure none
+      | some val => pure (some (← asString val))
     pure (.branchRw (← asString (← getReqField fields "vol"))
                     (← asString (← getReqField fields "base_snap"))
                     (← asString (← getReqField fields "branch_id"))
-                    (← parseBranchIntent (← getReqField fields "intent")))
+                    (← parseBranchIntent (← getReqField fields "intent"))
+                    ownerSession)
   | "seal" =>
     checkKnownFields fields ["op", "branch_id", "new_snap_id"]
     pure (.sealRo (← asString (← getReqField fields "branch_id"))
@@ -78,6 +83,9 @@ private def parseStep (j : Json) : Except String Step := do
     checkKnownFields fields ["op", "vol", "snapshot_id"]
     pure (.rewindVolume (← asString (← getReqField fields "vol"))
                         (← asString (← getReqField fields "snapshot_id")))
+  | "delete_snapshot" =>
+    checkKnownFields fields ["op", "snap_id"]
+    pure (.deleteSnapshot (← asString (← getReqField fields "snap_id")))
   | "cleanup" =>
     checkKnownFields fields ["op"]
     pure .cleanupUncommitted
@@ -126,7 +134,8 @@ private def formatCatalog (cat : Catalog) : String :=
   let brStrs := branches.map (fun b =>
     let sealed := match b.sealedSnap with | some sid => sid | none => "none"
     let pidStr := match b.attachedPid with | some p => toString p | none => "none"
-    s!"{b.id}:{b.volume}:{intentStr b.intent}:{boolStr b.frozen}:{sealed}:{boolStr b.tainted}:{pidStr}")
+    let ownerStr := match b.ownerSession with | some o => o | none => "none"
+    s!"{b.id}:{b.volume}:{intentStr b.intent}:{boolStr b.frozen}:{sealed}:{boolStr b.tainted}:{pidStr}:{ownerStr}")
   s!"vols=[{String.intercalate "," volStrs}] " ++
   s!"snaps=[{String.intercalate "," snapStrs}] " ++
   s!"branches=[{String.intercalate "," brStrs}]"

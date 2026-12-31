@@ -482,6 +482,9 @@ impl<D: CoWDriver> StateManager<D> {
         validate_id(vol)?;
         validate_id(base_snap)?;
         validate_id(branch_id)?;
+        if let Some(ref s) = owner_session {
+            validate_id(s)?;
+        }
         let _lock = CatalogLock::acquire(&self.root)?;
         self.reload()?;
 

@@ -1104,6 +1104,8 @@ enum StateFuzzStep {
         base_snap: String,
         branch_id: String,
         intent: BranchIntent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_session: Option<String>,
     },
     Seal {
         branch_id: String,
@@ -1131,6 +1133,9 @@ enum StateFuzzStep {
     Rewind {
         vol: String,
         snapshot_id: String,
+    },
+    DeleteSnapshot {
+        snap_id: String,
     },
     Cleanup,
 }
@@ -1175,7 +1180,7 @@ fn gen_state_trace(rng: &mut XorShift64) -> StateFuzzTrace {
 
     let len = 18 + rng.pick(13);
     for _ in 0..len {
-        match rng.pick(24) {
+        match rng.pick(26) {
             0 => {
                 let name = if rng.pick(6) == 0 {
                     "..bad".into()
@@ -1218,11 +1223,17 @@ fn gen_state_trace(rng: &mut XorShift64) -> StateFuzzTrace {
                     id
                 };
                 let intent = intents[rng.pick(intents.len())];
+                let owner_session = match rng.pick(4) {
+                    0 => Some("agent-1".to_string()),
+                    1 => Some("../bad".to_string()),
+                    _ => None,
+                };
                 steps.push(StateFuzzStep::Branch {
                     vol,
                     base_snap,
                     branch_id,
                     intent,
+                    owner_session,
                 });
             }
             9..=11 => {
@@ -1316,6 +1327,16 @@ fn gen_state_trace(rng: &mut XorShift64) -> StateFuzzTrace {
                 };
                 steps.push(StateFuzzStep::Rewind { vol, snapshot_id });
             }
+            23..=24 => {
+                let snap_id = if rng.pick(6) == 0 {
+                    "..bad".into()
+                } else if rng.pick(4) == 0 {
+                    "missing-snap".into()
+                } else {
+                    known_snaps[rng.pick(known_snaps.len())].clone()
+                };
+                steps.push(StateFuzzStep::DeleteSnapshot { snap_id });
+            }
             _ => steps.push(StateFuzzStep::Cleanup),
         }
     }
@@ -1377,7 +1398,16 @@ fn eval_state_trace_rust(trace: &StateFuzzTrace, trace_dir: &Path) -> Result<Str
                 base_snap,
                 branch_id,
                 intent,
-            } => outcome_tag(mgr.branch_rw_with_intent(vol, base_snap, branch_id, *intent))?,
+                owner_session,
+            } => outcome_tag(mgr.branch_rw_with_owner(&state_btrfs::BranchOpts {
+                volume: vol,
+                base_snap,
+                branch_id,
+                intent: *intent,
+                tainted: false,
+                created_by_planner: owner_session.is_some(),
+                owner_session: owner_session.clone(),
+            }))?,
             StateFuzzStep::Seal {
                 branch_id,
                 new_snap_id,
@@ -1397,6 +1427,9 @@ fn eval_state_trace_rust(trace: &StateFuzzTrace, trace_dir: &Path) -> Result<Str
             }
             StateFuzzStep::Rewind { vol, snapshot_id } => {
                 outcome_tag(mgr.rewind_volume(vol, snapshot_id))?
+            }
+            StateFuzzStep::DeleteSnapshot { snap_id } => {
+                outcome_tag(mgr.delete_unreferenced_snapshot(snap_id))?
             }
             StateFuzzStep::Cleanup => outcome_tag(mgr.cleanup_uncommitted())?,
         };
@@ -1435,15 +1468,17 @@ fn eval_state_trace_rust(trace: &StateFuzzTrace, trace_dir: &Path) -> Result<Str
             let pid_str = b
                 .attached_pid
                 .map_or_else(|| "none".to_string(), |p| p.to_string());
+            let owner_str = b.owner_session.as_deref().unwrap_or("none");
             format!(
-                "{}:{}:{}:{}:{}:{}:{}",
+                "{}:{}:{}:{}:{}:{}:{}:{}",
                 b.id,
                 b.volume,
                 format_intent(b.intent),
                 b.frozen,
                 sealed,
                 b.tainted,
-                pid_str
+                pid_str,
+                owner_str
             )
         })
         .collect();
