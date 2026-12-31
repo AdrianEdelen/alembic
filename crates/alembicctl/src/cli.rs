@@ -767,7 +767,7 @@ fn parse_discard_cmd(args: &[String]) -> Result<Command, CliError> {
 fn parse_image_cmd(args: &[String]) -> Result<Command, CliError> {
     if args.is_empty() {
         return Err(CliError::Usage(
-            "image requires subcommand: 'pull' or 'ls'".into(),
+            "image requires subcommand: 'pull', 'ls', or 'rm'".into(),
         ));
     }
     match args[0].as_str() {

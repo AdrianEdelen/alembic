@@ -471,7 +471,8 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         writeln!(out, "Outside-in diff ({} entries):", diff.len())
             .map_err(|e| CliError::Io(e.to_string()))?;
         for entry in &diff {
-            writeln!(out, "  {entry}").map_err(|e| CliError::Io(e.to_string()))?;
+            let clean_entry = sanitize_for_terminal(&entry.to_string());
+            writeln!(out, "  {clean_entry}").map_err(|e| CliError::Io(e.to_string()))?;
         }
     }
 
@@ -480,7 +481,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
         PromptChoice::No => (false, false),
         PromptChoice::Ask => {
             let prompt = format!(
-                "Keep changes to '{}'? [Keep / Declassify / Discard]: ",
+                "Keep changes to '{}'? [Keep (k) / declassify / Discard (d)]: ",
                 opts.volume
             );
             if global.json {
@@ -499,7 +500,7 @@ fn handle_run<R: BufRead, W1: Write, W2: Write>(
             } else {
                 match line.trim().to_ascii_lowercase().as_str() {
                     "k" | "keep" | "y" | "yes" => (true, opts.declassify),
-                    "d" | "declassify" => (true, true),
+                    "declassify" => (true, true),
                     _ => (false, false),
                 }
             }

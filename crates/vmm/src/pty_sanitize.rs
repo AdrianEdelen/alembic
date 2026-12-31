@@ -160,7 +160,11 @@ impl PtySanitizer {
                             let is_bidi = s.chars().any(|c| {
                                 matches!(
                                     c,
-                                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                                    '\u{061C}'
+                                        | '\u{200E}'
+                                        | '\u{200F}'
+                                        | '\u{202A}'..='\u{202E}'
+                                        | '\u{2066}'..='\u{2069}'
                                 )
                             });
                             if !is_bidi {
@@ -389,7 +393,9 @@ mod tests {
 
     #[test]
     fn strips_csi_3j_and_unicode_bidi_overrides() {
-        let input = "ok\x1b[3J\x1b[2J\u{202E}evil\u{202C}\u{2066}iso\u{2069}!".as_bytes();
+        let input =
+            "ok\x1b[3J\x1b[2J\u{061C}\u{200E}\u{200F}\u{202E}evil\u{202C}\u{2066}iso\u{2069}!"
+                .as_bytes();
         let whole = sanitize_whole(input);
         let streamed = sanitize_byte_by_byte(input);
         assert_eq!(whole, b"ok\x1b[2Jeviliso!");

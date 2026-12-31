@@ -262,6 +262,33 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
     assert_ne!(tainted_snap, "docs-s0");
 
     // Run Keep + interactive `declassify\n` choice after diff (no blind pre-run --declassify)
+    // Typing `d` must unambiguously discard (never declassify).
+    let (d_discard_json, d_discard_err) = run_cli(
+        &env.operator_sock,
+        &[
+            "--json",
+            "run",
+            "--volume",
+            "clean",
+            "--branch",
+            "b-d-discard",
+            "--egress",
+            "none",
+            "--integrity",
+            "untrusted",
+            "--",
+            "write",
+            "discard-me.txt",
+            "nope\n",
+        ],
+        "d\n",
+    )
+    .unwrap();
+    assert!(d_discard_err.contains("[Keep (k) / declassify / Discard (d)]"));
+    let d_val: Value = serde_json::from_str(&d_discard_json).expect("valid run --json");
+    assert_eq!(d_val["outcome"], "discarded");
+    assert_eq!(d_val["declassified"], false);
+
     let (declass_json, declass_err) = run_cli(
         &env.operator_sock,
         &[
@@ -283,7 +310,7 @@ fn end_to_end_cli_status_volumes_label_run_taint_declassify_discard_and_rewind()
         "declassify\n",
     )
     .unwrap();
-    assert!(declass_err.contains("[Keep / Declassify / Discard]"));
+    assert!(declass_err.contains("[Keep (k) / declassify / Discard (d)]"));
     let declass_val: Value = serde_json::from_str(&declass_json).expect("valid run --json");
     assert_eq!(declass_val["outcome"], "committed");
     assert_eq!(declass_val["tainted"], false);

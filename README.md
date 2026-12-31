@@ -34,16 +34,16 @@ nix run .#alembicctl -- image pull docker.io/library/python:3.12-slim --name py3
 # One-shot sandboxed command (interactive diff -> Keep / Discard):
 nix run .#alembicctl -- run --volume repo --rootfs py312 -- python3 -c "print('isolated')"
 
-# Or inspect / commit / export explicitly:
+# Or inspect / commit / export an existing uncommitted branch explicitly:
 nix run .#alembicctl -- diff <branch-id>
 nix run .#alembicctl -- commit repo <branch-id>
-nix run .#alembicctl -- export repo ./my-repo-out
+nix run .#alembicctl -- volumes export repo ./my-repo-out
 
 # Interactive non-bypassable Planner Box (PTY + AF_VSOCK -> planner.sock):
 nix run .#alembicctl -- agent --volume repo --rootfs py312 --egress none
 ```
 
-For advisory MCP integration over `planner.sock`, run `nix run .#alembic-mcp -- --planner-sock /run/alembic/planner.sock`.
+For advisory MCP integration over `planner.sock`, run `nix run .#alembic-mcp -- --socket /run/alembic/planner.sock`.
 
 ## Host Installation
 
