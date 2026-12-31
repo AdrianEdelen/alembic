@@ -632,12 +632,12 @@ impl<D: CoWDriver> StateManager<D> {
             )));
         }
         let path = self.snapshot_path(snap_id);
-        if fs::symlink_metadata(&path).is_ok() {
-            self.driver.delete_subvol(&self.root, &path)?;
-            let _ = fsync_dir(&self.root.join("snapshots"));
-        }
         self.catalog.snapshots.remove(snap_id);
         self.persist()?;
+        if fs::symlink_metadata(&path).is_ok() {
+            let _ = self.driver.delete_subvol(&self.root, &path);
+            let _ = fsync_dir(&self.root.join("snapshots"));
+        }
         Ok(true)
     }
 
@@ -1124,20 +1124,12 @@ impl<D: CoWDriver> StateManager<D> {
             .remove(branch_id)
             .ok_or_else(|| StateError::NotFound(format!("branch {branch_id}")))?;
 
-        let branch_dir = self.branch_path(branch_id);
-        if branch_dir.exists() {
-            self.driver.delete_subvol(&self.root, &branch_dir)?;
-            fsync_dir(&self.root.join("branches"))?;
-        }
-
-        if let Some(ref snap_id) = branch.sealed_snap
-            && !self.is_head(snap_id)
-        {
-            let snap_dir = self.snapshot_path(snap_id);
-            if snap_dir.exists() {
-                self.driver.delete_subvol(&self.root, &snap_dir)?;
-                fsync_dir(&self.root.join("snapshots"))?;
-            }
+        let sealed_to_delete = branch
+            .sealed_snap
+            .as_ref()
+            .filter(|snap_id| !self.is_head(snap_id))
+            .cloned();
+        if let Some(ref snap_id) = sealed_to_delete {
             self.catalog.snapshots.remove(snap_id);
         }
 
@@ -1147,7 +1139,25 @@ impl<D: CoWDriver> StateManager<D> {
             vol.lease = Lease::None;
         }
 
-        self.persist()
+        // Persist catalog removal before deleting on-disk subvolumes so ENOSPC on state.json
+        // never leaves dangling catalog entries pointing at deleted data.
+        self.persist()?;
+
+        let branch_dir = self.branch_path(branch_id);
+        if branch_dir.exists() {
+            let _ = self.driver.delete_subvol(&self.root, &branch_dir);
+            let _ = fsync_dir(&self.root.join("branches"));
+        }
+
+        if let Some(ref snap_id) = sealed_to_delete {
+            let snap_dir = self.snapshot_path(snap_id);
+            if snap_dir.exists() {
+                let _ = self.driver.delete_subvol(&self.root, &snap_dir);
+                let _ = fsync_dir(&self.root.join("snapshots"));
+            }
+        }
+
+        Ok(())
     }
 
     /// Cold-boot recovery: drops all uncommitted branches, orphan dirs, and stale leases
@@ -1262,7 +1272,9 @@ impl<D: CoWDriver> StateManager<D> {
             if is_orphan(&name) {
                 let path = entry.path();
                 if fs::symlink_metadata(&path)?.file_type().is_dir() {
-                    self.driver.delete_subvol(&self.root, &path)?;
+                    if self.driver.delete_subvol(&self.root, &path).is_err() {
+                        fs::remove_dir_all(&path)?;
+                    }
                 } else {
                     fs::remove_file(&path)?;
                 }

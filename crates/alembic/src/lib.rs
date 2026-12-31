@@ -388,7 +388,11 @@ pub fn run_gated_workspace_with_runtime<D: CoWDriver, R: EphemeralRunner>(
                 timeout,
             };
             runner.run_with_caps_in_dir_pid_hook(&req, &|vmm_pid| {
-                let _ = pid_state.borrow_mut().attach_branch(&branch_id, vmm_pid);
+                let _ = pid_state.borrow_mut().transfer_branch_attachment(
+                    &branch_id,
+                    std::process::id(),
+                    vmm_pid,
+                );
             })
         };
 

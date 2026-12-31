@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use alembic_control_api::{
@@ -89,6 +90,7 @@ pub struct DaemonImageManager {
     pub extra_ca_pem: Option<Vec<u8>>,
     pub branch_quota_bytes: Option<u64>,
     pub cgroup_strict: bool,
+    pub shutdown: Option<&'static AtomicBool>,
     #[cfg(feature = "test-hooks")]
     pub allow_private_ips_for_test: bool,
 }
@@ -112,6 +114,7 @@ impl DaemonImageManager {
             extra_ca_pem: None,
             branch_quota_bytes: None,
             cgroup_strict: false,
+            shutdown: None,
             #[cfg(feature = "test-hooks")]
             allow_private_ips_for_test: false,
         }
@@ -182,6 +185,7 @@ impl DaemonImageManager {
             memory_mib: DEFAULT_FETCHER_MEMORY_MIB,
             cpus: DEFAULT_BOX_CPUS,
             cgroup_strict: self.cgroup_strict,
+            shutdown: self.shutdown,
         };
         let outcome = host
             .pull_cached_oci_via_microvm(

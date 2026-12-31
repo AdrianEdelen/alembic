@@ -23,6 +23,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,7 +41,7 @@ use alembic_gatekeeper::{
 use alembic_vmm::{
     BoxConfig, DEFAULT_BOX_CPUS, DEFAULT_BOX_MEMORY_MIB, DEFAULT_EGRESS_GUEST_LOCAL_PORT,
     DEFAULT_EGRESS_VSOCK_PORT, EgressVsockBridge, EphemeralResult, ResourceLimits, RunDirGuard,
-    StateMount, VmmError, create_private_run_dir, next_vsock_cid, run_ephemeral_streaming,
+    StateMount, VmmError, create_private_run_dir, next_vsock_cid, run_ephemeral_cancellable,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -618,6 +619,7 @@ pub struct VmmFetcherRunner {
     pub memory_mib: u32,
     pub cpus: u32,
     pub cgroup_strict: bool,
+    pub shutdown: Option<&'static AtomicBool>,
 }
 
 impl Default for VmmFetcherRunner {
@@ -632,6 +634,7 @@ impl Default for VmmFetcherRunner {
             memory_mib: DEFAULT_BOX_MEMORY_MIB,
             cpus: DEFAULT_BOX_CPUS,
             cgroup_strict: false,
+            shutdown: None,
         }
     }
 }
@@ -727,9 +730,12 @@ impl FetcherBoxRunner for VmmFetcherRunner {
             cloud_hypervisor_bin: self.cloud_hypervisor_bin.clone(),
             virtiofsd_bin: self.virtiofsd_bin.clone(),
         };
-        Ok(run_ephemeral_streaming(
+        let never = AtomicBool::new(false);
+        let cancel = self.shutdown.unwrap_or(&never);
+        Ok(run_ephemeral_cancellable(
             &cfg,
             opts.timeout,
+            cancel,
             on_vmm_pid,
             |_| {},
         )?)

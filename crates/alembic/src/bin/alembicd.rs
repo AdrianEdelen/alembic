@@ -183,6 +183,17 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
 
     check_loopback_backing_permissions(&opts.root)?;
 
+    fs::create_dir_all(&opts.root)
+        .map_err(|e| format!("create state root {}: {e}", opts.root.display()))?;
+    let _daemon_lock =
+        alembic_gatekeeper::persist::AtomicFileLock::acquire(&opts.root.join("alembicd.lock"))
+            .map_err(|e| {
+                format!(
+                    "failed acquiring singleton daemon lock on {}: {e}",
+                    opts.root.display()
+                )
+            })?;
+
     let mut state = StateManager::open(&opts.root, driver).map_err(|e| e.to_string())?;
     let quota_bytes = cfg.branch_quota_bytes.or_else(|| {
         env::var("ALEMBIC_BRANCH_QUOTA_BYTES")
@@ -327,6 +338,7 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     image_manager_inner.branch_quota_bytes = quota_bytes;
     image_manager_inner.cgroup_strict = executor.cgroup_strict;
     image_manager_inner.extra_ca_pem = extra_ca_pem;
+    image_manager_inner.shutdown = Some(shutdown);
     let image_manager = Arc::new(image_manager_inner);
 
     let op_uid = current_euid();

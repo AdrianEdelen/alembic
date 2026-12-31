@@ -527,6 +527,11 @@ impl<D: CoWDriver> ControlServer<D> {
                     Ok(v) => v,
                     Err(msg) => return ControlResponse::err(ErrorCode::InvalidJson, msg),
                 };
+                let existed_in_policy = guard
+                    .state
+                    .policy()
+                    .map(|p| p.secrets.iter().any(|s| s.id == id))
+                    .unwrap_or(false);
                 let secret = match mgr.set(&id, &consumer_id, &value) {
                     Ok(s) => s,
                     Err(err) => {
@@ -538,7 +543,9 @@ impl<D: CoWDriver> ControlServer<D> {
                     .state
                     .update_policy(|p| p.upsert_secret(SecretSpec { id: id.clone() }))
                 {
-                    let _ = mgr.remove(&id);
+                    if !existed_in_policy {
+                        let _ = mgr.remove(&id);
+                    }
                     return map_state_err(e);
                 }
                 ControlResponse::ok(ControlResult::SecretSet { secret })
