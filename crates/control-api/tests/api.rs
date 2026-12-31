@@ -3543,3 +3543,173 @@ fn agent_session_forwards_resize_events() {
     assert_eq!(String::from_utf8_lossy(&received), "Some((42, 132))");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn revoke_agent_session_cancels_inflight_worker_and_opted_in_policy_blocks_inline_egress_allow() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use alembic_control_api::{
+        BackendError, EgressTarget, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
+    };
+    use alembic_gatekeeper::{MountSpec, SessionGrant, WorkspaceReq};
+
+    let ws_for = |id: &str, vol: &str, branch: &str, intent: MountIntent, egress: EgressClass| {
+        WorkspaceReq {
+            id: id.into(),
+            integrity: Integrity::Untrusted,
+            egress,
+            mounts: vec![MountSpec {
+                volume_id: vol.into(),
+                intent,
+                branch_id: Some(branch.into()),
+            }],
+            secrets: vec![],
+        }
+    };
+
+    struct CancelCaptureExecutor {
+        started: Arc<AtomicBool>,
+        saw_cancel: Arc<AtomicBool>,
+    }
+    impl WorkspaceExecutor for CancelCaptureExecutor {
+        fn execute(&self, req: &WorkspaceExecRequest) -> Result<WorkspaceExecOutcome, BackendError> {
+            self.started.store(true, Ordering::Release);
+            let cancel = req.cancel.as_ref().expect("planner worker must receive cancel token");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if cancel.load(Ordering::Acquire) {
+                    self.saw_cancel.store(true, Ordering::Release);
+                    return Err(BackendError::Internal("cancelled".into()));
+                }
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(WorkspaceExecOutcome {
+                exit_code: 0,
+                output: "completed-without-cancel".into(),
+            })
+        }
+    }
+
+    let root =
+        std::env::temp_dir().join(format!("alembic-revoke-cancel-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    state
+        .init_volume_with_policy(
+            "repo",
+            VolumeMode::Branchable,
+            Sensitivity::Public,
+            Integrity::Untrusted,
+        )
+        .unwrap();
+    state
+        .update_policy(|p| {
+            p.allow_restricted_tainted_policy("opted-in")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let started = Arc::new(AtomicBool::new(false));
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let server = Arc::new(ControlServer::new(state).with_executor(Arc::new(
+        CancelCaptureExecutor {
+            started: Arc::clone(&started),
+            saw_cancel: Arc::clone(&saw_cancel),
+        },
+    )));
+
+    // 1. Operator inline egress_allow must be rejected when policy_id is opted-in.
+    let denied = server.handle_request(ControlRequest::RunWorkspace {
+        volume: "repo".into(),
+        branch_id: "b-inline".into(),
+        intent: BranchIntent::Discard,
+        workspace: ws_for(
+            "ws-inline",
+            "repo",
+            "b-inline",
+            MountIntent::ForkDiscard,
+            EgressClass::Restricted {
+                policy_id: "opted-in".into(),
+            },
+        ),
+        override_grant: None,
+        rootfs: None,
+        egress_allow: vec![EgressTarget {
+            host: "evil.example.com".into(),
+            port: 443,
+            allow_connect: true,
+        }],
+        command: vec!["true".into()],
+        timeout_secs: Some(5),
+        stream: false,
+    });
+    assert!(matches!(
+        denied,
+        ControlResponse::Error {
+            code: ErrorCode::PolicyDenied,
+            message,
+            ..
+        } if message.contains("inline egress_allow is forbidden")
+    ));
+
+    // 2. Revoking an active agent session must cancel its in-flight worker microVM.
+    let grant = SessionGrant {
+        session_id: "sess-cancel-1".into(),
+        attached_volumes: vec!["repo".into()],
+        allowed_egress_policy: None,
+        allowed_secrets: vec![],
+        expires_at: u64::MAX,
+        is_worker: false,
+    };
+    server.bind_agent_session(grant);
+    let planner_sock = root.join("planner.sock");
+    let listener = UnixListener::bind(&planner_sock).unwrap();
+    let srv_listener = Arc::clone(&server);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_flag);
+    let listener_thread = thread::spawn(move || {
+        let _ = alembic_control_api::serve_unix_listener_for_agent_session(
+            listener,
+            srv_listener,
+            "sess-cancel-1".into(),
+            move || stop_bg.load(Ordering::Acquire),
+        );
+    });
+    let worker = thread::spawn(move || {
+        call_unix(
+            &planner_sock,
+            &ControlRequest::RunWorkspace {
+                volume: "repo".into(),
+                branch_id: "b-cancel".into(),
+                intent: BranchIntent::Discard,
+                workspace: ws_for(
+                    "ws-cancel",
+                    "repo",
+                    "b-cancel",
+                    MountIntent::ForkDiscard,
+                    EgressClass::None,
+                ),
+                override_grant: None,
+                rootfs: None,
+                egress_allow: vec![],
+                command: vec!["sleep".into(), "10".into()],
+                timeout_secs: Some(10),
+                stream: false,
+            },
+        )
+    });
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !started.load(Ordering::Acquire) && std::time::Instant::now() < wait_deadline {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(started.load(Ordering::Acquire), "worker never started");
+    server.revoke_agent_session("sess-cancel-1");
+    let _resp = worker.join().unwrap();
+    stop_flag.store(true, Ordering::Release);
+    let _ = listener_thread.join();
+    assert!(
+        saw_cancel.load(Ordering::Acquire),
+        "revoke_agent_session did not signal cancel on in-flight worker"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

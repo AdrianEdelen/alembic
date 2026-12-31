@@ -556,7 +556,7 @@ pub(crate) fn handle_start_agent_session<D: CoWDriver + Send + 'static, R: BufRe
     )?;
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let (input_tx, input_rx) = mpsc::channel::<AgentIoEvent>();
+    let (input_tx, input_rx) = mpsc::sync_channel::<AgentIoEvent>(64);
     let writer_mtx = Mutex::new(writer);
 
     let srv_for_listener = Arc::clone(srv_arc);

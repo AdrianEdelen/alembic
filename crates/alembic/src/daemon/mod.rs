@@ -140,6 +140,7 @@ mod tests {
             command: vec!["true".into()],
             timeout: std::time::Duration::from_secs(5),
             planner_unbound: false,
+            cancel: None,
         };
         assert!(matches!(
             exec.execute(&req_restricted).unwrap_err(),
@@ -365,6 +366,7 @@ mod tests {
             command: vec!["true".into()],
             timeout: std::time::Duration::from_secs(5),
             planner_unbound: false,
+            cancel: None,
         };
         assert!(matches!(
             exec.execute(&req).unwrap_err(),

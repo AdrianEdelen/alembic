@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alembic_gatekeeper::{
@@ -25,12 +27,24 @@ pub(crate) enum SessionKey {
     AgentSession(String),
 }
 
-#[derive(Default)]
 pub(crate) struct PlannerSession {
     pub(crate) taint: PlannerTaintState,
     pub(crate) session_grant: Option<SessionGrant>,
     pub(crate) expires_at_mono: Option<Instant>,
     pub(crate) requests: VecDeque<Instant>,
+    pub(crate) cancel_workers: Arc<AtomicBool>,
+}
+
+impl Default for PlannerSession {
+    fn default() -> Self {
+        Self {
+            taint: PlannerTaintState::default(),
+            session_grant: None,
+            expires_at_mono: None,
+            requests: VecDeque::new(),
+            cancel_workers: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 
 pub(crate) struct PlannerLimits {
@@ -163,6 +177,7 @@ pub(crate) fn check_planner_session_expiry<D: CoWDriver>(
     if current_epoch_s() >= grant.expires_at
         || sess.expires_at_mono.is_some_and(|d| Instant::now() >= d)
     {
+        sess.cancel_workers.store(true, Ordering::Release);
         return Some(ControlResponse::err(
             ErrorCode::PolicyDenied,
             format!("planner session '{}' has expired", grant.session_id),

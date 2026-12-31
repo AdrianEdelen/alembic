@@ -822,16 +822,19 @@ where
 }
 
 /// Like [`run_ephemeral_streaming`], terminating the microVM promptly if `cancel` becomes `true`.
-pub fn run_ephemeral_cancellable<F, G>(
+/// Same as [`run_ephemeral_cancellable`], but accepts a caller-supplied cancellation predicate
+/// (used to cancel worker microVMs on either daemon shutdown or per-session revocation).
+pub fn run_ephemeral_with_cancel_fn<F, G, C>(
     cfg: &BoxConfig,
     timeout: Duration,
-    cancel: &std::sync::atomic::AtomicBool,
+    mut is_cancelled: C,
     on_vmm_pid: F,
     mut on_output_chunk: G,
 ) -> Result<EphemeralResult, VmmError>
 where
     F: FnOnce(u32),
     G: FnMut(&str),
+    C: FnMut() -> bool,
 {
     let mut running = boot_box(cfg)?;
     on_vmm_pid(running.vmm_pid());
@@ -850,9 +853,9 @@ where
         if let Some(status) = running.try_wait_vmm()? {
             break status;
         }
-        if cancel.load(Ordering::Acquire) {
+        if is_cancelled() {
             stop_box(running)?;
-            return Err(VmmError::ProcessExitedEarly("cancelled by shutdown".into()));
+            return Err(VmmError::ProcessExitedEarly("cancelled".into()));
         }
         if Instant::now() >= deadline {
             stop_box(running)?;
@@ -887,6 +890,26 @@ where
         exit_code,
         serial_log,
     })
+}
+
+pub fn run_ephemeral_cancellable<F, G>(
+    cfg: &BoxConfig,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_vmm_pid: F,
+    on_output_chunk: G,
+) -> Result<EphemeralResult, VmmError>
+where
+    F: FnOnce(u32),
+    G: FnMut(&str),
+{
+    run_ephemeral_with_cancel_fn(
+        cfg,
+        timeout,
+        || cancel.load(Ordering::Acquire),
+        on_vmm_pid,
+        on_output_chunk,
+    )
 }
 
 fn stream_serial_delta(

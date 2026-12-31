@@ -121,6 +121,7 @@ pub struct WorkspaceExecRequest {
     pub command: Vec<String>,
     pub timeout: Duration,
     pub planner_unbound: bool,
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Outcome returned by a server-side `WorkspaceExecutor`.

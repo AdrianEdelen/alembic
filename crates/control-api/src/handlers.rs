@@ -4,13 +4,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alembic_gatekeeper::persist::decode_hex_vec;
 use alembic_gatekeeper::{
-    HostPolicyError, Integrity, OverrideGrant, SecretSpec, Sensitivity, SessionGrant, WorkspaceReq,
-    admit_workspace_with_keys, validate_id,
+    EgressClass, HostPolicyError, Integrity, OverrideGrant, SecretSpec, Sensitivity, SessionGrant,
+    WorkspaceReq, admit_workspace_with_keys, validate_id,
 };
 use state_btrfs::{BranchIntent, BranchOpts, CoWDriver, StateError, StateManager, VolumeMode};
 use zeroize::Zeroizing;
@@ -137,12 +138,15 @@ impl<D: CoWDriver> ControlServer<D> {
         }
     }
 
-    /// Immediately revoke any in-memory `SessionGrant` and taint state for `peer_uid`.
+    /// Immediately revoke any in-memory `SessionGrant` and taint state for `peer_uid`,
+    /// and signal any in-flight worker microVMs to terminate.
     pub fn revoke_planner_session(&self, peer_uid: u32) {
-        if let Ok(mut guard) = self.backend.lock() {
-            guard
+        if let Ok(mut guard) = self.backend.lock()
+            && let Some(sess) = guard
                 .planner_sessions
-                .remove(&SessionKey::PeerUid(peer_uid));
+                .remove(&SessionKey::PeerUid(peer_uid))
+        {
+            sess.cancel_workers.store(true, Ordering::Release);
         }
     }
 
@@ -160,12 +164,15 @@ impl<D: CoWDriver> ControlServer<D> {
         }
     }
 
-    /// Immediately revoke an interactive Planner Box session's `SessionGrant` and taint state.
+    /// Immediately revoke an interactive Planner Box session's `SessionGrant`, taint state,
+    /// and signal any in-flight worker microVMs to terminate.
     pub fn revoke_agent_session(&self, session_id: &str) {
-        if let Ok(mut guard) = self.backend.lock() {
-            guard
+        if let Ok(mut guard) = self.backend.lock()
+            && let Some(sess) = guard
                 .planner_sessions
-                .remove(&SessionKey::AgentSession(session_id.to_string()));
+                .remove(&SessionKey::AgentSession(session_id.to_string()))
+        {
+            sess.cancel_workers.store(true, Ordering::Release);
         }
     }
 
@@ -1182,12 +1189,29 @@ fn handle_run_workspace<D: CoWDriver>(
             .clamp(1, MAX_RUN_TIMEOUT_SECS),
     );
 
-    let branch_path = {
+    let (branch_path, session_cancel) = {
         let Ok(mut guard) = backend.lock() else {
             return ControlResponse::err(ErrorCode::Internal, "control backend lock poisoned");
         };
 
+        if !args.egress_allow.is_empty()
+            && let EgressClass::Restricted { ref policy_id } = args.workspace.egress
+            && let Ok(policy) = guard.state.policy()
+            && policy
+                .allowed_restricted_tainted_policies
+                .iter()
+                .any(|p| p == policy_id)
+        {
+            return ControlResponse::err(
+                ErrorCode::PolicyDenied,
+                format!(
+                    "inline egress_allow is forbidden for opted-in restricted policy '{policy_id}' (declare targets in alembicd.json)"
+                ),
+            );
+        }
+
         let mut worker_session = None;
+        let mut cancel_token = None;
         if role == ClientRole::Planner {
             if let Some(resp) = check_planner_rate_limit(&mut guard, session_key, planner_limits) {
                 return resp;
@@ -1211,6 +1235,10 @@ fn handle_run_workspace<D: CoWDriver>(
                 return resp;
             }
             worker_session = planner_worker_grant(&guard, session_key);
+            cancel_token = guard
+                .planner_sessions
+                .get(session_key)
+                .map(|s| Arc::clone(&s.cancel_workers));
         }
 
         let branch_args = BranchVolumeArgs {
@@ -1238,7 +1266,7 @@ fn handle_run_workspace<D: CoWDriver>(
         if role == ClientRole::Planner {
             record_planner_taint(&mut guard, session_key, &sens_vols, reads_untrusted);
         }
-        path
+        (path, cancel_token)
     };
 
     let planner_unbound = role == ClientRole::Planner
@@ -1262,6 +1290,7 @@ fn handle_run_workspace<D: CoWDriver>(
         command: args.command,
         timeout,
         planner_unbound,
+        cancel: session_cancel,
     };
     let branch_id_for_hook = args.branch_id.clone();
     let on_vmm_pid = |vmm_pid: u32| {

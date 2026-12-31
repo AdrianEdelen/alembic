@@ -32,7 +32,7 @@ use alembic_vmm::{
     DEFAULT_BOX_PIDS_MAX, DEFAULT_EGRESS_GUEST_LOCAL_PORT, DEFAULT_EGRESS_VSOCK_PORT,
     DEFAULT_PLANNER_VSOCK_PORT, DEFAULT_PTY_VSOCK_PORT, EgressVsockBridge, HostVsockBridge,
     PtySanitizer, ResourceLimits, StateMount, boot_box, create_private_run_dir, next_vsock_cid,
-    run_ephemeral_cancellable, stop_box,
+    run_ephemeral_with_cancel_fn, stop_box,
 };
 
 use crate::RuntimeAssets;
@@ -395,11 +395,19 @@ impl VmmWorkspaceExecutor {
             virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
         };
 
-        let never = AtomicBool::new(false);
-        let cancel_flag = self.shutdown.unwrap_or(&never);
-        let res = run_ephemeral_cancellable(&cfg, req.timeout, cancel_flag, on_vmm_pid, |chunk| {
-            on_chunk(chunk)
-        });
+        let res = run_ephemeral_with_cancel_fn(
+            &cfg,
+            req.timeout,
+            || {
+                self.is_shutdown()
+                    || req
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Acquire))
+            },
+            on_vmm_pid,
+            |chunk| on_chunk(chunk),
+        );
         drop(injected_secrets);
         drop(egress_proxy_handle);
         let outcome = res.map_err(|e| BackendError::Internal(e.to_string()))?;
