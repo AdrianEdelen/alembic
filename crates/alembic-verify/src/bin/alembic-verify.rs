@@ -13,7 +13,7 @@ use alembic_verify::demo::run_stage1_demo;
 use alembic_verify::oci::{oci_verify_assets, run_oci_verify};
 use alembic_verify::verify::{run_m1_verify, run_m2_verify, run_redteam_with};
 use alembic_verify::workflows::{
-    run_planner_box_workflow, run_workflows, run_workstation_dogfooding,
+    run_open_harness_workflow, run_planner_box_workflow, run_workflows, run_workstation_dogfooding,
 };
 use state_btrfs::{BtrfsDriver, DirCopyDriver};
 
@@ -254,6 +254,14 @@ fn main() -> ExitCode {
                             &assets,
                             &fetcher_rootfs,
                         )
+                    })
+                    .and_then(|()| {
+                        run_open_harness_workflow(
+                            &o.root.join("wf8"),
+                            BtrfsDriver,
+                            &assets,
+                            &fetcher_rootfs,
+                        )
                     }),
                 "dir" => run_workflows(&o.root, DirCopyDriver, &assets)
                     .and_then(|()| {
@@ -262,6 +270,14 @@ fn main() -> ExitCode {
                     .and_then(|()| {
                         run_planner_box_workflow(
                             &o.root.join("wf7"),
+                            DirCopyDriver,
+                            &assets,
+                            &fetcher_rootfs,
+                        )
+                    })
+                    .and_then(|()| {
+                        run_open_harness_workflow(
+                            &o.root.join("wf8"),
                             DirCopyDriver,
                             &assets,
                             &fetcher_rootfs,

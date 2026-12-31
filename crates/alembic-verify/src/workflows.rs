@@ -1458,3 +1458,484 @@ sys.stdout.flush()
     );
     Ok(())
 }
+
+fn spawn_tls_sse_llm_server(
+    hostname: &str,
+    expected_auth_header: &str,
+) -> (u16, Vec<u8>, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+
+    let cert = rcgen::generate_simple_self_signed(vec![hostname.to_owned()]).unwrap();
+    let cert_pem = cert.cert.pem().into_bytes();
+    let cert_der = cert.cert.der().clone();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    #[expect(
+        deprecated,
+        reason = "ring provider intentionally used for compact offline Nix builds"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let saw_valid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_bg = Arc::clone(&saw_valid);
+    let expected = expected_auth_header.to_ascii_lowercase();
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let cfg = Arc::clone(&server_cfg);
+            let saw = Arc::clone(&saw_bg);
+            let expected = expected.clone();
+            thread::spawn(move || {
+                let Ok(sc) = rustls::ServerConnection::new(cfg) else {
+                    return;
+                };
+                let mut stream = rustls::StreamOwned::new(sc, conn);
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let lower = text.to_ascii_lowercase();
+                let has_expected = lower.lines().any(|l| l.trim() == expected);
+                let has_spoof = lower.contains("spoof");
+                let has_prompt = text.contains("open-harness-prompt");
+                let has_chunked = lower.contains("transfer-encoding: chunked");
+                if has_expected && !has_spoof && has_prompt && has_chunked {
+                    saw.store(true, Ordering::Release);
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.flush();
+                    for tok in ["data: tok-1\n\n", "data: tok-2\n\n", "data: tok-3\n\n"] {
+                        let _ = write!(stream, "{:x}\r\n{tok}\r\n", tok.len());
+                        let _ = stream.flush();
+                        thread::sleep(Duration::from_millis(30));
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                } else {
+                    let body = "BAD_SSE_REQ";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.flush();
+            });
+        }
+    });
+    (port, cert_pem, saw_valid)
+}
+
+/// Runs Workflow 8 (vendor-neutral open harness): dynamic Python OCI + `TIOCSWINSZ` resize
+/// propagation + full-screen TUI SGR/alt-screen with OSC 52 sanitization + chunked POST over
+/// host-injected TLS `egress-proxy` returning incremental SSE + offline worker delegation over
+/// `AF_VSOCK` + symmetric intra-volume relative symlink `import`/`export` + `image rm` GC.
+pub fn run_open_harness_workflow<D: CoWDriver + Send + 'static>(
+    root: &Path,
+    driver: D,
+    assets: &RuntimeAssets,
+    fetcher_rootfs: &Path,
+) -> Result<(), String> {
+    use alembic::daemon::DaemonImageManager;
+    use alembic_control_api::call_unix_agent_with_resize;
+    use alembic_egress_proxy::AuthHeaderSpec;
+    use alembic_oci_fetcher::test_registry::{
+        OCI_LAYER_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE, TestRegistry,
+    };
+    use alembic_oci_fetcher::{
+        OciCacheStore, OciContainerConfig, OciImageConfig, TarEntry, TarEntryKind,
+        write_ustar_archive,
+    };
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+
+    if root.exists() {
+        let _ = fs::remove_dir_all(root);
+    }
+    fs::create_dir_all(root).map_err(|e| format!("create wf8 root: {e}"))?;
+
+    let py_layer_path = std::env::var_os("ALEMBIC_OCI_PYTHON_LAYER")
+        .ok_or_else(|| "missing ALEMBIC_OCI_PYTHON_LAYER env var".to_string())?;
+    let py_layer_gz =
+        fs::read(&py_layer_path).map_err(|e| format!("read ALEMBIC_OCI_PYTHON_LAYER: {e}"))?;
+
+    let harness_script = r#"import http.client, json, os, socket, sys, time
+
+llm_port = int(sys.argv[1])
+
+# 1. Wait for TIOCSWINSZ (rows=42, cols=132) delivered over framed PTY vsock channel.
+deadline = time.monotonic() + 3.0
+got = None
+while time.monotonic() < deadline:
+    try:
+        sz = os.get_terminal_size()
+        if (sz.columns, sz.lines) == (132, 42):
+            got = (sz.columns, sz.lines)
+            break
+    except OSError:
+        pass
+    time.sleep(0.05)
+assert got == (132, 42), f"expected terminal size (132, 42), got {got}"
+
+# 2. Emit full-screen TUI alt-screen + SGR green alongside adversarial OSC 52.
+sys.stdout.write("\x1b[?1049h\x1b]52;c;ZXZpbA==\x07\x1b[32mTUI_OK\x1b[0m\x1b[?1049l\n")
+sys.stdout.flush()
+
+# 3. Send bounded chunked HTTP/1.1 POST via HTTP_PROXY and read incremental SSE stream.
+prompt_bytes = b'{"prompt":"open-harness-prompt"}'
+raw_req = (
+    f"POST http://llm.allowed.test:{llm_port}/v1/chat/completions HTTP/1.1\r\n"
+    f"Host: llm.allowed.test:{llm_port}\r\n"
+    "Authorization: Bearer SPOOF\r\n"
+    "Content-Type: application/json\r\n"
+    "Transfer-Encoding: chunked\r\n\r\n"
+    f"{len(prompt_bytes):x}\r\n"
+).encode() + prompt_bytes + b"\r\n0\r\n\r\n"
+sock = socket.create_connection(("127.0.0.1", 3128), timeout=10)
+sock.sendall(raw_req)
+chunks = []
+while True:
+    data = sock.recv(4096)
+    if not data:
+        break
+    chunks.append(data)
+sock.close()
+raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+assert raw_resp.startswith("HTTP/1.1 200"), f"SSE status error: {raw_resp[:200]}"
+for expected_tok in ("data: tok-1", "data: tok-2", "data: tok-3"):
+    assert expected_tok in raw_resp, f"missing SSE token {expected_tok} in {raw_resp!r}"
+sys.stdout.write("SSE_OK=tok-1,tok-2,tok-3\n")
+sys.stdout.flush()
+
+# 4. Offline worker delegation over AF_VSOCK -> planner.sock patching repo.
+psock = os.environ["ALEMBIC_PLANNER_SOCK"]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(30)
+s.connect(psock)
+s.sendall((json.dumps({
+    "op": "run_workspace",
+    "volume": "repo",
+    "branch_id": "wf8-patch",
+    "intent": "commit",
+    "workspace": {
+        "id": "w-wf8",
+        "integrity": "untrusted",
+        "egress": {"kind": "none"},
+        "mounts": [{"volume_id": "repo", "intent": "branch_commit", "branch_id": "wf8-patch"}],
+        "secrets": []
+    },
+    "command": ["/bin/busybox", "sh", "-c", "echo harness-patch-ok > /var/lib/app/patch.txt"]
+}) + "\n").encode())
+f = s.makefile("r")
+last = None
+for line in f:
+    msg = json.loads(line)
+    if msg.get("status") != "chunk":
+        last = msg
+        break
+s.close()
+assert last and last["status"] == "ok" and last["result"]["exit_code"] == 0, f"worker failed: {last}"
+sys.stdout.write("WINSZ_OK=42x132\n")
+sys.stdout.flush()
+"#;
+    let script_layer = write_ustar_archive(&[
+        TarEntry {
+            path: "opt".into(),
+            mode: 0o755,
+            kind: TarEntryKind::Dir,
+        },
+        TarEntry {
+            path: "opt/open_harness.py".into(),
+            mode: 0o644,
+            kind: TarEntryKind::File(harness_script.as_bytes().to_vec()),
+        },
+    ])
+    .map_err(|e| format!("wf8 build script OCI layer: {e}"))?;
+
+    let reg = TestRegistry::start().map_err(|e| format!("wf8 start TestRegistry: {e}"))?;
+    let img_cfg = OciImageConfig {
+        config: Some(OciContainerConfig {
+            entrypoint: Some(vec!["python3".into()]),
+            cmd: Some(vec!["--version".into()]),
+            env: Some(vec!["PATH=/usr/local/bin:/usr/bin:/bin".into()]),
+            working_dir: Some("/tmp".into()),
+        }),
+    };
+    reg.publish_image(
+        "upstream/open-harness",
+        "v1",
+        &img_cfg,
+        &[
+            (OCI_LAYER_GZIP_MEDIA_TYPE, py_layer_gz),
+            (OCI_LAYER_TAR_MEDIA_TYPE, script_layer),
+        ],
+    )
+    .map_err(|e| format!("wf8 publish open-harness image: {e}"))?;
+
+    let (llm_port, ca_pem, saw_sse_auth) =
+        spawn_tls_sse_llm_server("llm.allowed.test", "Authorization: Bearer wf8-sse-token");
+
+    let state_root = root.join("state");
+    let runtime_root = root.join("runtime");
+    fs::create_dir_all(&runtime_root).map_err(|e| format!("mkdir wf8 runtime: {e}"))?;
+    let mut state = StateManager::open(&state_root, driver).map_err(|e| e.to_string())?;
+
+    let shm_root = Path::new("/dev/shm");
+    if !is_ram_backed_mount(shm_root) {
+        return Err("wf8 /dev/shm is not a verified tmpfs/ramfs mount".into());
+    }
+    let mut vault = SecretVault::open(root.join("vault.json"), SecretVault::generate_key())
+        .map_err(|e| format!("wf8 open secret vault: {e}"))?;
+    vault
+        .seal("llm-sse-key", "egress-llm-sse", b"wf8-sse-token")
+        .map_err(|e| format!("wf8 seal llm-sse-key: {e}"))?;
+    state
+        .update_policy(|p| {
+            p.upsert_secret(SecretSpec {
+                id: "llm-sse-key".into(),
+            })
+        })
+        .map_err(|e| format!("wf8 register llm-sse-key: {e}"))?;
+
+    let mut dyn_assets = assets.clone();
+    dyn_assets.oci_fetcher_rootfs = fetcher_rootfs.to_path_buf();
+    let cache = OciCacheStore::new(state_root.join("oci/cache.json"));
+
+    let mut executor = VmmWorkspaceExecutor::new(dyn_assets.clone(), runtime_root.clone());
+    executor.oci_cache = Some(cache.clone());
+    executor.extra_ca_pem = Some(ca_pem);
+    executor.secret_vault = Some((
+        Arc::new(std::sync::Mutex::new(vault)),
+        shm_root.to_path_buf(),
+    ));
+    executor.egress_policies.insert(
+        "llm-sse".into(),
+        EgressPolicy {
+            policy_id: "llm-sse".into(),
+            allowed_targets: vec![AllowedTarget {
+                host: "llm.allowed.test".into(),
+                port: llm_port,
+                allow_connect: false,
+                force_tls: true,
+                auth_header: Some(AuthHeaderSpec {
+                    secret_id: "llm-sse-key".into(),
+                    header_name: "Authorization".into(),
+                    value_prefix: "Bearer ".into(),
+                }),
+            }],
+        },
+    );
+    executor.dns_resolver = Some(Arc::new(|_h: &str, _p: u16| {
+        Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    }));
+    executor.allow_private_ips_for_test = true;
+
+    let mut img_mgr = DaemonImageManager::new(
+        state_root.clone(),
+        runtime_root.clone(),
+        alembic::daemon::DriverKind::Dir,
+        dyn_assets,
+        cache,
+    );
+    img_mgr.dns_resolver = Some(Arc::new(|_h: &str, _p: u16| {
+        Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    }));
+    img_mgr.allow_private_ips_for_test = true;
+
+    let exec_arc = Arc::new(executor);
+    let ws_exec: Arc<dyn alembic_control_api::WorkspaceExecutor> = exec_arc.clone();
+    let ag_exec: Arc<dyn alembic_control_api::AgentSessionExecutor> = exec_arc;
+    let server = Arc::new(
+        ControlServer::new(state)
+            .with_executor(ws_exec)
+            .with_agent_executor(ag_exec)
+            .with_image_manager(Arc::new(img_mgr)),
+    );
+    server.reconcile_policy()?;
+    let op_sock = root.join("control.sock");
+    let op_listener = bind_role_socket_with_group(&op_sock, None).map_err(|e| e.to_string())?;
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(op_listener, server, ClientRole::Operator);
+    });
+
+    // 1. Import repo containing a safe intra-volume relative symlink.
+    let src_dir = root.join("src-repo");
+    fs::create_dir_all(src_dir.join("docs")).map_err(|e| e.to_string())?;
+    fs::write(src_dir.join("README.md"), b"open-harness repo\n").map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink("../README.md", src_dir.join("docs/README.md"))
+        .map_err(|e| e.to_string())?;
+
+    run_ctl(
+        &op_sock,
+        &[
+            "--json",
+            "volumes",
+            "init",
+            "repo",
+            "--mode",
+            "branchable",
+            "--sensitivity",
+            "sensitive",
+            "--integrity",
+            "trusted",
+        ],
+    )?;
+    run_ctl(
+        &op_sock,
+        &[
+            "--json",
+            "volumes",
+            "import",
+            "repo",
+            src_dir.to_str().unwrap(),
+        ],
+    )?;
+    match call_unix(
+        &op_sock,
+        &ControlRequest::AllowRestrictedPolicy {
+            policy_id: "llm-sse".into(),
+        },
+    )
+    .map_err(|e| e.to_string())?
+    {
+        ControlResponse::Ok { .. } => {}
+        other => return Err(format!("wf8 allow llm-sse failed: {other:?}")),
+    }
+
+    // 2. Pull the dynamically linked Python open-harness OCI image and verify image ls.
+    let img_ref = reg.image_ref("registry.oci.example", "upstream/open-harness", "v1");
+    run_ctl(
+        &op_sock,
+        &["--json", "image", "pull", &img_ref, "--name", "py-harness"],
+    )?;
+    let ls_out = run_ctl(&op_sock, &["--json", "image", "ls"])?;
+    if !ls_out.to_string().contains("py-harness") {
+        return Err(format!("wf8 image ls missing py-harness: {ls_out}"));
+    }
+
+    // 3. Launch interactive Planner Box session with (rows=42, cols=132) resize event.
+    let (resize_tx, resize_rx) = mpsc::channel();
+    resize_tx.send((42, 132)).map_err(|e| e.to_string())?;
+    let mut pty_out = Vec::new();
+    let resp = call_unix_agent_with_resize(
+        &op_sock,
+        &ControlRequest::StartAgentSession {
+            volumes: vec!["repo".into()],
+            rootfs: "py-harness".into(),
+            egress: EgressClass::Restricted {
+                policy_id: "llm-sse".into(),
+            },
+            command: vec![
+                "python3".into(),
+                "/opt/open_harness.py".into(),
+                llm_port.to_string(),
+            ],
+            ttl_secs: Some(90),
+        },
+        std::io::empty(),
+        Some(resize_rx),
+        |chunk| {
+            pty_out.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("wf8 agent session io error: {e}"))?;
+
+    match resp {
+        ControlResponse::Ok {
+            result: ControlResult::AgentSession { exit_code: 0, .. },
+        } => {}
+        other => {
+            return Err(format!(
+                "wf8 open-harness session failed: {other:?}\nPTY:\n{}",
+                String::from_utf8_lossy(&pty_out)
+            ));
+        }
+    }
+    let pty_text = String::from_utf8_lossy(&pty_out);
+    if !saw_sse_auth.load(Ordering::Acquire) {
+        return Err("wf8 TLS SSE server did not observe injected auth + chunked prompt".into());
+    }
+    if !pty_text.contains("WINSZ_OK=42x132")
+        || !pty_text.contains("TUI_OK")
+        || !pty_text.contains("\x1b[32m")
+        || !pty_text.contains("SSE_OK=tok-1,tok-2,tok-3")
+    {
+        return Err(format!("wf8 missing expected PTY markers: {pty_text:?}"));
+    }
+    if pty_text.contains("ZXZpbA==") || pty_text.contains("\x1b]52") {
+        return Err(format!("wf8 OSC 52 was not sanitized: {pty_text:?}"));
+    }
+
+    // 4. Operator diff, commit, and export (verifying patch.txt AND docs/README.md symlink).
+    let diff_out = run_ctl(&op_sock, &["--json", "diff", "wf8-patch"])?;
+    if !diff_out["patch"]
+        .as_str()
+        .is_some_and(|p| p.contains("+harness-patch-ok"))
+    {
+        return Err(format!("wf8 diff missing patch line: {diff_out}"));
+    }
+    run_ctl(
+        &op_sock,
+        &["--json", "commit", "repo", "wf8-patch", "--declassify"],
+    )?;
+    let exp_dir = root.join("exported");
+    run_ctl(
+        &op_sock,
+        &[
+            "--json",
+            "volumes",
+            "export",
+            "repo",
+            exp_dir.to_str().unwrap(),
+        ],
+    )?;
+    let patch_bytes = fs::read_to_string(exp_dir.join("patch.txt"))
+        .map_err(|e| format!("wf8 read exported patch.txt: {e}"))?;
+    if patch_bytes.trim() != "harness-patch-ok" {
+        return Err(format!(
+            "wf8 unexpected exported patch.txt: {patch_bytes:?}"
+        ));
+    }
+    let sym_target = fs::read_link(exp_dir.join("docs/README.md"))
+        .map_err(|e| format!("wf8 read exported symlink: {e}"))?;
+    if sym_target != Path::new("../README.md") {
+        return Err(format!(
+            "wf8 unexpected exported symlink target: {}",
+            sym_target.display()
+        ));
+    }
+
+    // 5. Remove OCI image and confirm unreferenced snapshots were pruned.
+    let rm_val = run_ctl(&op_sock, &["--json", "image", "rm", "py-harness"])?;
+    if rm_val["removed"] != true
+        || rm_val["pruned_snapshots"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    {
+        return Err(format!("wf8 image rm did not prune snapshots: {rm_val}"));
+    }
+    let ls_after = run_ctl(&op_sock, &["--json", "image", "ls"])?;
+    if ls_after.to_string().contains("py-harness") {
+        return Err(format!("wf8 image ls still lists py-harness: {ls_after}"));
+    }
+
+    println!(
+        "[PASS] Workflow 8 (open harness): dynamic Python OCI, TIOCSWINSZ resize (42x132), TUI SGR/alt-screen + OSC 52 strip, chunked POST + injected TLS SSE streaming, AF_VSOCK worker patch, symlink import/export round-trip, and image rm layer GC."
+    );
+    Ok(())
+}
