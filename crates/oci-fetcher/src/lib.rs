@@ -621,7 +621,12 @@ impl FetcherBoxRunner for VmmFetcherRunner {
             cloud_hypervisor_bin: self.cloud_hypervisor_bin.clone(),
             virtiofsd_bin: self.virtiofsd_bin.clone(),
         };
-        Ok(run_ephemeral_streaming(&cfg, opts.timeout, on_vmm_pid, |_| {})?)
+        Ok(run_ephemeral_streaming(
+            &cfg,
+            opts.timeout,
+            on_vmm_pid,
+            |_| {},
+        )?)
     }
 }
 

@@ -482,7 +482,10 @@ fn parse_proxy_url(raw: &str) -> Result<(String, u16), OciError> {
     parse_host_port(authority, 80)
 }
 
-pub(crate) fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), OciError> {
+pub(crate) fn parse_host_port(
+    authority: &str,
+    default_port: u16,
+) -> Result<(String, u16), OciError> {
     if authority.is_empty() || authority.contains(['@', '/', '\\', '?', '#', ' ', '\t']) {
         return Err(OciError::InvalidRef(format!(
             "invalid host:port authority {authority:?}"

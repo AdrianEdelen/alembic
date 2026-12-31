@@ -135,7 +135,12 @@ impl VmmEphemeralRunner {
             cloud_hypervisor_bin: self.assets.cloud_hypervisor_bin.clone(),
             virtiofsd_bin: self.assets.virtiofsd_bin.clone(),
         };
-        Ok(run_ephemeral_streaming(&cfg, req.timeout, on_vmm_pid, |_| {})?)
+        Ok(run_ephemeral_streaming(
+            &cfg,
+            req.timeout,
+            on_vmm_pid,
+            |_| {},
+        )?)
     }
 }
 

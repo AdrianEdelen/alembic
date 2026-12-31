@@ -165,12 +165,8 @@ pub struct SecretSummary {
 /// Pluggable server-side encrypted secret vault manager.
 pub trait SecretManager: Send + Sync {
     fn list(&self) -> Result<Vec<SecretSummary>, BackendError>;
-    fn set(
-        &self,
-        id: &str,
-        consumer_id: &str,
-        value: &[u8],
-    ) -> Result<SecretSummary, BackendError>;
+    fn set(&self, id: &str, consumer_id: &str, value: &[u8])
+    -> Result<SecretSummary, BackendError>;
     fn remove(&self, id: &str) -> Result<bool, BackendError>;
 }
 

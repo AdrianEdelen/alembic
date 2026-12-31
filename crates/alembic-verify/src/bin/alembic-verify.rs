@@ -88,7 +88,10 @@ fn run_demo_cmd(
     .map_err(|e| e.to_string())?;
 
     println!("=== Alembic Stage 1 Demo ===");
-    println!("[1/3] notes-svc over AF_VSOCK: {:?}", report.service_response_body);
+    println!(
+        "[1/3] notes-svc over AF_VSOCK: {:?}",
+        report.service_response_body
+    );
     println!(
         "[2/3] Denied exfil workspace (hash={}): branches_after={}",
         report.rejected_spec_hash, report.branches_after_rejection

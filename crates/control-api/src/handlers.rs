@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use alembic_gatekeeper::persist::decode_hex_vec;
 use alembic_gatekeeper::{
-    HostPolicyError, Integrity, OverrideGrant, SecretSpec, Sensitivity, SessionGrant,
-    WorkspaceReq, admit_workspace_with_keys, validate_id,
+    HostPolicyError, Integrity, OverrideGrant, SecretSpec, Sensitivity, SessionGrant, WorkspaceReq,
+    admit_workspace_with_keys, validate_id,
 };
 use state_btrfs::{BranchIntent, BranchOpts, CoWDriver, StateError, StateManager, VolumeMode};
 use zeroize::Zeroizing;
@@ -151,11 +151,7 @@ impl<D: CoWDriver> ControlServer<D> {
         self.bind_agent_session_with_mono(grant, None);
     }
 
-    pub(crate) fn bind_agent_session_with_mono(
-        &self,
-        grant: SessionGrant,
-        mono: Option<Instant>,
-    ) {
+    pub(crate) fn bind_agent_session_with_mono(&self, grant: SessionGrant, mono: Option<Instant>) {
         if let Ok(mut guard) = self.backend.lock() {
             let key = SessionKey::AgentSession(grant.session_id.clone());
             let sess = guard.planner_sessions.entry(key).or_default();
@@ -260,7 +256,10 @@ impl<D: CoWDriver> ControlServer<D> {
         let req: ControlRequest = match serde_json::from_slice(raw) {
             Ok(req) => req,
             Err(err) => {
-                return ControlResponse::err(ErrorCode::InvalidJson, format!("invalid JSON: {err}"));
+                return ControlResponse::err(
+                    ErrorCode::InvalidJson,
+                    format!("invalid JSON: {err}"),
+                );
             }
         };
         self.handle_request_as_peer_streaming(role, peer_uid, req, on_chunk)
@@ -314,7 +313,10 @@ impl<D: CoWDriver> ControlServer<D> {
         let req: ControlRequest = match serde_json::from_slice(raw) {
             Ok(req) => req,
             Err(err) => {
-                return ControlResponse::err(ErrorCode::InvalidJson, format!("invalid JSON: {err}"));
+                return ControlResponse::err(
+                    ErrorCode::InvalidJson,
+                    format!("invalid JSON: {err}"),
+                );
             }
         };
         self.handle_request_with_session(role, session_key, req, on_chunk)
@@ -878,12 +880,16 @@ fn handle_check_workspace<D: CoWDriver>(
         Ok(p) => p,
         Err(e) => return map_state_err(e),
     };
-    let assembled =
-        match assemble_authoritative_spec(&policy, &status, workspace, override_grant, session_grant)
-        {
-            Ok(v) => v,
-            Err((code, msg)) => return ControlResponse::err(code, msg),
-        };
+    let assembled = match assemble_authoritative_spec(
+        &policy,
+        &status,
+        workspace,
+        override_grant,
+        session_grant,
+    ) {
+        Ok(v) => v,
+        Err((code, msg)) => return ControlResponse::err(code, msg),
+    };
     let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
     ControlResponse::ok(ControlResult::CheckWorkspace {
         admitted: decision.admitted,
@@ -1118,10 +1124,7 @@ fn handle_run_workspace<D: CoWDriver>(
             );
         }
         if !args.workspace.secrets.is_empty() {
-            return ControlResponse::err(
-                ErrorCode::Unauthorized,
-                "planner cannot request secrets",
-            );
+            return ControlResponse::err(ErrorCode::Unauthorized, "planner cannot request secrets");
         }
         args.workspace.integrity = Integrity::Untrusted;
     }

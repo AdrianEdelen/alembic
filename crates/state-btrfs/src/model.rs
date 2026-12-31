@@ -10,7 +10,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use alembic_gatekeeper::persist::{AtomicFileLock, O_NOFOLLOW, atomic_write_json};
-use alembic_gatekeeper::{HostPolicy, HostPolicyError, Integrity, Sensitivity, VolumeMode, VolumeSpec};
+use alembic_gatekeeper::{
+    HostPolicy, HostPolicyError, Integrity, Sensitivity, VolumeMode, VolumeSpec,
+};
 use serde::{Deserialize, Serialize};
 
 pub type Result<T> = std::result::Result<T, StateError>;

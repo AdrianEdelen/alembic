@@ -24,11 +24,10 @@ use crate::transfer::{
     handle_streamed_import, read_bounded_line, write_json_line, write_response,
 };
 use crate::wire::{
-    ACCEPT_ERROR_BACKOFF, ACCEPT_POLL_INTERVAL, AgentFrame, CLIENT_TIMEOUT_SLACK_SECS,
-    ClientRole, ControlRequest, ControlResponse, DEFAULT_RUN_TIMEOUT_SECS, ErrorCode,
-    IMAGE_PULL_TIMEOUT_SECS, ImportFrame, MAX_CONCURRENT_CLIENTS, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_RUN_TIMEOUT_SECS, SHUTDOWN_DRAIN_TIMEOUT, SOCKET_IO_TIMEOUT,
-    STREAM_IO_TIMEOUT,
+    ACCEPT_ERROR_BACKOFF, ACCEPT_POLL_INTERVAL, AgentFrame, CLIENT_TIMEOUT_SLACK_SECS, ClientRole,
+    ControlRequest, ControlResponse, DEFAULT_RUN_TIMEOUT_SECS, ErrorCode, IMAGE_PULL_TIMEOUT_SECS,
+    ImportFrame, MAX_CONCURRENT_CLIENTS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    MAX_RUN_TIMEOUT_SECS, SHUTDOWN_DRAIN_TIMEOUT, SOCKET_IO_TIMEOUT, STREAM_IO_TIMEOUT,
 };
 
 /// Handle a single connected Unix domain socket client under `role`.
@@ -182,7 +181,8 @@ fn handle_unix_stream_inner<D: CoWDriver + Send + 'static>(
                         let _ = write_response(&mut *w, &frame);
                     }
                 };
-                let resp = server.handle_raw_line_with_session(role, &session_key, &line, &on_chunk);
+                let resp =
+                    server.handle_raw_line_with_session(role, &session_key, &line, &on_chunk);
                 write_response(&mut writer, &resp)?;
             }
         }

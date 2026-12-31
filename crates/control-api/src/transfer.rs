@@ -79,10 +79,7 @@ pub(crate) fn write_response<W: Write>(writer: &mut W, resp: &ControlResponse) -
     write_json_line(writer, resp)
 }
 
-pub(crate) fn write_json_line<W: Write, T: Serialize>(
-    writer: &mut W,
-    value: &T,
-) -> io::Result<()> {
+pub(crate) fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     let mut payload = serde_json::to_vec(value).map_err(io::Error::other)?;
     payload.push(b'\n');
     writer.write_all(&payload)?;
@@ -527,13 +524,18 @@ pub(crate) fn handle_start_agent_session<D: CoWDriver + Send + 'static, R: BufRe
                 .collect(),
             secrets: Vec::new(),
         };
-        let assembled =
-            match assemble_authoritative_spec(&policy, &status, ws_req, None, Some(grant.clone())) {
-                Ok(v) => v,
-                Err((code, msg)) => {
-                    return write_response(writer, &ControlResponse::err(code, msg));
-                }
-            };
+        let assembled = match assemble_authoritative_spec(
+            &policy,
+            &status,
+            ws_req,
+            None,
+            Some(grant.clone()),
+        ) {
+            Ok(v) => v,
+            Err((code, msg)) => {
+                return write_response(writer, &ControlResponse::err(code, msg));
+            }
+        };
         let decision = admit_workspace_with_keys(&assembled.spec, &assembled.keys);
         if !decision.admitted {
             let reasons: Vec<String> = decision.reasons.iter().map(ToString::to_string).collect();

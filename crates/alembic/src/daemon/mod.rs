@@ -56,13 +56,23 @@ mod tests {
                 .contains("refusing to fall back to dir")
         );
         assert!(
-            config::detect_driver_with_mountinfo(Path::new("/var/lib/alembic"), "btrfs", info, false)
-                .unwrap_err()
-                .contains("btrfs-progs")
+            config::detect_driver_with_mountinfo(
+                Path::new("/var/lib/alembic"),
+                "btrfs",
+                info,
+                false
+            )
+            .unwrap_err()
+            .contains("btrfs-progs")
         );
         assert_eq!(
-            config::detect_driver_with_mountinfo(Path::new("/var/lib/alembic"), "btrfs", info, true)
-                .unwrap(),
+            config::detect_driver_with_mountinfo(
+                Path::new("/var/lib/alembic"),
+                "btrfs",
+                info,
+                true
+            )
+            .unwrap(),
             DriverKind::Btrfs
         );
         assert_eq!(
