@@ -289,6 +289,8 @@
                 alembic-fuzz-diff gatekeeper-fixtures --trusted-keys ${self}/tests/fixtures/gatekeeper/trusted_override_pubkeys.json ${self}/tests/fixtures/gatekeeper ${self}/proofs/CheckFixture.lean
               LEAN_PATH=${gatekeeperProof}:${leanIds}:${leanJsonUtil} \
                 alembic-fuzz-diff gatekeeper 100 ${self}/proofs/CheckFixture.lean
+              LEAN_PATH=${gatekeeperProof}:${leanIds}:${leanJsonUtil} \
+                alembic-fuzz-diff planner-taint 100 ${self}/proofs/CheckFixture.lean
               touch $out
             '';
 

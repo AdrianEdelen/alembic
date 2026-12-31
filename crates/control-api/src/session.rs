@@ -2,12 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alembic_gatekeeper::{
     ActiveLease, EgressClass, HostPolicy, Integrity, LeaseKind, MountIntent, OverrideGrant,
-    Sensitivity, SessionGrant, SystemSpec, VolumeSpec, WorkspaceReq,
+    PlannerTaintState, Sensitivity, SessionGrant, SystemSpec, VolumeSpec, VolumeTaintInfo,
+    WorkspaceReq, check_planner_volume_read, check_planner_workspace_taint,
+    record_planner_taint_state,
 };
 use state_btrfs::{BranchIntent, CoWDriver, Lease, StateManager, StatusReport};
 
@@ -25,9 +27,7 @@ pub(crate) enum SessionKey {
 
 #[derive(Default)]
 pub(crate) struct PlannerSession {
-    pub(crate) read_sensitive: bool,
-    pub(crate) read_untrusted: bool,
-    pub(crate) sensitive_volumes_read: BTreeSet<String>,
+    pub(crate) taint: PlannerTaintState,
     pub(crate) session_grant: Option<SessionGrant>,
     pub(crate) expires_at_mono: Option<Instant>,
     pub(crate) requests: VecDeque<Instant>,
@@ -197,42 +197,31 @@ pub(crate) fn check_planner_volume_scope<D: CoWDriver>(
     None
 }
 
+pub(crate) fn volume_taint_info<D: CoWDriver>(
+    backend: &mut Backend<D>,
+    volume: &str,
+) -> VolumeTaintInfo {
+    VolumeTaintInfo {
+        id: volume.to_string(),
+        sensitive: is_volume_sensitive(backend, volume),
+        untrusted: is_volume_untrusted(backend, volume),
+    }
+}
+
 pub(crate) fn check_planner_taint_volume_read<D: CoWDriver>(
     backend: &mut Backend<D>,
     session_key: &SessionKey,
     volume: &str,
 ) -> Option<ControlResponse> {
-    let (read_sensitive, read_untrusted, already_read) = backend
+    let info = volume_taint_info(backend, volume);
+    let taint = backend
         .planner_sessions
         .get(session_key)
-        .map(|s| {
-            (
-                s.read_sensitive,
-                s.read_untrusted,
-                s.sensitive_volumes_read.contains(volume),
-            )
-        })
-        .unwrap_or((false, false, false));
-    if already_read {
-        return None;
-    }
-    if read_sensitive && is_volume_untrusted(backend, volume) {
-        return Some(ControlResponse::err(
-            ErrorCode::PolicyDenied,
-            format!(
-                "planner session tainted by sensitive read cannot read untrusted volume '{volume}'"
-            ),
-        ));
-    }
-    if read_untrusted && is_volume_sensitive(backend, volume) {
-        return Some(ControlResponse::err(
-            ErrorCode::PolicyDenied,
-            format!(
-                "planner session tainted by untrusted input cannot read sensitive volume '{volume}'"
-            ),
-        ));
-    }
-    None
+        .map(|s| s.taint.clone())
+        .unwrap_or_default();
+    check_planner_volume_read(&taint, &info)
+        .err()
+        .map(|msg| ControlResponse::err(ErrorCode::PolicyDenied, msg))
 }
 
 pub(crate) fn check_planner_taint_workspace<D: CoWDriver>(
@@ -241,47 +230,20 @@ pub(crate) fn check_planner_taint_workspace<D: CoWDriver>(
     workspace: &WorkspaceReq,
     is_dry_run_check: bool,
 ) -> Option<ControlResponse> {
-    let read_sensitive = backend
+    let read_vols: Vec<VolumeTaintInfo> = workspace
+        .mounts
+        .iter()
+        .filter(|m| m.intent.reads_volume())
+        .map(|m| volume_taint_info(backend, &m.volume_id))
+        .collect();
+    let taint = backend
         .planner_sessions
         .get(session_key)
-        .is_some_and(|s| s.read_sensitive);
-    if workspace.egress != EgressClass::None && read_sensitive {
-        return Some(ControlResponse::err(
-            ErrorCode::PolicyDenied,
-            "planner session tainted by prior sensitive read cannot request non-none egress",
-        ));
-    }
-    let mut sens_vols: Vec<&str> = Vec::new();
-    let mut untr_vols: Vec<&str> = Vec::new();
-    for m in &workspace.mounts {
-        if !m.intent.reads_volume() {
-            continue;
-        }
-        if let Some(resp) = check_planner_taint_volume_read(backend, session_key, &m.volume_id) {
-            return Some(resp);
-        }
-        if is_volume_sensitive(backend, &m.volume_id) {
-            sens_vols.push(&m.volume_id);
-        }
-        if is_volume_untrusted(backend, &m.volume_id) {
-            untr_vols.push(&m.volume_id);
-        }
-    }
-    if !is_dry_run_check {
-        // Allow single-volume offline work on an already-tainted Sensitive+Untrusted repo,
-        // while blocking any cross-volume Sensitive+Untrusted mix or Sensitive+egress in one call.
-        let mixed_distinct_vols = sens_vols
-            .iter()
-            .any(|sv| untr_vols.iter().any(|uv| uv != sv));
-        let sens_with_egress = workspace.egress != EgressClass::None && !sens_vols.is_empty();
-        if mixed_distinct_vols || sens_with_egress {
-            return Some(ControlResponse::err(
-                ErrorCode::PolicyDenied,
-                "planner request cannot combine distinct Sensitive and Untrusted reads (or Sensitive with egress) in one call",
-            ));
-        }
-    }
-    None
+        .map(|s| s.taint.clone())
+        .unwrap_or_default();
+    check_planner_workspace_taint(&taint, &workspace.egress, &read_vols, is_dry_run_check)
+        .err()
+        .map(|msg| ControlResponse::err(ErrorCode::PolicyDenied, msg))
 }
 
 pub(crate) fn check_planner_branch_cap<D: CoWDriver>(
@@ -368,15 +330,7 @@ pub(crate) fn record_planner_taint<D: CoWDriver>(
         .planner_sessions
         .entry(session_key.clone())
         .or_default();
-    if !sensitive_vols.is_empty() {
-        sess.read_sensitive = true;
-        for v in sensitive_vols {
-            sess.sensitive_volumes_read.insert(v.clone());
-        }
-    }
-    if untrusted {
-        sess.read_untrusted = true;
-    }
+    record_planner_taint_state(&mut sess.taint, sensitive_vols, untrusted);
 }
 
 pub(crate) fn check_planner_branch_owner<D: CoWDriver>(

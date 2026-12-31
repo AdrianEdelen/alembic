@@ -1610,11 +1610,191 @@ fn parse_positive_count(raw: &str) -> Result<usize, String> {
         .ok_or_else(|| "count must be a positive integer".to_string())
 }
 
+fn run_planner_taint_fuzz(count: usize, lean_script: &Path) -> Result<(), String> {
+    use alembic_gatekeeper::{
+        PlannerTaintState, VolumeTaintInfo, check_agent_session_start, check_planner_volume_read,
+        check_planner_workspace_taint, record_planner_taint_state,
+    };
+
+    let tmp = env::temp_dir().join(format!("alembic-ptaint-fuzz-diff-{}", std::process::id()));
+    fs::create_dir_all(&tmp).map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let lean_path = match ensure_lean_path(lean_script, &["JsonUtil", "Gatekeeper"], &tmp) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+    };
+
+    let vol_pool = [
+        VolumeTaintInfo {
+            id: "v-pub-t".into(),
+            sensitive: false,
+            untrusted: false,
+        },
+        VolumeTaintInfo {
+            id: "v-pub-u".into(),
+            sensitive: false,
+            untrusted: true,
+        },
+        VolumeTaintInfo {
+            id: "v-sens-t".into(),
+            sensitive: true,
+            untrusted: false,
+        },
+        VolumeTaintInfo {
+            id: "v-sens-u".into(),
+            sensitive: true,
+            untrusted: true,
+        },
+    ];
+    let rand_egress = |rng: &mut XorShift64| match rng.pick(4) {
+        0 => EgressClass::None,
+        1 => EgressClass::Restricted {
+            policy_id: "pol-a".into(),
+        },
+        2 => EgressClass::Restricted {
+            policy_id: "pol-b".into(),
+        },
+        _ => EgressClass::Unrestricted,
+    };
+
+    let mut rng = XorShift64(0x91A4_E57A_1700_2026);
+    let mut entries = Vec::with_capacity(count);
+    let mut rust_lines = Vec::with_capacity(count);
+    for i in 0..count {
+        if i % 3 == 0 {
+            let eg = rand_egress(&mut rng);
+            let n = rng.pick(4);
+            let vols: Vec<VolumeTaintInfo> = (0..n)
+                .map(|_| vol_pool[rng.pick(vol_pool.len())].clone())
+                .collect();
+            let line = if check_agent_session_start(&eg, &vols).is_ok() {
+                "ok"
+            } else {
+                "deny"
+            }
+            .to_string();
+            entries.push(serde_json::json!({
+                "kind": "agent_start",
+                "egress": eg,
+                "vols": vols,
+                "dry_run": false,
+                "steps": [],
+            }));
+            rust_lines.push(line);
+        } else {
+            let mut st = PlannerTaintState::default();
+            let mut step_jsons = Vec::new();
+            let mut outs = Vec::new();
+            let nsteps = 4 + rng.pick(8);
+            for _ in 0..nsteps {
+                match rng.pick(3) {
+                    0 => {
+                        let v = vol_pool[rng.pick(vol_pool.len())].clone();
+                        outs.push(if check_planner_volume_read(&st, &v).is_ok() {
+                            "ok"
+                        } else {
+                            "deny"
+                        });
+                        step_jsons.push(serde_json::json!({ "op": "check_vol", "vol": v }));
+                    }
+                    1 => {
+                        let eg = rand_egress(&mut rng);
+                        let nv = rng.pick(4);
+                        let vols: Vec<VolumeTaintInfo> = (0..nv)
+                            .map(|_| vol_pool[rng.pick(vol_pool.len())].clone())
+                            .collect();
+                        let dry = rng.coin();
+                        outs.push(if check_planner_workspace_taint(&st, &eg, &vols, dry).is_ok() {
+                            "ok"
+                        } else {
+                            "deny"
+                        });
+                        step_jsons.push(serde_json::json!({
+                            "op": "check_ws",
+                            "egress": eg,
+                            "vols": vols,
+                            "dry_run": dry,
+                        }));
+                    }
+                    _ => {
+                        let ns = rng.pick(3);
+                        let sens: Vec<String> = (0..ns)
+                            .map(|_| vol_pool[rng.pick(vol_pool.len())].id.clone())
+                            .collect();
+                        let untr = rng.coin();
+                        record_planner_taint_state(&mut st, &sens, untr);
+                        outs.push("ok");
+                        step_jsons.push(serde_json::json!({
+                            "op": "record",
+                            "sens_vols": sens,
+                            "untrusted": untr,
+                        }));
+                    }
+                }
+            }
+            let sens_sorted: Vec<&str> = st
+                .sensitive_volumes_read
+                .iter()
+                .map(String::as_str)
+                .collect();
+            rust_lines.push(format!(
+                "outs=[{}] rs={} ru={} vols=[{}]",
+                outs.join(","),
+                st.read_sensitive,
+                st.read_untrusted,
+                sens_sorted.join(",")
+            ));
+            entries.push(serde_json::json!({
+                "kind": "session",
+                "egress": EgressClass::None,
+                "vols": [],
+                "dry_run": false,
+                "steps": step_jsons,
+            }));
+        }
+    }
+
+    let batch_path = tmp.join("planner_taint_batch.json");
+    let json = serde_json::to_string(&entries).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::write(&batch_path, json) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("failed to write batch file: {e}"));
+    }
+    let lean_lines = run_lean_batch(lean_script, "--planner-taint", &batch_path, &lean_path);
+    let _ = fs::remove_dir_all(&tmp);
+    let lean_lines = lean_lines?;
+    if lean_lines.len() != count {
+        return Err(format!(
+            "lean returned {} line(s), expected {count}",
+            lean_lines.len()
+        ));
+    }
+    let mut mismatches = 0usize;
+    for (i, (r, l)) in rust_lines.iter().zip(lean_lines.iter()).enumerate() {
+        if r != l {
+            eprintln!("DIFF MISMATCH on planner_taint_{i:03}:\n  rust: {r}\n  lean: {l}");
+            mismatches += 1;
+        }
+    }
+    if mismatches > 0 {
+        return Err(format!(
+            "planner-taint differential fuzz failed with {mismatches} mismatch(es)"
+        ));
+    }
+    println!(
+        "Differential fuzz verification passed across {count} randomized planner-taint/agent-start cases (Rust == Lean)."
+    );
+    Ok(())
+}
+
 fn usage() {
     eprintln!(
         "Usage:\n\
          \x20 alembic-fuzz-diff gatekeeper-fixtures [--trusted-keys <keys.json>] <dir> <CheckFixture.lean>\n\
          \x20 alembic-fuzz-diff gatekeeper <count> <CheckFixture.lean>\n\
+         \x20 alembic-fuzz-diff planner-taint <count> <CheckFixture.lean>\n\
          \x20 alembic-fuzz-diff ab-boot <count> <CheckAbBoot.lean>\n\
          \x20 alembic-fuzz-diff state-btrfs <count> <CheckStateMachine.lean>"
     );
@@ -1636,6 +1816,19 @@ fn main() -> ExitCode {
         }
         ["gatekeeper", count, lean_script] => match parse_positive_count(count) {
             Ok(n) => run_gatekeeper_fuzz(n, Path::new(lean_script)),
+            Err(err) => {
+                eprintln!("ERROR: {err}");
+                ExitCode::from(2)
+            }
+        },
+        ["planner-taint", count, lean_script] => match parse_positive_count(count) {
+            Ok(n) => match run_planner_taint_fuzz(n, Path::new(lean_script)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("ERROR: {err}");
+                    ExitCode::from(1)
+                }
+            },
             Err(err) => {
                 eprintln!("ERROR: {err}");
                 ExitCode::from(2)

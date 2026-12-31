@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use alembic_gatekeeper::persist::{decode_hex_vec, encode_hex};
 use alembic_gatekeeper::{
     EgressClass, HostPolicyError, Integrity, MountIntent, MountSpec, Sensitivity, SessionGrant,
-    WorkspaceReq, admit_workspace_with_keys, validate_id,
+    VolumeTaintInfo, WorkspaceReq, admit_workspace_with_keys, check_agent_session_start, validate_id,
 };
 use serde::Serialize;
 use state_btrfs::{
@@ -482,36 +482,19 @@ pub(crate) fn handle_start_agent_session<D: CoWDriver + Send + 'static, R: BufRe
             Ok(p) => p,
             Err(e) => return write_response(writer, &map_state_err(e)),
         };
-        if args.egress != EgressClass::None {
-            let mut any_sens = false;
-            let mut any_untr = false;
-            for vol in &dedup_vols {
+        let attached_info: Vec<VolumeTaintInfo> = dedup_vols
+            .iter()
+            .map(|vol| {
                 let vspec = policy.volumes.iter().find(|v| v.id == *vol);
-                let sens = vspec.is_none_or(|v| v.sensitivity == Sensitivity::Sensitive);
-                let untr = vspec.is_none_or(|v| v.integrity == Integrity::Untrusted);
-                if sens && untr {
-                    return write_response(
-                        writer,
-                        &ControlResponse::err(
-                            ErrorCode::PolicyDenied,
-                            format!(
-                                "online Planner Box cannot attach Sensitive+Untrusted volume '{vol}'"
-                            ),
-                        ),
-                    );
+                VolumeTaintInfo {
+                    id: vol.clone(),
+                    sensitive: vspec.is_none_or(|v| v.sensitivity == Sensitivity::Sensitive),
+                    untrusted: vspec.is_none_or(|v| v.integrity == Integrity::Untrusted),
                 }
-                any_sens |= sens;
-                any_untr |= untr;
-            }
-            if any_sens && any_untr {
-                return write_response(
-                    writer,
-                    &ControlResponse::err(
-                        ErrorCode::PolicyDenied,
-                        "online Planner Box cannot combine Sensitive and Untrusted volumes",
-                    ),
-                );
-            }
+            })
+            .collect();
+        if let Err(msg) = check_agent_session_start(&args.egress, &attached_info) {
+            return write_response(writer, &ControlResponse::err(ErrorCode::PolicyDenied, msg));
         }
         let ws_req = WorkspaceReq {
             id: session_id.clone(),

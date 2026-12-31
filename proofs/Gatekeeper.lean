@@ -1880,4 +1880,132 @@ theorem admit_session_scopes_volumes_and_secrets
   · intro s hS
     exact List.mem_of_elem_eq_true (hSecs s hS).2
 
+-- Planner Session Bidirectional Taint & StartAgentSession Anti-Exfiltration
+
+structure VolumeTaintInfo where
+  id : String
+  sensitive : Bool
+  untrusted : Bool
+  deriving DecidableEq, Repr
+
+structure PlannerTaintState where
+  readSensitive : Bool := false
+  readUntrusted : Bool := false
+  sensitiveVolumesRead : List String := []
+  deriving DecidableEq, Repr
+
+def checkPlannerVolumeRead (st : PlannerTaintState) (vol : VolumeTaintInfo) : Bool :=
+  if st.sensitiveVolumesRead.contains vol.id then
+    true
+  else if st.readSensitive && vol.untrusted then
+    false
+  else if st.readUntrusted && vol.sensitive then
+    false
+  else
+    true
+
+def checkPlannerWorkspaceTaint
+    (st : PlannerTaintState) (egress : EgressClass)
+    (readVols : List VolumeTaintInfo) (isDryRunCheck : Bool) : Bool :=
+  if egress != .none && st.readSensitive then
+    false
+  else if !readVols.all (checkPlannerVolumeRead st) then
+    false
+  else if isDryRunCheck then
+    true
+  else
+    let sensVols := readVols.filter (·.sensitive)
+    let untrVols := readVols.filter (·.untrusted)
+    let mixedDistinct := sensVols.any (fun sv => untrVols.any (fun uv => uv.id != sv.id))
+    let sensWithEgress := egress != .none && !sensVols.isEmpty
+    !(mixedDistinct || sensWithEgress)
+
+def recordPlannerTaint
+    (st : PlannerTaintState) (sensVols : List String) (untrusted : Bool) : PlannerTaintState :=
+  let nextSens := if sensVols.isEmpty then st.readSensitive else true
+  let nextVols := sensVols.foldl (fun acc v => if acc.contains v then acc else v :: acc) st.sensitiveVolumesRead
+  { readSensitive := nextSens
+    readUntrusted := st.readUntrusted || untrusted
+    sensitiveVolumesRead := nextVols }
+
+def checkAgentSessionStart (egress : EgressClass) (vols : List VolumeTaintInfo) : Bool :=
+  if egress == .unrestricted then
+    false
+  else if egress == .none then
+    true
+  else
+    let anyBoth := vols.any (fun v => v.sensitive && v.untrusted)
+    let anySens := vols.any (·.sensitive)
+    let anyUntr := vols.any (·.untrusted)
+    !anyBoth && !(anySens && anyUntr)
+
+private theorem foldl_dedup_preserves_mem (xs acc : List String) (v : String) (hv : v ∈ acc) :
+    v ∈ xs.foldl (fun a x => if a.contains x then a else x :: a) acc := by
+  induction xs generalizing acc with
+  | nil => exact hv
+  | cons hd tl ih =>
+    simp only [List.foldl_cons]
+    apply ih
+    split
+    · exact hv
+    · exact List.mem_cons_of_mem _ hv
+
+/-- Monotonicity of planner session taint: recording sensitive volumes or untrusted input never
+    clears `readSensitive`, `readUntrusted`, or any previously read sensitive volume ID. -/
+theorem planner_taint_monotone
+    (st : PlannerTaintState) (sensVols : List String) (untrusted : Bool) :
+    let st' := recordPlannerTaint st sensVols untrusted
+    (st.readSensitive = true → st'.readSensitive = true) ∧
+    (st.readUntrusted = true → st'.readUntrusted = true) ∧
+    (∀ v ∈ st.sensitiveVolumesRead, v ∈ st'.sensitiveVolumesRead) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro h
+    unfold recordPlannerTaint
+    split <;> simp [h]
+  · intro h
+    simp [recordPlannerTaint, h]
+  · intro v hv
+    exact foldl_dedup_preserves_mem sensVols st.sensitiveVolumesRead v hv
+
+/-- Bidirectional cross-domain bridge blocking: a planner session that has read sensitive data
+    cannot request non-`none` egress or read any untrusted volume not already read; a session
+    tainted by untrusted input cannot read any sensitive volume not already read. -/
+theorem planner_taint_blocks_cross_domain_bridge
+    (st : PlannerTaintState) (egress : EgressClass) (vol : VolumeTaintInfo)
+    (readVols : List VolumeTaintInfo) (dry : Bool) :
+    (st.readSensitive = true → egress ≠ .none →
+      checkPlannerWorkspaceTaint st egress readVols dry = false) ∧
+    (st.readSensitive = true → vol.untrusted = true → vol.id ∉ st.sensitiveVolumesRead →
+      checkPlannerVolumeRead st vol = false) ∧
+    (st.readUntrusted = true → vol.sensitive = true → vol.id ∉ st.sensitiveVolumesRead →
+      checkPlannerVolumeRead st vol = false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hSens hEg
+    have hBne : (egress != .none) = true := bne_iff_ne.mpr hEg
+    simp [checkPlannerWorkspaceTaint, hSens, hBne]
+  · intro hSens hUntr hNotIn
+    simp [checkPlannerVolumeRead, hNotIn, hSens, hUntr]
+  · intro hUntr hSens hNotIn
+    simp [checkPlannerVolumeRead, hNotIn, hUntr, hSens]
+
+/-- Online `StartAgentSession` anti-exfiltration soundness: if `checkAgentSessionStart` admits an
+    online Planner Box (`egress ≠ .none`), egress is never `.unrestricted` and no pair of attached
+    volumes (same or distinct) combines `sensitive = true` with `untrusted = true`. -/
+theorem agent_session_start_blocks_sensitive_untrusted_online
+    (egress : EgressClass) (vols : List VolumeTaintInfo)
+    (hOk : checkAgentSessionStart egress vols = true)
+    (hOnline : egress ≠ .none) :
+    egress ≠ .unrestricted ∧
+    (∀ v1 ∈ vols, ∀ v2 ∈ vols, ¬ (v1.sensitive = true ∧ v2.untrusted = true)) := by
+  constructor
+  · intro hUnres
+    simp [checkAgentSessionStart, hUnres] at hOk
+  · intro v1 hv1 v2 hv2 ⟨hSens, hUntr⟩
+    have hNotUnres : (egress == .unrestricted) = false := by
+      cases hE : egress <;> simp_all [checkAgentSessionStart]
+    have hNotNone : (egress == .none) = false := beq_false_of_ne hOnline
+    have hAnySens : vols.any (·.sensitive) = true := List.any_eq_true.mpr ⟨v1, hv1, hSens⟩
+    have hAnyUntr : vols.any (·.untrusted) = true := List.any_eq_true.mpr ⟨v2, hv2, hUntr⟩
+    simp [checkAgentSessionStart, hNotUnres, hNotNone, hAnySens, hAnyUntr] at hOk
+
 end Alembic.Gatekeeper

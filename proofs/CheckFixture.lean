@@ -475,6 +475,53 @@ def evalOracleBatchJson (j : Json) : Except String (List String) := do
   let items ← asArray j
   items.mapM evalOracleEntryJson
 
+private def parseVolumeTaintInfo (j : Json) : Except String VolumeTaintInfo := do
+  let fields ← expectObject j
+  checkKnownFields fields ["id", "sensitive", "untrusted"]
+  pure
+    { id := ← asString (← getReqField fields "id")
+      sensitive := ← asBool (← getReqField fields "sensitive")
+      untrusted := ← asBool (← getReqField fields "untrusted") }
+
+private def evalPlannerTaintEntry (j : Json) : Except String String := do
+  let fields ← expectObject j
+  checkKnownFields fields ["kind", "egress", "vols", "dry_run", "steps"]
+  match ← asString (← getReqField fields "kind") with
+  | "agent_start" =>
+    let egress ← parseEgressClass (← getReqField fields "egress")
+    let vols ← (← asArray (← getReqField fields "vols")).mapM parseVolumeTaintInfo
+    pure (if checkAgentSessionStart egress vols then "ok" else "deny")
+  | "session" =>
+    let rawSteps ← asArray (← getReqField fields "steps")
+    let mut st : PlannerTaintState := {}
+    let mut outs : List String := []
+    for sj in rawSteps do
+      let sf ← expectObject sj
+      match ← asString (← getReqField sf "op") with
+      | "check_vol" =>
+        let vol ← parseVolumeTaintInfo (← getReqField sf "vol")
+        outs := (if checkPlannerVolumeRead st vol then "ok" else "deny") :: outs
+      | "check_ws" =>
+        let egress ← parseEgressClass (← getReqField sf "egress")
+        let vols ← (← asArray (← getReqField sf "vols")).mapM parseVolumeTaintInfo
+        let dry ← asBool (← getReqField sf "dry_run")
+        outs := (if checkPlannerWorkspaceTaint st egress vols dry then "ok" else "deny") :: outs
+      | "record" =>
+        let sens ← (← asArray (← getReqField sf "sens_vols")).mapM asString
+        let untr ← asBool (← getReqField sf "untrusted")
+        st := recordPlannerTaint st sens untr
+        outs := "ok" :: outs
+      | other => throw s!"unknown planner taint op '{other}'"
+    let sensStr := st.sensitiveVolumesRead.toArray.qsort (· < ·) |>.toList
+    let rS := if st.readSensitive then "true" else "false"
+    let rU := if st.readUntrusted then "true" else "false"
+    pure s!"outs=[{String.intercalate "," outs.reverse}] rs={rS} ru={rU} vols=[{String.intercalate "," sensStr}]"
+  | other => throw s!"unknown planner taint entry kind '{other}'"
+
+def evalPlannerTaintBatchJson (j : Json) : Except String (List String) := do
+  let items ← asArray j
+  items.mapM evalPlannerTaintEntry
+
 end Alembic.CheckFixture
 
 def main (args : List String) : IO UInt32 := do
@@ -517,6 +564,16 @@ def main (args : List String) : IO UInt32 := do
       for line in lines do
         IO.println line
       return 0
+  | ["--planner-taint", path] =>
+    let raw ← IO.FS.readFile path
+    match Json.parse raw >>= Alembic.CheckFixture.evalPlannerTaintBatchJson with
+    | .error err =>
+      IO.eprintln s!"ERROR: {err}"
+      return 2
+    | .ok lines =>
+      for line in lines do
+        IO.println line
+      return 0
   | _ =>
-    IO.eprintln "Usage: lean --run proofs/CheckFixture.lean [--override-sig-valid|--batch|--batch-oracle] <fixture.json>"
+    IO.eprintln "Usage: lean --run proofs/CheckFixture.lean [--override-sig-valid|--batch|--batch-oracle|--planner-taint] <fixture.json>"
     return 2

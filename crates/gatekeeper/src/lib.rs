@@ -4,6 +4,7 @@ pub mod host_policy;
 pub mod model;
 pub mod persist;
 pub mod policy;
+pub mod session_taint;
 
 pub use host_policy::{HostPolicy, HostPolicyError, MAX_ID_LEN, parse_pubkey_hex, validate_id};
 pub use model::{
@@ -18,3 +19,7 @@ pub use persist::{
     sweep_stale_tmps, unique_tmp_path,
 };
 pub use policy::{AdmissionDecision, DenyReason, admit_workspace, admit_workspace_with_keys};
+pub use session_taint::{
+    PlannerTaintState, VolumeTaintInfo, check_agent_session_start, check_planner_volume_read,
+    check_planner_workspace_taint, record_planner_taint_state,
+};
