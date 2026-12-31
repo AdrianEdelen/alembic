@@ -342,4 +342,107 @@ mod tests {
         assert!(is_hop_by_hop("X-Custom-Hop", &dyn_toks));
         assert!(is_hop_by_hop("Connection", &dyn_toks));
     }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn pick(&mut self, max: usize) -> usize {
+            (self.next_u64() as usize) % max
+        }
+    }
+
+    #[test]
+    fn http1_parsers_and_chunked_relay_fuzz_never_panic_and_reject_smuggling() {
+        const PIECES: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\n",
+            b"Content-Length: 5\r\n",
+            b"Transfer-Encoding: chunked\r\n",
+            b"\r\n",
+            b"\n",
+            b"\r",
+            b"\x00",
+            b"5\r\nhello\r\n",
+            b"5;ext=1\r\nhello\r\n",
+            b"0\r\n\r\n",
+            b"0\r\nX-Smuggle: 1\r\n\r\n",
+            b"FFFFFFFFFFFFFFFF\r\n",
+            b"-1\r\n",
+            b" +5\r\n",
+            b"Connection: keep-alive\r\n",
+            b"Host: example.com\r\n",
+        ];
+
+        let mut rng = Rng(0x4854_5450_315F_465A);
+        for _ in 0..500 {
+            let mut buf = Vec::new();
+            let parts = 1 + rng.pick(12);
+            for _ in 0..parts {
+                if rng.pick(6) == 0 {
+                    let n = 1 + rng.pick(16);
+                    for _ in 0..n {
+                        buf.push((rng.next_u64() & 0xFF) as u8);
+                    }
+                } else {
+                    buf.extend_from_slice(PIECES[rng.pick(PIECES.len())]);
+                }
+            }
+            let _ = reject_bare_lf_or_nul(&buf);
+            let _ = parse_response(&buf);
+            let _ = read_head(&mut io::Cursor::new(&buf), 431);
+            let mut sink = Vec::new();
+            let _ = relay_chunked_request_body(&[], &mut io::Cursor::new(&buf), &mut sink, 1024);
+        }
+
+        // Explicit deterministic smuggling/limit rejections.
+        let mut sink = Vec::new();
+        assert_eq!(
+            relay_chunked_request_body(
+                b"5;ext=1\r\nhello\r\n0\r\n\r\n",
+                &mut io::empty(),
+                &mut sink,
+                1024
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+        assert_eq!(
+            relay_chunked_request_body(
+                b"0\r\nX-Trail: evil\r\n\r\n",
+                &mut io::empty(),
+                &mut sink,
+                1024
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+        assert_eq!(
+            relay_chunked_request_body(
+                b"a\r\n0123456789\r\n0\r\n\r\n",
+                &mut io::empty(),
+                &mut sink,
+                5
+            )
+            .unwrap_err()
+            .0,
+            413
+        );
+        assert_eq!(
+            relay_chunked_request_body(b"5\r\nhelloXX", &mut io::empty(), &mut sink, 1024)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert!(reject_bare_lf_or_nul(b"HTTP/1.1 200 OK\n").is_err());
+        assert!(reject_bare_lf_or_nul(b"HTTP/1.1 200 OK\rX").is_err());
+        assert!(reject_bare_lf_or_nul(b"HTTP/1.1 200 OK\x00").is_err());
+    }
 }

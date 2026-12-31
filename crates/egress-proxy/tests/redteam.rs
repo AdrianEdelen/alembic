@@ -1348,3 +1348,106 @@ fn chunked_request_forwards_with_injected_auth_and_blocks_smuggling() {
         assert!(!resp.contains("chunk-secret"));
     }
 }
+
+#[test]
+fn exhaustive_ssrf_ipv4_mapped_ipv6_and_redirect_matrix() {
+    let blocked_ips = [
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.0.0.1",
+        "192.0.2.1",
+        "192.168.1.1",
+        "198.18.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "fc00::1",
+        "fd12:3456::1",
+        "fe80::1",
+        "ff02::1",
+        "2001:db8::1",
+        "2001:0000:4136:e378::1",
+        "2002:7f00:0001::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:100.64.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:172.16.0.1",
+        "::ffff:192.168.1.1",
+        "::ffff:0.0.0.0",
+    ];
+    for ip in blocked_ips {
+        let parsed: std::net::IpAddr = ip.parse().unwrap();
+        assert!(
+            !alembic_egress_proxy::is_public_routable_ip(parsed),
+            "IP {ip} must be blocked"
+        );
+    }
+    for pub_ip in ["1.1.1.1", "8.8.8.8", "::ffff:8.8.8.8", "2606:4700:4700::1111"] {
+        let parsed: std::net::IpAddr = pub_ip.parse().unwrap();
+        assert!(
+            alembic_egress_proxy::is_public_routable_ip(parsed),
+            "public IP {pub_ip} should be allowed"
+        );
+    }
+    for raw in [
+        "127.0.0.1",
+        "2130706433",
+        "0x7f000001",
+        "0177.0.0.1",
+        "127.1",
+        "0x7f.0.0.1",
+        "[::1]",
+        "fe80::1%eth0",
+        "example.com:443",
+        "user@example.com",
+        "a..b.com",
+        "-bad.example",
+        "bad-.example",
+        "127.0.0.999",
+    ] {
+        assert!(
+            alembic_egress_proxy::normalize_domain_host(raw).is_none(),
+            "host {raw:?} must be rejected"
+        );
+    }
+    let policy = EgressPolicy {
+        policy_id: "redir".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "allowed.example".into(),
+            port: 443,
+            allow_connect: false,
+            force_tls: true,
+            auth_header: None,
+        }],
+    };
+    assert!(alembic_egress_proxy::is_redirect_location_allowed(
+        "/relative/path",
+        &policy
+    ));
+    assert!(alembic_egress_proxy::is_redirect_location_allowed(
+        "https://allowed.example/next",
+        &policy
+    ));
+    for bad_loc in [
+        "//evil.example/path",
+        "http://127.0.0.1/latest",
+        "https://allowed.example\\@evil.example/",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "https://allowed.example:8443/wrong-port",
+        "",
+    ] {
+        assert!(
+            !alembic_egress_proxy::is_redirect_location_allowed(bad_loc, &policy),
+            "redirect {bad_loc:?} must be blocked"
+        );
+    }
+}
