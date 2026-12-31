@@ -164,13 +164,15 @@ pub fn run_oci_verify<D: CoWDriver>(
 
     // 2. Red-Team: Gatekeeper must deny Fetcher Box targeting a Sensitive volume before launch.
     match host.fetch_oci_via_microvm(
-        &policy,
         &mut state,
         &runner,
-        &image_ref,
-        "private-vault",
-        "fetch-denied",
-        "oci-registry",
+        &alembic_oci_fetcher::FetchMicrovmReq {
+            host_policy: &policy,
+            image_ref: &image_ref,
+            cache_volume: "private-vault",
+            branch_id: "fetch-denied",
+            policy_id: "oci-registry",
+        },
     ) {
         Err(OciError::PolicyDenied(_)) => {}
         other => {
@@ -183,13 +185,15 @@ pub fn run_oci_verify<D: CoWDriver>(
     // 3. Live KVM Fetcher Box: pull, SHA-256 verify, unpack, seal RO snapshot.
     let fetched = host
         .fetch_oci_via_microvm(
-            &policy,
             &mut state,
             &runner,
-            &image_ref,
-            "oci-cache",
-            "fetch-hello-v1",
-            "oci-registry",
+            &alembic_oci_fetcher::FetchMicrovmReq {
+                host_policy: &policy,
+                image_ref: &image_ref,
+                cache_volume: "oci-cache",
+                branch_id: "fetch-hello-v1",
+                policy_id: "oci-registry",
+            },
         )
         .map_err(|e| format!("fetch_oci_via_microvm failed: {e}"))?;
 

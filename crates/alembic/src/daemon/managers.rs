@@ -185,14 +185,16 @@ impl DaemonImageManager {
         };
         let outcome = host
             .pull_cached_oci_via_microvm(
-                &policy,
                 &mut state,
-                &self.cache,
                 &runner,
-                alias,
-                image_ref,
-                DEFAULT_OCI_CACHE_VOLUME,
-                "oci-registry",
+                &alembic_oci_fetcher::PullCachedOciReq {
+                    host_policy: &policy,
+                    cache: &self.cache,
+                    alias,
+                    image_ref,
+                    cache_volume: DEFAULT_OCI_CACHE_VOLUME,
+                    policy_id: "oci-registry",
+                },
             )
             .map_err(|e| match e {
                 alembic_oci_fetcher::OciError::PolicyDenied(_)

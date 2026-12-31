@@ -21,10 +21,10 @@ use alembic_oci_fetcher::test_registry::{
     OCI_LAYER_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE, TestRegistry,
 };
 use alembic_oci_fetcher::{
-    FetchOptions, FetcherBoxHost, FetcherBoxRunner, ImageRef, OciContainerConfig, OciError,
-    OciImageConfig, OciImageMeta, TarEntry, TarEntryKind, TarLimits, allocate_private_run_dir,
-    build_fetcher_workspace_req, build_registry_egress_policy, fetch_oci_image, sha256_bytes,
-    unpack_oci_tar, unpack_oci_tar_with_limits, write_ustar_archive,
+    FetchMicrovmReq, FetchOptions, FetcherBoxHost, FetcherBoxRunner, ImageRef, OciContainerConfig,
+    OciError, OciImageConfig, OciImageMeta, PullCachedOciReq, TarEntry, TarEntryKind, TarLimits,
+    allocate_private_run_dir, build_fetcher_workspace_req, build_registry_egress_policy,
+    fetch_oci_image, sha256_bytes, unpack_oci_tar, unpack_oci_tar_with_limits, write_ustar_archive,
 };
 use alembic_vmm::{EgressVsockBridge, EphemeralResult};
 use state_btrfs::{DirCopyDriver, StateManager, VolumeMode as StateVolumeMode};
@@ -525,13 +525,15 @@ fn redteam_gatekeeper_denies_fetcher_box_when_oci_cache_is_sensitive() {
     let host = FetcherBoxHost::default();
     let err = host
         .fetch_oci_via_microvm(
-            &host_policy,
             &mut state,
             &runner,
-            "registry.local:5000/demo/hello:latest",
-            "oci-cache",
-            "fetch-1",
-            "oci-registry-fetch",
+            &FetchMicrovmReq {
+                host_policy: &host_policy,
+                image_ref: "registry.local:5000/demo/hello:latest",
+                cache_volume: "oci-cache",
+                branch_id: "fetch-1",
+                policy_id: "oci-registry-fetch",
+            },
         )
         .expect_err("Gatekeeper MUST deny Fetcher Box when oci-cache is Sensitive");
 
@@ -627,13 +629,15 @@ fn fetcher_box_host_orchestrates_gatekeeper_egress_proxy_and_commits_ro_snapshot
     let host = FetcherBoxHost::default();
     let snap = host
         .fetch_oci_via_microvm(
-            &host_policy,
             &mut state,
             &runner,
-            &image_ref,
-            "oci-cache",
-            "fetch-hello",
-            "oci-registry-fetch",
+            &FetchMicrovmReq {
+                host_policy: &host_policy,
+                image_ref: &image_ref,
+                cache_volume: "oci-cache",
+                branch_id: "fetch-hello",
+                policy_id: "oci-registry-fetch",
+            },
         )
         .expect("FetcherBoxHost must commit Public cache volume snapshot");
 
@@ -695,13 +699,15 @@ fn redteam_host_rejects_and_discards_branch_if_compromised_fetcher_drops_hostile
     let host = FetcherBoxHost::default();
     let err = host
         .fetch_oci_via_microvm(
-            &host_policy,
             &mut state,
             &runner,
-            "registry.local:5000/demo/evil:v1",
-            "oci-cache",
-            "fetch-evil",
-            "oci-registry-fetch",
+            &FetchMicrovmReq {
+                host_policy: &host_policy,
+                image_ref: "registry.local:5000/demo/evil:v1",
+                cache_volume: "oci-cache",
+                branch_id: "fetch-evil",
+                policy_id: "oci-registry-fetch",
+            },
         )
         .expect_err("compromised Fetcher Box dropping hostile entries must be rejected");
 
@@ -813,13 +819,15 @@ fn redteam_sensitive_volume_denied_even_when_policy_opted_in() {
     let host = FetcherBoxHost::default();
     let err = host
         .fetch_oci_via_microvm(
-            &host_policy,
             &mut state,
             &runner,
-            "registry.local:5000/demo/hello:latest",
-            "oci-cache",
-            "fetch-opted-in",
-            "oci-registry-fetch",
+            &FetchMicrovmReq {
+                host_policy: &host_policy,
+                image_ref: "registry.local:5000/demo/hello:latest",
+                cache_volume: "oci-cache",
+                branch_id: "fetch-opted-in",
+                policy_id: "oci-registry-fetch",
+            },
         )
         .expect_err("Sensitive volume MUST be denied even when policy_id is opted in");
 
@@ -858,13 +866,15 @@ fn redteam_trusted_volume_denied_as_oci_cache_target() {
     let host = FetcherBoxHost::default();
     let err = host
         .fetch_oci_via_microvm(
-            &host_policy,
             &mut state,
             &runner,
-            "registry.local:5000/demo/hello:latest",
-            "oci-cache",
-            "fetch-trusted",
-            "oci-registry-fetch",
+            &FetchMicrovmReq {
+                host_policy: &host_policy,
+                image_ref: "registry.local:5000/demo/hello:latest",
+                cache_volume: "oci-cache",
+                branch_id: "fetch-trusted",
+                policy_id: "oci-registry-fetch",
+            },
         )
         .expect_err("Trusted volume MUST be denied as OCI cache target");
 
@@ -1493,14 +1503,16 @@ fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
     // Pull image A: cold miss, fetches L0 once and La once.
     let res_a = host
         .pull_cached_oci_via_microvm(
-            &policy,
             &mut state,
-            &cache,
             &runner,
-            "app-a",
-            &reg.image_ref("registry.example", "org/app", "a"),
-            "oci-cache",
-            "oci-registry",
+            &PullCachedOciReq {
+                host_policy: &policy,
+                cache: &cache,
+                alias: "app-a",
+                image_ref: &reg.image_ref("registry.example", "org/app", "a"),
+                cache_volume: "oci-cache",
+                policy_id: "oci-registry",
+            },
         )
         .unwrap();
     assert_eq!(res_a.cached_layers_reused, 0);
@@ -1511,14 +1523,16 @@ fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
     // Pull image B sharing L0: MUST reuse L0 snapshot with ZERO refetch of L0!
     let res_b = host
         .pull_cached_oci_via_microvm(
-            &policy,
             &mut state,
-            &cache,
             &runner,
-            "app-b",
-            &reg.image_ref("registry.example", "org/app", "b"),
-            "oci-cache",
-            "oci-registry",
+            &PullCachedOciReq {
+                host_policy: &policy,
+                cache: &cache,
+                alias: "app-b",
+                image_ref: &reg.image_ref("registry.example", "org/app", "b"),
+                cache_volume: "oci-cache",
+                policy_id: "oci-registry",
+            },
         )
         .unwrap();
     assert_eq!(res_b.cached_layers_reused, 1);
@@ -1534,14 +1548,16 @@ fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
     // Pulling image B again is a full cache hit (0 extra fetches).
     let res_b2 = host
         .pull_cached_oci_via_microvm(
-            &policy,
             &mut state,
-            &cache,
             &runner,
-            "app-b-alias",
-            &reg.image_ref("registry.example", "org/app", "b"),
-            "oci-cache",
-            "oci-registry",
+            &PullCachedOciReq {
+                host_policy: &policy,
+                cache: &cache,
+                alias: "app-b-alias",
+                image_ref: &reg.image_ref("registry.example", "org/app", "b"),
+                cache_volume: "oci-cache",
+                policy_id: "oci-registry",
+            },
         )
         .unwrap();
     assert_eq!(res_b2.cached_layers_reused, 2);

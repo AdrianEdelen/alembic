@@ -407,6 +407,46 @@ pub struct CachedPullOutcome {
 }
 
 /// Narrow execution seam for launching the Fetcher Box microVM (implemented for real Cloud
+/// Parameters for a single isolated Fetcher Box execution.
+pub struct FetcherBoxRunOpts<'a> {
+    pub run_dir: &'a Path,
+    pub state_branch_dir: &'a Path,
+    pub egress_bridge: &'a EgressVsockBridge,
+    pub image_ref: &'a str,
+    pub extra_args: &'a [String],
+    pub timeout: Duration,
+}
+
+/// Request for `FetcherBoxHost::fetch_oci_via_microvm`.
+pub struct FetchMicrovmReq<'a> {
+    pub host_policy: &'a HostPolicy,
+    pub image_ref: &'a str,
+    pub cache_volume: &'a str,
+    pub branch_id: &'a str,
+    pub policy_id: &'a str,
+}
+
+/// Request for `FetcherBoxHost::pull_cached_oci_via_microvm`.
+pub struct PullCachedOciReq<'a> {
+    pub host_policy: &'a HostPolicy,
+    pub cache: &'a OciCacheStore,
+    pub alias: &'a str,
+    pub image_ref: &'a str,
+    pub cache_volume: &'a str,
+    pub policy_id: &'a str,
+}
+
+struct FetcherBranchReq<'a> {
+    cache_volume: &'a str,
+    base_snap: &'a str,
+    branch_id: &'a str,
+    intent: BranchIntent,
+    egress_policy: &'a EgressPolicy,
+    image_ref: &'a str,
+    extra_args: &'a [String],
+    always_discard: bool,
+}
+
 /// Hypervisor KVM by [`VmmFetcherRunner`] and mockable in offline unit tests).
 pub trait FetcherBoxRunner {
     /// Pre-allocates a `0o700` per-run directory so the host can bind
@@ -444,24 +484,18 @@ pub trait FetcherBoxRunner {
     }
 
     /// Variant notifying `on_vmm_pid` once the child microVM PID is known.
-    #[allow(clippy::too_many_arguments)]
     fn run_fetcher_box_with_pid_hook(
         &self,
-        run_dir: &Path,
-        state_branch_dir: &Path,
-        egress_bridge: &EgressVsockBridge,
-        image_ref: &str,
-        extra_args: &[String],
-        timeout: Duration,
+        opts: &FetcherBoxRunOpts<'_>,
         _on_vmm_pid: &dyn Fn(u32),
     ) -> Result<EphemeralResult, OciError> {
         self.run_fetcher_box_with_args(
-            run_dir,
-            state_branch_dir,
-            egress_bridge,
-            image_ref,
-            extra_args,
-            timeout,
+            opts.run_dir,
+            opts.state_branch_dir,
+            opts.egress_bridge,
+            opts.image_ref,
+            opts.extra_args,
+            opts.timeout,
         )
     }
 }
@@ -516,12 +550,14 @@ impl FetcherBoxRunner for VmmFetcherRunner {
         timeout: Duration,
     ) -> Result<EphemeralResult, OciError> {
         self.run_fetcher_box_with_pid_hook(
-            run_dir,
-            state_branch_dir,
-            egress_bridge,
-            image_ref,
-            &[],
-            timeout,
+            &FetcherBoxRunOpts {
+                run_dir,
+                state_branch_dir,
+                egress_bridge,
+                image_ref,
+                extra_args: &[],
+                timeout,
+            },
             &|_| {},
         )
     }
@@ -536,24 +572,21 @@ impl FetcherBoxRunner for VmmFetcherRunner {
         timeout: Duration,
     ) -> Result<EphemeralResult, OciError> {
         self.run_fetcher_box_with_pid_hook(
-            run_dir,
-            state_branch_dir,
-            egress_bridge,
-            image_ref,
-            extra_args,
-            timeout,
+            &FetcherBoxRunOpts {
+                run_dir,
+                state_branch_dir,
+                egress_bridge,
+                image_ref,
+                extra_args,
+                timeout,
+            },
             &|_| {},
         )
     }
 
     fn run_fetcher_box_with_pid_hook(
         &self,
-        run_dir: &Path,
-        state_branch_dir: &Path,
-        egress_bridge: &EgressVsockBridge,
-        image_ref: &str,
-        extra_args: &[String],
-        timeout: Duration,
+        opts: &FetcherBoxRunOpts<'_>,
         on_vmm_pid: &dyn Fn(u32),
     ) -> Result<EphemeralResult, OciError> {
         let mut limits = ResourceLimits::default_for_box(self.memory_mib);
@@ -562,33 +595,33 @@ impl FetcherBoxRunner for VmmFetcherRunner {
         let mut command_override = vec![
             "/bin/alembic-oci-fetch".to_string(),
             "--image".to_string(),
-            image_ref.to_string(),
+            opts.image_ref.to_string(),
             "--out".to_string(),
             "/var/lib/app".to_string(),
         ];
-        command_override.extend(extra_args.iter().cloned());
+        command_override.extend(opts.extra_args.iter().cloned());
         let cfg = BoxConfig {
             kernel: self.kernel.clone(),
             initramfs: self.initramfs.clone(),
             rootfs_dir: self.fetcher_rootfs.clone(),
             state: Some(StateMount {
-                host_dir: state_branch_dir.to_path_buf(),
+                host_dir: opts.state_branch_dir.to_path_buf(),
                 read_only: false,
             }),
             secrets_dir: None,
             vsock: None,
-            egress_vsock: Some(egress_bridge.clone()),
+            egress_vsock: Some(opts.egress_bridge.clone()),
             planner_vsock: None,
             pty_vsock: None,
             memory_mib: self.memory_mib,
             cpus: self.cpus,
             limits: Some(limits),
-            runtime_dir: run_dir.to_path_buf(),
+            runtime_dir: opts.run_dir.to_path_buf(),
             command_override,
             cloud_hypervisor_bin: self.cloud_hypervisor_bin.clone(),
             virtiofsd_bin: self.virtiofsd_bin.clone(),
         };
-        Ok(run_ephemeral_streaming(&cfg, timeout, on_vmm_pid, |_| {})?)
+        Ok(run_ephemeral_streaming(&cfg, opts.timeout, on_vmm_pid, |_| {})?)
     }
 }
 
@@ -640,28 +673,25 @@ impl FetcherBoxHost {
     /// 4. Detaches branch after VM exit, validates zero hostile entries (`find_hostile_entries`),
     ///    and CAS-commits into an immutable RO snapshot.
     /// 5. Returns `<state_root>/snapshots/<snap_id>/rootfs` ready to boot directly.
-    #[allow(clippy::too_many_arguments)]
     pub fn fetch_oci_via_microvm<D: CoWDriver, R: FetcherBoxRunner>(
         &self,
-        host_policy: &HostPolicy,
         state: &mut StateManager<D>,
         runner: &R,
-        image_ref_str: &str,
-        cache_volume: &str,
-        branch_id: &str,
-        policy_id: &str,
+        req: &FetchMicrovmReq<'_>,
     ) -> Result<FetchedOciSnapshot, OciError> {
         // 1. Parse image ref, validate admission + cache volume labels, and build egress allowlist.
-        let image_ref = ImageRef::parse(image_ref_str)?;
-        let workspace_req = build_fetcher_workspace_req(branch_id, cache_volume, policy_id);
+        let image_ref = ImageRef::parse(req.image_ref)?;
+        let workspace_req =
+            build_fetcher_workspace_req(req.branch_id, req.cache_volume, req.policy_id);
 
         let status = state.status()?;
-        verify_volume_mode_matches(host_policy, &status, cache_volume)?;
-        let active_leases = collect_live_leases(host_policy, &status);
+        verify_volume_mode_matches(req.host_policy, &status, req.cache_volume)?;
+        let active_leases = collect_live_leases(req.host_policy, &status);
         let now_epoch_s = current_epoch_s();
 
         let spec =
-            host_policy.assemble_system_spec(workspace_req, active_leases, now_epoch_s, None);
+            req.host_policy
+                .assemble_system_spec(workspace_req, active_leases, now_epoch_s, None);
         let decision = admit_workspace_with_keys(&spec, &self.trusted_override_pubkeys);
         if !decision.admitted {
             return Err(OciError::PolicyDenied(decision));
@@ -669,10 +699,10 @@ impl FetcherBoxHost {
 
         // Security invariant: Fetcher Box may ONLY write to a Public + Untrusted cache volume,
         // even if `policy_id` was opted into `allowed_restricted_tainted_policies` elsewhere.
-        verify_cache_volume_labels(host_policy, cache_volume)?;
+        verify_cache_volume_labels(req.host_policy, req.cache_volume)?;
 
         let egress_policy = build_registry_egress_policy_with_extras(
-            policy_id,
+            req.policy_id,
             &image_ref,
             &self.extra_egress_targets,
         )?;
@@ -680,10 +710,11 @@ impl FetcherBoxHost {
         let vol = status
             .volumes
             .iter()
-            .find(|v| v.name == cache_volume)
+            .find(|v| v.name == req.cache_volume)
             .ok_or_else(|| {
                 OciError::InvalidConfig(format!(
-                    "cache volume {cache_volume:?} is not initialized in state store"
+                    "cache volume {:?} is not initialized in state store",
+                    req.cache_volume
                 ))
             })?;
         let base_head = vol.head.clone();
@@ -692,17 +723,19 @@ impl FetcherBoxHost {
         self.run_fetcher_branch(
             state,
             runner,
-            cache_volume,
-            &base_head,
-            branch_id,
-            BranchIntent::Commit,
-            &egress_policy,
-            &image_ref.raw,
-            &[],
-            false,
+            &FetcherBranchReq {
+                cache_volume: req.cache_volume,
+                base_snap: &base_head,
+                branch_id: req.branch_id,
+                intent: BranchIntent::Commit,
+                egress_policy: &egress_policy,
+                image_ref: &image_ref.raw,
+                extra_args: &[],
+                always_discard: false,
+            },
             |state, branch_dir, vm_out| {
                 let (meta, _) = validate_fetcher_rootfs_output(branch_dir)?;
-                let snapshot_id = state.commit_branch(cache_volume, branch_id)?;
+                let snapshot_id = state.commit_branch(req.cache_volume, req.branch_id)?;
                 let snapshot_dir = state.snapshot_path(&snapshot_id);
                 let rootfs_dir = snapshot_dir.join("rootfs");
                 Ok(FetchedOciSnapshot {
@@ -718,31 +751,26 @@ impl FetcherBoxHost {
 
     /// Pulls an OCI image using content-addressed RO layer chain caching backed by
     /// `StateManager::seal_branch_retained` snapshots on `cache_volume`.
-    #[allow(clippy::too_many_arguments)]
     pub fn pull_cached_oci_via_microvm<D: CoWDriver, R: FetcherBoxRunner>(
         &self,
-        host_policy: &HostPolicy,
         state: &mut StateManager<D>,
-        cache: &OciCacheStore,
         runner: &R,
-        alias: &str,
-        image_ref_str: &str,
-        cache_volume: &str,
-        policy_id: &str,
+        req: &PullCachedOciReq<'_>,
     ) -> Result<CachedPullOutcome, OciError> {
-        validate_id(alias)
-            .map_err(|e| OciError::InvalidConfig(format!("invalid alias {alias:?}: {e}")))?;
-        let image_ref = ImageRef::parse(image_ref_str)?;
+        validate_id(req.alias)
+            .map_err(|e| OciError::InvalidConfig(format!("invalid alias {:?}: {e}", req.alias)))?;
+        let image_ref = ImageRef::parse(req.image_ref)?;
 
         let status = state.status()?;
-        verify_volume_mode_matches(host_policy, &status, cache_volume)?;
+        verify_volume_mode_matches(req.host_policy, &status, req.cache_volume)?;
         let vol_head = status
             .volumes
             .iter()
-            .find(|v| v.name == cache_volume)
+            .find(|v| v.name == req.cache_volume)
             .ok_or_else(|| {
                 OciError::InvalidConfig(format!(
-                    "cache volume {cache_volume:?} is not initialized in state store"
+                    "cache volume {:?} is not initialized in state store",
+                    req.cache_volume
                 ))
             })?
             .head
@@ -752,32 +780,40 @@ impl FetcherBoxHost {
         let live_branches: BTreeSet<String> =
             status.branches.iter().map(|b| b.id.clone()).collect();
         let resolve_branch = next_oci_unique_id("oci-res", &live_branches);
-        let workspace_req = build_fetcher_workspace_req(&resolve_branch, cache_volume, policy_id);
-        let active_leases = collect_live_leases(host_policy, &status);
-        let spec =
-            host_policy.assemble_system_spec(workspace_req, active_leases, current_epoch_s(), None);
+        let workspace_req =
+            build_fetcher_workspace_req(&resolve_branch, req.cache_volume, req.policy_id);
+        let active_leases = collect_live_leases(req.host_policy, &status);
+        let spec = req.host_policy.assemble_system_spec(
+            workspace_req,
+            active_leases,
+            current_epoch_s(),
+            None,
+        );
         let decision = admit_workspace_with_keys(&spec, &self.trusted_override_pubkeys);
         if !decision.admitted {
             return Err(OciError::PolicyDenied(decision));
         }
-        verify_cache_volume_labels(host_policy, cache_volume)?;
+        verify_cache_volume_labels(req.host_policy, req.cache_volume)?;
         let egress_policy = build_registry_egress_policy_with_extras(
-            policy_id,
+            req.policy_id,
             &image_ref,
             &self.extra_egress_targets,
         )?;
 
+        let resolve_args = ["--resolve-only".to_string()];
         let meta_bytes = self.run_fetcher_branch(
             state,
             runner,
-            cache_volume,
-            &vol_head,
-            &resolve_branch,
-            BranchIntent::Discard,
-            &egress_policy,
-            &image_ref.raw,
-            &["--resolve-only".to_string()],
-            true,
+            &FetcherBranchReq {
+                cache_volume: req.cache_volume,
+                base_snap: &vol_head,
+                branch_id: &resolve_branch,
+                intent: BranchIntent::Discard,
+                egress_policy: &egress_policy,
+                image_ref: &image_ref.raw,
+                extra_args: &resolve_args,
+                always_discard: true,
+            },
             |_state, branch_dir, _vm_out| {
                 read_file_no_follow(branch_dir, Path::new("resolved-manifest.json")).map_err(|e| {
                     OciError::InvalidConfig(format!(
@@ -801,7 +837,7 @@ impl FetcherBoxHost {
             .into_iter()
             .map(|s| s.id)
             .collect();
-        let existing_index = cache.load_unlocked()?;
+        let existing_index = req.cache.load_unlocked()?;
         let mut hit_idx: Option<(usize, String)> = None;
         for (i, cid) in chain_ids.iter().enumerate() {
             if let Some(snap_id) = existing_index.chains.get(cid)
@@ -825,7 +861,7 @@ impl FetcherBoxHost {
                 .values()
                 .any(|im| im.snapshot_id == *snap_id && im.config_digest == meta.config_digest);
             let image = CachedOciImage {
-                alias: alias.to_string(),
+                alias: req.alias.to_string(),
                 image_ref: meta.image_ref.clone(),
                 manifest_sha256: meta.manifest_sha256.clone(),
                 config_digest: meta.config_digest.clone(),
@@ -838,8 +874,8 @@ impl FetcherBoxHost {
                     .read_snapshot_file(snap_id, Path::new("rootfs/etc/alembic/oci-meta.json"))
                     .is_ok()
             {
-                cache.update(|idx| {
-                    idx.images.insert(alias.to_string(), image.clone());
+                req.cache.update(|idx| {
+                    idx.images.insert(req.alias.to_string(), image.clone());
                     Ok(())
                 })?;
                 return Ok(CachedPullOutcome {
@@ -866,17 +902,21 @@ impl FetcherBoxHost {
                 let snap0_dir = self.run_and_seal_retained(
                     state,
                     runner,
-                    cache_volume,
-                    &vol_head,
-                    &b0,
+                    &FetcherBranchReq {
+                        cache_volume: req.cache_volume,
+                        base_snap: &vol_head,
+                        branch_id: &b0,
+                        intent: BranchIntent::Commit,
+                        egress_policy: &egress_policy,
+                        image_ref: &image_ref.raw,
+                        extra_args: &extra0,
+                        always_discard: false,
+                    },
                     &snap0_id,
-                    &egress_policy,
-                    &image_ref.raw,
-                    &extra0,
                     false,
                 )?;
                 let _ = snap0_dir;
-                cache.update(|idx| {
+                req.cache.update(|idx| {
                     idx.chains.insert(c0.clone(), snap0_id.clone());
                     Ok(())
                 })?;
@@ -902,18 +942,22 @@ impl FetcherBoxHost {
         let final_snap_dir = self.run_and_seal_retained(
             state,
             runner,
-            cache_volume,
-            &base_snap,
-            &bf,
+            &FetcherBranchReq {
+                cache_volume: req.cache_volume,
+                base_snap: &base_snap,
+                branch_id: &bf,
+                intent: BranchIntent::Commit,
+                egress_policy: &egress_policy,
+                image_ref: &image_ref.raw,
+                extra_args: &extra_final,
+                always_discard: false,
+            },
             &final_snap_id,
-            &egress_policy,
-            &image_ref.raw,
-            &extra_final,
             true,
         )?;
         let rootfs_dir = final_snap_dir.join("rootfs");
         let image = CachedOciImage {
-            alias: alias.to_string(),
+            alias: req.alias.to_string(),
             image_ref: meta.image_ref,
             manifest_sha256: meta.manifest_sha256,
             config_digest: meta.config_digest,
@@ -921,9 +965,9 @@ impl FetcherBoxHost {
             snapshot_id: final_snap_id.clone(),
             rootfs_dir,
         };
-        cache.update(|idx| {
+        req.cache.update(|idx| {
             idx.chains.insert(final_chain.clone(), final_snap_id);
-            idx.images.insert(alias.to_string(), image.clone());
+            idx.images.insert(req.alias.to_string(), image.clone());
             Ok(())
         })?;
         Ok(CachedPullOutcome {
@@ -932,59 +976,33 @@ impl FetcherBoxHost {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_and_seal_retained<D: CoWDriver, R: FetcherBoxRunner>(
         &self,
         state: &mut StateManager<D>,
         runner: &R,
-        cache_volume: &str,
-        base_snap: &str,
-        branch_id: &str,
+        req: &FetcherBranchReq<'_>,
         snap_id: &str,
-        egress_policy: &EgressPolicy,
-        image_ref: &str,
-        extra_args: &[String],
         require_oci_meta: bool,
     ) -> Result<PathBuf, OciError> {
-        self.run_fetcher_branch(
-            state,
-            runner,
-            cache_volume,
-            base_snap,
-            branch_id,
-            BranchIntent::Commit,
-            egress_policy,
-            image_ref,
-            extra_args,
-            false,
-            |state, branch_dir, _vm_out| {
-                if require_oci_meta {
-                    let _ = validate_fetcher_rootfs_output(branch_dir)?;
-                } else {
-                    let hostile = find_hostile_entries(branch_dir)?;
-                    if !hostile.is_empty() {
-                        return Err(OciError::HostileEntries(hostile));
-                    }
-                    validate_fetcher_rootfs_dir(branch_dir)?;
+        self.run_fetcher_branch(state, runner, req, |state, branch_dir, _vm_out| {
+            if require_oci_meta {
+                let _ = validate_fetcher_rootfs_output(branch_dir)?;
+            } else {
+                let hostile = find_hostile_entries(branch_dir)?;
+                if !hostile.is_empty() {
+                    return Err(OciError::HostileEntries(hostile));
                 }
-                Ok(state.seal_branch_retained(branch_id, snap_id)?)
-            },
-        )
+                validate_fetcher_rootfs_dir(branch_dir)?;
+            }
+            Ok(state.seal_branch_retained(req.branch_id, snap_id)?)
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_fetcher_branch<D: CoWDriver, R: FetcherBoxRunner, T, F>(
         &self,
         state: &mut StateManager<D>,
         runner: &R,
-        cache_volume: &str,
-        base_snap: &str,
-        branch_id: &str,
-        intent: BranchIntent,
-        egress_policy: &EgressPolicy,
-        image_ref: &str,
-        extra_args: &[String],
-        always_discard: bool,
+        req: &FetcherBranchReq<'_>,
         on_success: F,
     ) -> Result<T, OciError>
     where
@@ -992,47 +1010,52 @@ impl FetcherBoxHost {
     {
         let run_dir = runner.prepare_run_dir()?;
         let _run_dir_guard = RunDirGuard(run_dir.clone());
-        let mut egress_proxy_handle = Some(self.spawn_proxy(&run_dir, egress_policy)?);
+        let mut egress_proxy_handle = Some(self.spawn_proxy(&run_dir, req.egress_policy)?);
         let egress_bridge = EgressVsockBridge {
             cid: next_vsock_cid(),
             host_vsock_port: DEFAULT_EGRESS_VSOCK_PORT,
             guest_local_port: DEFAULT_EGRESS_GUEST_LOCAL_PORT,
         };
 
-        let branch_dir = state.branch_rw_with_intent(cache_volume, base_snap, branch_id, intent)?;
+        let branch_dir = state.branch_rw_with_intent(
+            req.cache_volume,
+            req.base_snap,
+            req.branch_id,
+            req.intent,
+        )?;
         // Network-fetched bytes are always untrusted; persist taint before VM launch.
-        if let Err(err) = state.set_branch_tainted(branch_id, true) {
+        if let Err(err) = state.set_branch_tainted(req.branch_id, true) {
             drop(egress_proxy_handle.take());
-            let _ = state.discard_branch(branch_id);
+            let _ = state.discard_branch(req.branch_id);
             return Err(err.into());
         }
-        if let Err(err) = state.attach_branch(branch_id, std::process::id()) {
+        if let Err(err) = state.attach_branch(req.branch_id, std::process::id()) {
             drop(egress_proxy_handle.take());
-            let _ = state.discard_branch(branch_id);
+            let _ = state.discard_branch(req.branch_id);
             return Err(err.into());
         }
 
         let res = (|| -> Result<T, OciError> {
             let vm_res = {
                 let pid_state = std::cell::RefCell::new(&mut *state);
-                runner.run_fetcher_box_with_pid_hook(
-                    &run_dir,
-                    &branch_dir,
-                    &egress_bridge,
-                    image_ref,
-                    extra_args,
-                    self.timeout,
-                    &|vmm_pid| {
-                        let _ = pid_state.borrow_mut().transfer_branch_attachment(
-                            branch_id,
-                            std::process::id(),
-                            vmm_pid,
-                        );
-                    },
-                )
+                let run_opts = FetcherBoxRunOpts {
+                    run_dir: &run_dir,
+                    state_branch_dir: &branch_dir,
+                    egress_bridge: &egress_bridge,
+                    image_ref: req.image_ref,
+                    extra_args: req.extra_args,
+                    timeout: self.timeout,
+                };
+                runner.run_fetcher_box_with_pid_hook(&run_opts, &|vmm_pid| {
+                    let _ = pid_state.borrow_mut().transfer_branch_attachment(
+                        req.branch_id,
+                        std::process::id(),
+                        vmm_pid,
+                    );
+                })
             };
             drop(egress_proxy_handle.take());
-            let detach_res = state.detach_branch(branch_id);
+            let detach_res = state.detach_branch(req.branch_id);
             let vm_out = vm_res?;
             detach_res?;
             if vm_out.exit_code != 0 {
@@ -1045,9 +1068,9 @@ impl FetcherBoxHost {
         })();
 
         drop(egress_proxy_handle);
-        if always_discard || res.is_err() {
-            let _ = state.detach_branch(branch_id);
-            let _ = state.discard_branch(branch_id);
+        if req.always_discard || res.is_err() {
+            let _ = state.detach_branch(req.branch_id);
+            let _ = state.discard_branch(req.branch_id);
         }
         res
     }
@@ -1120,26 +1143,13 @@ fn validate_fetcher_rootfs_output(branch_dir: &Path) -> Result<(OciImageMeta, ()
 }
 
 /// Top-level convenience wrapper delegating to [`FetcherBoxHost::fetch_oci_via_microvm`].
-#[allow(clippy::too_many_arguments)]
 pub fn fetch_oci_via_microvm<D: CoWDriver, R: FetcherBoxRunner>(
     host: &FetcherBoxHost,
-    host_policy: &HostPolicy,
     state: &mut StateManager<D>,
     runner: &R,
-    image_ref: &str,
-    cache_volume: &str,
-    branch_id: &str,
-    policy_id: &str,
+    req: &FetchMicrovmReq<'_>,
 ) -> Result<FetchedOciSnapshot, OciError> {
-    host.fetch_oci_via_microvm(
-        host_policy,
-        state,
-        runner,
-        image_ref,
-        cache_volume,
-        branch_id,
-        policy_id,
-    )
+    host.fetch_oci_via_microvm(state, runner, req)
 }
 
 pub fn allocate_private_run_dir(base_dir: &Path, prefix: &str) -> Result<PathBuf, OciError> {
