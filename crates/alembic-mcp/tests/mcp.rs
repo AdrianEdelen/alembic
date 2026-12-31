@@ -132,19 +132,12 @@ fn mcp_bridge_exposes_safe_planner_tools_and_blocks_operator_or_tainted_egress()
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec![
-            "status",
-            "image_list",
-            "run_sandboxed",
-            "diff_branch",
-            "discard_branch"
-        ]
+        vec!["status", "run_sandboxed", "diff_branch", "discard_branch"]
     );
 
     assert_eq!(lines[2]["result"]["isError"], false);
-    assert_eq!(lines[3]["result"]["isError"], false);
-    // Forbidden tools & flags return JSON-RPC -32602.
-    for idx in [4, 5, 6, 7] {
+    // Forbidden/removed tools & flags (including image_list) return JSON-RPC -32602.
+    for idx in [3, 4, 5, 6, 7] {
         assert_eq!(
             lines[idx]["error"]["code"], -32602,
             "line {idx}: {}",

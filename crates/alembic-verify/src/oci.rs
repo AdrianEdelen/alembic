@@ -160,6 +160,7 @@ pub fn run_oci_verify<D: CoWDriver>(
         memory_mib: 256,
         cpus: 1,
         cgroup_strict: false,
+        shutdown: None,
     };
 
     // 2. Red-Team: Gatekeeper must deny Fetcher Box targeting a Sensitive volume before launch.

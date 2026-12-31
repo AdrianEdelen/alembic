@@ -15,5 +15,7 @@ HTTP/1.1, TLS, tar, and gzip handling use audited crates (`httparse`, `http`, `r
 Known prototype limitations (out of scope for advisories; tracked in [DESIGN.md](./DESIGN.md)):
 
 - **Deterministic dev signing seed:** `nix/appliance-image.nix` uses a checked-in test Ed25519 key for local QEMU A/B boot testing only.
-- **No hardware anti-rollback counters:** `boot_state.json` is verified against a pinned initramfs floor in the AlembicOS QEMU prototype, without TPM/UEFI Secure Boot monotonic counters.
+- **No hardware anti-rollback counters:** In the frozen AlembicOS QEMU prototype, `boot_state.json` and `slots/{a,b}/gen` live under `/var/lib/alembic` and are verified against a pinned initramfs floor without TPM/UEFI Secure Boot monotonic counters.
+- **Single-process `root` daemon:** `alembicd` hosts `control-api`, `egress-proxy`, `secret-broker`, and VMM launching in one privileged address space in `v0.1.0` (mitigated partially by `#![forbid(unsafe_code)]`; process separation is deferred post-v0.1.0).
+- **Standing `planner.sock` taint persistence:** Ephemeral Planner Box sessions terminate with `alembicd`, while standing `PeerUid` taint state on `planner.sock` is held in memory and resets on daemon restart.
 - **Host-daemon opt-in boundary:** `alembicd` isolates delegated workloads launched through it, but ambient host processes running under the desktop UID remain outside its trust boundary (including access to `control.sock` for members of the `alembic` operator group) until AlembicOS.

@@ -117,15 +117,6 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "image_list",
-            "description": "List cached read-only OCI workspace images registered in alembicd (informational; planner runs use the daemon default workspace image).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        },
-        {
             "name": "run_sandboxed",
             "description": "Execute a command inside an isolated KVM microVM on a writable CoW branch (untrusted integrity, zero secrets; never commits to HEAD).",
             "inputSchema": {
@@ -286,10 +277,6 @@ fn call_tool(socket: &Path, name: &str, args: Value) -> Result<Value, (i32, Stri
         "status" => {
             ensure_empty_args("status", &args)?;
             ControlRequest::Status {}
-        }
-        "image_list" => {
-            ensure_empty_args("image_list", &args)?;
-            ControlRequest::ImageList {}
         }
         "run_sandboxed" => {
             let parsed: RunSandboxedArgs = serde_json::from_value(args)
