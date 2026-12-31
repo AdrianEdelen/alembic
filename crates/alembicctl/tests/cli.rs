@@ -1156,7 +1156,7 @@ fn cli_rejects_utf8_branch_id_dash_rewind_and_parses_timeout() {
         .map(|s| (*s).to_string())
         .collect();
     match alembicctl::parse_cli(&args).unwrap().command {
-        alembicctl::Command::Run { timeout_secs, .. } => assert_eq!(timeout_secs, Some(120)),
+        alembicctl::Command::Run(opts) => assert_eq!(opts.timeout_secs, Some(120)),
         other => panic!("expected Command::Run, got {other:?}"),
     }
 

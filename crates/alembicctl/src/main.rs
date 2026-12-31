@@ -15,22 +15,12 @@ fn main() -> ExitCode {
 
     let res = match parse_cli(&args) {
         Ok(parsed) => match parsed.command {
-            Command::Agent {
-                volumes,
-                rootfs,
-                egress,
-                ttl_secs,
-                command,
-            } => run_agent_with_stdin(
+            Command::Agent(opts) => run_agent_with_stdin(
                 &parsed.global,
                 io::stdin(),
                 &mut stdout_lock,
                 &mut stderr_lock,
-                volumes,
-                rootfs,
-                egress,
-                ttl_secs,
-                command,
+                opts,
             ),
             _ => {
                 let stdin = io::stdin();
