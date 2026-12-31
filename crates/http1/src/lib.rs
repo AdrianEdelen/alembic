@@ -197,6 +197,111 @@ pub fn relay_request_body<R: Read, W: Write>(
     Ok(())
 }
 
+fn read_strict_crlf_line<R: Read>(r: &mut R, max_len: usize) -> Result<Vec<u8>, HttpErr> {
+    let mut line = Vec::with_capacity(16);
+    let mut byte = [0u8; 1];
+    loop {
+        if line.len() >= max_len {
+            return Err((400, "chunk header line exceeds limit"));
+        }
+        match r.read(&mut byte) {
+            Ok(0) => return Err((400, "unexpected EOF in chunk header")),
+            Ok(_) => {
+                if byte[0] == b'\r' {
+                    let mut lf = [0u8; 1];
+                    loop {
+                        match r.read(&mut lf) {
+                            Ok(0) => return Err((400, "unexpected EOF after CR in chunk header")),
+                            Ok(_) if lf[0] == b'\n' => return Ok(line),
+                            Ok(_) => return Err((400, "bare CR in chunk header")),
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => return Err((400, "failed reading chunk header")),
+                        }
+                    }
+                }
+                if byte[0] == b'\n' || byte[0] == 0 {
+                    return Err((400, "bare LF or NUL in chunk header"));
+                }
+                line.push(byte[0]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err((400, "failed reading chunk header")),
+        }
+    }
+}
+
+/// Strictly decode a bounded HTTP/1.1 `Transfer-Encoding: chunked` request body and re-encode
+/// canonically to `upstream`. Rejects chunk extensions, non-hex sizes, malformed CRLF,
+/// non-empty trailers (smuggling), and total decoded payload exceeding `max_body_bytes`.
+pub fn relay_chunked_request_body<R: Read, W: Write>(
+    leftover: &[u8],
+    client: &mut R,
+    upstream: &mut W,
+    max_body_bytes: u64,
+) -> Result<(), HttpErr> {
+    let mut chain = io::Cursor::new(leftover).chain(client);
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+
+    loop {
+        let size_line = read_strict_crlf_line(&mut chain, 64)?;
+        if size_line.is_empty() || !size_line.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err((400, "invalid chunk size line"));
+        }
+        let size_str = std::str::from_utf8(&size_line).map_err(|_| (400, "invalid chunk size"))?;
+        let chunk_len = u64::from_str_radix(size_str, 16).map_err(|_| (400, "chunk size overflow"))?;
+        if chunk_len == 0 {
+            let trailer = read_strict_crlf_line(&mut chain, 2)?;
+            if !trailer.is_empty() {
+                return Err((400, "chunked request trailers forbidden"));
+            }
+            upstream
+                .write_all(b"0\r\n\r\n")
+                .map_err(|_| (502, "upstream write failed"))?;
+            return Ok(());
+        }
+        total = total
+            .checked_add(chunk_len)
+            .ok_or((413, "chunked request body exceeds limit"))?;
+        if total > max_body_bytes {
+            return Err((413, "chunked request body exceeds limit"));
+        }
+
+        write!(upstream, "{chunk_len:x}\r\n").map_err(|_| (502, "upstream write failed"))?;
+        let mut rem = chunk_len;
+        while rem > 0 {
+            let want = (rem as usize).min(buf.len());
+            match chain.read(&mut buf[..want]) {
+                Ok(0) => return Err((400, "truncated chunk payload")),
+                Ok(n) => {
+                    upstream
+                        .write_all(&buf[..n])
+                        .map_err(|_| (502, "upstream write failed"))?;
+                    rem -= n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err((400, "body read error")),
+            }
+        }
+        let mut crlf = [0u8; 2];
+        let mut got = 0;
+        while got < 2 {
+            match chain.read(&mut crlf[got..]) {
+                Ok(0) => return Err((400, "truncated chunk terminator")),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err((400, "body read error")),
+            }
+        }
+        if crlf != *b"\r\n" {
+            return Err((400, "missing CRLF after chunk payload"));
+        }
+        upstream
+            .write_all(b"\r\n")
+            .map_err(|_| (502, "upstream write failed"))?;
+    }
+}
+
 pub struct ConnGuard(Arc<AtomicUsize>);
 
 impl Drop for ConnGuard {

@@ -1128,3 +1128,223 @@ fn host_side_auth_header_injection_upgrades_tls_strips_spoof_and_blocks_leaks() 
         assert!(ProxyServer::try_new(bad_cfg, Arc::clone(&resolver)).is_err());
     }
 }
+
+#[test]
+fn sse_streaming_flushes_incrementally_and_respects_idle_read_timeout() {
+    use std::sync::mpsc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_port = listener.local_addr().unwrap().port();
+    let (chunk1_seen_tx, chunk1_seen_rx) = mpsc::channel::<()>();
+
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let mut s = conn;
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /sse ") {
+                // Pause longer than io_timeout (200ms) but shorter than idle_read_timeout (2s).
+                thread::sleep(Duration::from_millis(350));
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let c1 = b"data: one\n\n";
+                let c2 = b"data: two\n\n";
+                let _ = s.write_all(head.as_bytes());
+                let _ = write!(s, "{:x}\r\n", c1.len());
+                let _ = s.write_all(c1);
+                let _ = s.write_all(b"\r\n");
+                let _ = s.flush();
+                // Wait until the client ACTUALLY receives chunk 1 before sending chunk 2.
+                if chunk1_seen_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                    let _ = write!(s, "{:x}\r\n", c2.len());
+                    let _ = s.write_all(c2);
+                    let _ = s.write_all(b"\r\n0\r\n\r\n");
+                    let _ = s.flush();
+                }
+            } else {
+                // Hang longer than idle_read_timeout.
+                thread::sleep(Duration::from_millis(400));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        }
+    });
+
+    let resolver: Arc<dyn DnsResolver> =
+        Arc::new(|_: &str, _: u16| Ok(vec!["127.0.0.1".parse().unwrap()]));
+    let mut cfg = ProxyConfig::new(EgressPolicy {
+        policy_id: "sse".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "sse.allowed.example".into(),
+            port: up_port,
+            allow_connect: false,
+            force_tls: false,
+            auth_header: None,
+        }],
+    });
+    cfg.allow_private_ips_for_test = true;
+    cfg.io_timeout = Duration::from_millis(200);
+    cfg.idle_read_timeout = Duration::from_secs(2);
+    let proxy = spawn_proxy(cfg.clone(), Arc::clone(&resolver));
+
+    let mut client = TcpStream::connect(proxy).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let req = format!(
+        "GET http://sse.allowed.example:{up_port}/sse HTTP/1.1\r\nHost: sse.allowed.example:{up_port}\r\n\r\n"
+    );
+    client.write_all(req.as_bytes()).unwrap();
+    client.flush().unwrap();
+
+    let mut acc = Vec::new();
+    let mut buf = [0u8; 512];
+    let mut signaled = false;
+    loop {
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                acc.extend_from_slice(&buf[..n]);
+                if !signaled && acc.windows(b"data: one".len()).any(|w| w == b"data: one") {
+                    signaled = true;
+                    chunk1_seen_tx.send(()).unwrap();
+                }
+            }
+            Err(e) => panic!("SSE read failed: {e}"),
+        }
+    }
+    let text = String::from_utf8_lossy(&acc);
+    assert!(signaled, "chunk 1 never arrived before close: {text}");
+    assert!(text.contains("data: two"), "missing chunk 2: {text}");
+
+    // Now verify a short idle_read_timeout times out cleanly.
+    cfg.idle_read_timeout = Duration::from_millis(150);
+    let short_proxy = spawn_proxy(cfg, resolver);
+    let req_slow = format!(
+        "GET http://sse.allowed.example:{up_port}/slow HTTP/1.1\r\nHost: sse.allowed.example:{up_port}\r\n\r\n"
+    );
+    let (st, _) = send_raw(short_proxy, req_slow.as_bytes());
+    assert_eq!(st, 502);
+}
+
+#[test]
+fn chunked_request_forwards_with_injected_auth_and_blocks_smuggling() {
+    use alembic_egress_proxy::{AuthHeaderSpec, ResolvedAuthHeader};
+    use zeroize::Zeroizing;
+
+    let cert = rcgen::generate_simple_self_signed(vec!["chunk.llm.example".to_owned()]).unwrap();
+    let ca_pem = cert.cert.pem().into_bytes();
+    let cert_der = cert.cert.der().clone();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    #[expect(
+        deprecated,
+        reason = "ring provider intentionally used for compact offline Nix builds"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let cfg = Arc::clone(&server_cfg);
+            thread::spawn(move || {
+                let Ok(sc) = rustls::ServerConnection::new(cfg) else {
+                    return;
+                };
+                let mut stream = rustls::StreamOwned::new(sc, conn);
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    raw.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&raw);
+                let _ = stream.flush();
+            });
+        }
+    });
+
+    let mut cfg = ProxyConfig::new(EgressPolicy {
+        policy_id: "chunk-auth".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "chunk.llm.example".into(),
+            port: tls_port,
+            allow_connect: false,
+            force_tls: true,
+            auth_header: Some(AuthHeaderSpec {
+                header_name: "Authorization".into(),
+                value_prefix: "Bearer ".into(),
+                secret_id: "llm-key".into(),
+            }),
+        }],
+    });
+    cfg.extra_ca_pem = Some(ca_pem);
+    cfg.allow_private_ips_for_test = true;
+    cfg.injected_headers.insert(
+        ("chunk.llm.example".into(), tls_port),
+        ResolvedAuthHeader {
+            header_name: "Authorization".into(),
+            header_value: Zeroizing::new("Bearer chunk-secret".into()),
+        },
+    );
+    let resolver: Arc<dyn DnsResolver> =
+        Arc::new(|_: &str, _: u16| Ok(vec!["127.0.0.1".parse().unwrap()]));
+    let proxy = spawn_proxy(cfg, resolver);
+
+    // Valid bounded chunked POST succeeds with canonical chunking + injected secret.
+    let valid_req = format!(
+        "POST http://chunk.llm.example:{tls_port}/v1/chat HTTP/1.1\r\n\
+         Host: chunk.llm.example:{tls_port}\r\n\
+         Authorization: Bearer spoof\r\n\
+         Transfer-Encoding: chunked\r\n\r\n\
+         5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    );
+    let (st, body) = send_raw(proxy, valid_req.as_bytes());
+    assert_eq!(st, 200, "valid chunked POST failed: {body}");
+    assert!(body.contains("Authorization: Bearer chunk-secret"));
+    assert!(!body.contains("spoof"));
+    assert!(body.contains("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"));
+
+    // Smuggling and malformed Transfer-Encoding variants must be rejected with 400.
+    let bad_requests = [
+        format!(
+            "POST http://chunk.llm.example:{tls_port}/ HTTP/1.1\r\nHost: chunk.llm.example:{tls_port}\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ),
+        format!(
+            "POST http://chunk.llm.example:{tls_port}/ HTTP/1.1\r\nHost: chunk.llm.example:{tls_port}\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        ),
+        format!(
+            "POST http://chunk.llm.example:{tls_port}/ HTTP/1.1\r\nHost: chunk.llm.example:{tls_port}\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+        ),
+        format!(
+            "CONNECT chunk.llm.example:{tls_port} HTTP/1.1\r\nHost: chunk.llm.example:{tls_port}\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ),
+        format!(
+            "POST http://chunk.llm.example:{tls_port}/ HTTP/1.1\r\nHost: chunk.llm.example:{tls_port}\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n0\r\n\r\n"
+        ),
+        format!(
+            "POST http://chunk.llm.example:{tls_port}/ HTTP/1.1\r\nHost: chunk.llm.example:{tls_port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Smuggle: yes\r\n\r\n"
+        ),
+    ];
+    for req in bad_requests {
+        let (code, resp) = send_raw(proxy, req.as_bytes());
+        assert_eq!(code, 400, "expected 400 for {req:?}, got {code}: {resp}");
+        assert!(!resp.contains("chunk-secret"));
+    }
+}

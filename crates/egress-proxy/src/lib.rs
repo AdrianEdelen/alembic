@@ -15,8 +15,8 @@ use std::time::Duration;
 use alembic_http1::{
     ACCEPT_ERROR_BACKOFF, ACCEPT_POLL_INTERVAL, DEFAULT_IO_TIMEOUT, DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_CONCURRENT_CONNS, HttpErr, MAX_HEADERS, OwnedHeaders, collect_connection_tokens,
-    is_hop_by_hop, parse_response, read_head, reject_bare_lf_or_nul, relay_request_body,
-    try_acquire_conn, validate_headers, write_error,
+    is_hop_by_hop, parse_response, read_head, reject_bare_lf_or_nul, relay_chunked_request_body,
+    relay_request_body, try_acquire_conn, validate_headers, write_error,
 };
 use http::Method;
 use rustls::pki_types::ServerName;
@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub use alembic_http1::{MAX_HEADER_BYTES, MAX_HEADERS as EGRESS_MAX_HEADERS};
+pub const DEFAULT_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MAX_REQ_BODY_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
 pub const MAX_RESP_BYTES: u64 = DEFAULT_MAX_BODY_BYTES;
 const ALLOWED_METHODS: &[&str] = &["GET", "POST", "HEAD", "PUT", "DELETE", "CONNECT"];
@@ -253,6 +254,7 @@ struct Request {
     path: String,
     headers: OwnedHeaders,
     content_length: u64,
+    request_chunked: bool,
 }
 
 fn parse_request(raw: &[u8]) -> Result<Request, HttpErr> {
@@ -280,7 +282,7 @@ fn parse_request(raw: &[u8]) -> Result<Request, HttpErr> {
     let target = req.path.ok_or((400, "missing request target"))?;
     let headers = validate_headers(req.headers)?;
 
-    let (mut host_hdr, mut cl) = (None, None);
+    let (mut host_hdr, mut cl, mut request_chunked) = (None, None, false);
     for (name, val) in &headers {
         if name.eq_ignore_ascii_case("host") {
             if host_hdr.replace(val.as_str()).is_some() {
@@ -298,8 +300,14 @@ fn parse_request(raw: &[u8]) -> Result<Request, HttpErr> {
             }
             cl = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err((400, "Transfer-Encoding forbidden"));
+            if request_chunked || !val.eq_ignore_ascii_case("chunked") {
+                return Err((400, "unsupported or duplicate Transfer-Encoding"));
+            }
+            request_chunked = true;
         }
+    }
+    if request_chunked && cl.is_some() {
+        return Err((400, "conflicting Content-Length and Transfer-Encoding"));
     }
 
     let (hdr_host, hdr_port) =
@@ -311,7 +319,7 @@ fn parse_request(raw: &[u8]) -> Result<Request, HttpErr> {
     };
 
     let (scheme_https, host, port, path) = if method == Method::CONNECT {
-        if cl.is_some() {
+        if cl.is_some() || request_chunked {
             return Err((400, "CONNECT must not carry a body"));
         }
         let (h, Some(p)) = split_host_port(target).ok_or((400, "bad CONNECT target"))? else {
@@ -361,6 +369,7 @@ fn parse_request(raw: &[u8]) -> Result<Request, HttpErr> {
         path,
         headers,
         content_length: cl.unwrap_or(0),
+        request_chunked,
     })
 }
 
@@ -486,6 +495,8 @@ pub struct ProxyConfig {
     #[cfg(any(test, feature = "test-hooks"))]
     pub allow_private_ips_for_test: bool,
     pub io_timeout: Duration,
+    /// Upstream read timeout while awaiting headers or streaming SSE chunks (defaults to 120s).
+    pub idle_read_timeout: Duration,
     /// Maximum upstream HTTP response body size relayed per request (defaults to `MAX_RESP_BYTES`).
     pub max_resp_bytes: u64,
     /// Maximum concurrent client connections handled by the proxy server.
@@ -501,6 +512,7 @@ impl ProxyConfig {
             #[cfg(any(test, feature = "test-hooks"))]
             allow_private_ips_for_test: false,
             io_timeout: DEFAULT_IO_TIMEOUT,
+            idle_read_timeout: DEFAULT_IDLE_READ_TIMEOUT,
             max_resp_bytes: MAX_RESP_BYTES,
             max_concurrent: DEFAULT_MAX_CONCURRENT_CONNS,
         }
@@ -632,6 +644,7 @@ impl ProxyServer {
         if is_connect {
             handle_connect(client, upstream, &leftover)
         } else if use_tls {
+            let _ = upstream.set_read_timeout(Some(self.config.idle_read_timeout));
             let tls_cfg = self
                 .tls_config
                 .clone()
@@ -656,6 +669,7 @@ impl ProxyServer {
             )
         } else {
             let mut upstream = upstream;
+            let _ = upstream.set_read_timeout(Some(self.config.idle_read_timeout));
             handle_http_over(
                 client,
                 &mut upstream,
@@ -878,9 +892,17 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
     let dyn_req_hop = collect_connection_tokens(&req.headers);
     for (k, v) in &req.headers {
         let skip_auth = injected.is_some_and(|hdr| k.eq_ignore_ascii_case(&hdr.header_name));
-        if !is_hop_by_hop(k, &dyn_req_hop) && !k.eq_ignore_ascii_case("host") && !skip_auth {
+        let skip_te = req.request_chunked && k.eq_ignore_ascii_case("transfer-encoding");
+        if !is_hop_by_hop(k, &dyn_req_hop)
+            && !k.eq_ignore_ascii_case("host")
+            && !skip_auth
+            && !skip_te
+        {
             out.push_str(&format!("{k}: {v}\r\n"));
         }
+    }
+    if req.request_chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n");
     }
     if let Some(hdr) = injected {
         out.push_str(&format!("{}: {}\r\n", hdr.header_name, *hdr.header_value));
@@ -889,7 +911,9 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
     upstream
         .write_all(out.as_bytes())
         .map_err(|_| (502, "upstream write or TLS handshake failed"))?;
-    if req.content_length > 0 {
+    if req.request_chunked {
+        relay_chunked_request_body(leftover, client, upstream, MAX_REQ_BODY_BYTES)?;
+    } else if req.content_length > 0 {
         relay_request_body(
             leftover,
             client,
@@ -947,30 +971,47 @@ fn handle_http_over<S: ClientStream, U: Read + Write>(
     }
     resp_out.push_str("Connection: close\r\n\r\n");
     if client.write_all(resp_out.as_bytes()).is_ok()
+        && client.flush().is_ok()
         && req.method != Method::HEAD
         && code != 204
         && code != 304
     {
         let max_body = resp_cl.map_or(max_resp_bytes, |cl| cl.min(max_resp_bytes));
         let first = resp_leftover.len().min(max_body as usize);
-        if (first == 0 || client.write_all(&resp_leftover[..first]).is_ok())
+        if (first == 0
+            || (client.write_all(&resp_leftover[..first]).is_ok() && client.flush().is_ok()))
             && max_body > first as u64
         {
-            let remaining = max_body - first as u64;
-            match io::copy(&mut upstream.take(remaining), client) {
-                Ok(copied) => {
-                    if let Some(cl) = resp_cl
-                        && (first as u64 + copied) < cl
-                    {
-                        // Headers are already on the wire; close instead of injecting a second HTTP status.
-                        eprintln!(
-                            "egress-proxy: upstream response body truncated ({} of {cl} bytes)",
-                            first as u64 + copied
-                        );
+            let mut remaining = max_body - first as u64;
+            let mut copied = 0u64;
+            let mut buf = [0u8; 8192];
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                match upstream.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        if let Some(cl) = resp_cl
+                            && (first as u64 + copied) < cl
+                        {
+                            // Headers are already on the wire; close instead of injecting a second HTTP status.
+                            eprintln!(
+                                "egress-proxy: upstream response body truncated ({} of {cl} bytes)",
+                                first as u64 + copied
+                            );
+                        }
+                        break;
                     }
-                }
-                Err(e) => {
-                    eprintln!("egress-proxy: upstream body relay error: {e}");
+                    Ok(n) => {
+                        if client.write_all(&buf[..n]).is_err() || client.flush().is_err() {
+                            break;
+                        }
+                        copied += n as u64;
+                        remaining -= n as u64;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eprintln!("egress-proxy: upstream body relay error: {e}");
+                        break;
+                    }
                 }
             }
         }

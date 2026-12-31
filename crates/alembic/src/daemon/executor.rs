@@ -180,7 +180,8 @@ impl VmmWorkspaceExecutor {
         let mut proxy_cfg = ProxyConfig::new(pol);
         proxy_cfg.extra_ca_pem = self.extra_ca_pem.clone();
         if let Some(timeout) = self.egress_io_timeout {
-            proxy_cfg.io_timeout = timeout;
+            proxy_cfg.io_timeout = proxy_cfg.io_timeout.min(timeout);
+            proxy_cfg.idle_read_timeout = timeout;
         }
         let consumer_id = format!("egress-{}", proxy_cfg.policy.policy_id);
         for target in &proxy_cfg.policy.allowed_targets {
