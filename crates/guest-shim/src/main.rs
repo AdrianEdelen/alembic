@@ -512,11 +512,7 @@ fn relay_pty_input_frames<R: Read>(
 ) {
     let mut hdr = [0u8; 5];
     let mut buf = [0u8; 4096];
-    loop {
-        match read_exact_or_eof(reader, &mut hdr) {
-            Ok(true) => {}
-            Ok(false) | Err(_) => break,
-        }
+    while let Ok(true) = read_exact_or_eof(reader, &mut hdr) {
         let tag = hdr[0];
         let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
         if len > PTY_FRAME_MAX_PAYLOAD {

@@ -946,21 +946,19 @@ fn handle_image_rm<W: Write>(
     out: &mut W,
     alias: String,
 ) -> Result<(), CliError> {
-    let (removed_alias, removed, pruned_snapshots) = match send_rpc(
-        &global.socket,
-        &ControlRequest::ImageRemove { alias },
-    )? {
-        ControlResult::ImageRemove {
-            alias,
-            removed,
-            pruned_snapshots,
-        } => (alias, removed, pruned_snapshots),
-        other => {
-            return Err(CliError::Io(format!(
-                "unexpected ImageRemove response: {other:?}"
-            )));
-        }
-    };
+    let (removed_alias, removed, pruned_snapshots) =
+        match send_rpc(&global.socket, &ControlRequest::ImageRemove { alias })? {
+            ControlResult::ImageRemove {
+                alias,
+                removed,
+                pruned_snapshots,
+            } => (alias, removed, pruned_snapshots),
+            other => {
+                return Err(CliError::Io(format!(
+                    "unexpected ImageRemove response: {other:?}"
+                )));
+            }
+        };
     if global.json {
         #[derive(Serialize)]
         struct RemoveOut {
@@ -1204,16 +1202,17 @@ fn run_agent_inner<R: Read + Send + 'static, W1: Write, W2: Write>(
         command: opts.command,
         ttl_secs: opts.ttl_secs,
     };
-    let resp = call_unix_agent_with_resize(&global.socket, &req, stdin_reader, resize_rx, |bytes| {
-        if global.json {
-            stderr.write_all(bytes)?;
-            stderr.flush()
-        } else {
-            stdout.write_all(bytes)?;
-            stdout.flush()
-        }
-    })
-    .map_err(|e| CliError::Io(format!("connect {}: {e}", global.socket.display())))?;
+    let resp =
+        call_unix_agent_with_resize(&global.socket, &req, stdin_reader, resize_rx, |bytes| {
+            if global.json {
+                stderr.write_all(bytes)?;
+                stderr.flush()
+            } else {
+                stdout.write_all(bytes)?;
+                stdout.flush()
+            }
+        })
+        .map_err(|e| CliError::Io(format!("connect {}: {e}", global.socket.display())))?;
 
     match unwrap_response(resp)? {
         ControlResult::AgentSession {

@@ -249,7 +249,8 @@ pub fn relay_chunked_request_body<R: Read, W: Write>(
             return Err((400, "invalid chunk size line"));
         }
         let size_str = std::str::from_utf8(&size_line).map_err(|_| (400, "invalid chunk size"))?;
-        let chunk_len = u64::from_str_radix(size_str, 16).map_err(|_| (400, "chunk size overflow"))?;
+        let chunk_len =
+            u64::from_str_radix(size_str, 16).map_err(|_| (400, "chunk size overflow"))?;
         if chunk_len == 0 {
             let trailer = read_strict_crlf_line(&mut chain, 2)?;
             if !trailer.is_empty() {

@@ -885,7 +885,7 @@ fn delete_unreferenced_snapshot_enforces_pinning() {
         Err(StateError::PolicyViolation(_))
     ));
     // Non-existent snapshot returns Ok(false).
-    assert_eq!(mgr.delete_unreferenced_snapshot("missing-snap").unwrap(), false);
+    assert!(!mgr.delete_unreferenced_snapshot("missing-snap").unwrap());
 
     // Build retained parent -> child snapshot chain.
     let b0 = mgr.branch_rw("cache", "cache-s0", "b0").unwrap();
@@ -913,5 +913,5 @@ fn delete_unreferenced_snapshot_enforces_pinning() {
     // Leaf-first deletion succeeds cleanly.
     assert!(mgr.delete_unreferenced_snapshot("oci-l1").unwrap());
     assert!(mgr.delete_unreferenced_snapshot("oci-l0").unwrap());
-    assert_eq!(mgr.delete_unreferenced_snapshot("oci-l0").unwrap(), false);
+    assert!(!mgr.delete_unreferenced_snapshot("oci-l0").unwrap());
 }

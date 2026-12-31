@@ -1582,7 +1582,9 @@ fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
     assert!(res_b.image.rootfs_dir.join("b.txt").is_file());
 
     // Removing the last alias prunes both the leaf snapshot and the now-unreferenced L0 snapshot.
-    let rm_b2 = cache.remove_image_and_gc(&mut state, "app-b-alias").unwrap();
+    let rm_b2 = cache
+        .remove_image_and_gc(&mut state, "app-b-alias")
+        .unwrap();
     assert!(rm_b2.removed);
     assert!(rm_b2.pruned_snapshots.contains(&res_b.image.snapshot_id));
     assert!(
@@ -1786,7 +1788,10 @@ fn concurrent_pulls_sharing_layer_zero_serialize_via_pull_lock() {
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
     assert_eq!(results.len(), 2);
     assert_eq!(
-        results.iter().filter(|r| r.cached_layers_reused == 1).count(),
+        results
+            .iter()
+            .filter(|r| r.cached_layers_reused == 1)
+            .count(),
         1,
         "exactly one concurrent pull should reuse shared L0"
     );
@@ -1796,8 +1801,8 @@ fn concurrent_pulls_sharing_layer_zero_serialize_via_pull_lock() {
 fn bearer_token_refreshes_once_on_mid_pull_401_and_stops_on_permanent_401() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let token_calls = Arc::new(AtomicUsize::new(0));
     let layer1_calls = Arc::new(AtomicUsize::new(0));
@@ -1895,9 +1900,19 @@ fn bearer_token_refreshes_once_on_mid_pull_401_and_stops_on_permanent_401() {
                         )
                     }
                 } else if path == cfg_path {
-                    ("200 OK", "application/octet-stream", cfg_bytes.clone(), String::new())
+                    (
+                        "200 OK",
+                        "application/octet-stream",
+                        cfg_bytes.clone(),
+                        String::new(),
+                    )
                 } else if path == l0_path {
-                    ("200 OK", "application/octet-stream", l0.clone(), String::new())
+                    (
+                        "200 OK",
+                        "application/octet-stream",
+                        l0.clone(),
+                        String::new(),
+                    )
                 } else if path == l1_path {
                     let attempt = lc.fetch_add(1, Ordering::SeqCst) + 1;
                     if attempt == 1 && auth_hdr.contains("Bearer tok-1") {
@@ -1909,12 +1924,27 @@ fn bearer_token_refreshes_once_on_mid_pull_401_and_stops_on_permanent_401() {
                             format!("WWW-Authenticate: {challenge}\r\n"),
                         )
                     } else if auth_hdr.contains("Bearer tok-2") {
-                        ("200 OK", "application/octet-stream", l1.clone(), String::new())
+                        (
+                            "200 OK",
+                            "application/octet-stream",
+                            l1.clone(),
+                            String::new(),
+                        )
                     } else {
-                        ("401 Unauthorized", "text/plain", b"bad token".to_vec(), String::new())
+                        (
+                            "401 Unauthorized",
+                            "text/plain",
+                            b"bad token".to_vec(),
+                            String::new(),
+                        )
                     }
                 } else {
-                    ("404 Not Found", "text/plain", b"not found".to_vec(), String::new())
+                    (
+                        "404 Not Found",
+                        "text/plain",
+                        b"not found".to_vec(),
+                        String::new(),
+                    )
                 };
             let head = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1934,7 +1964,11 @@ fn bearer_token_refreshes_once_on_mid_pull_401_and_stops_on_permanent_401() {
     let fetched = fetch_oci_image(&img_ref, root.path(), &opts).unwrap();
     assert!(fetched.rootfs_dir.join("l0.txt").is_file());
     assert!(fetched.rootfs_dir.join("l1.txt").is_file());
-    assert_eq!(token_calls.load(Ordering::SeqCst), 2, "must refresh token once");
+    assert_eq!(
+        token_calls.load(Ordering::SeqCst),
+        2,
+        "must refresh token once"
+    );
     assert_eq!(layer1_calls.load(Ordering::SeqCst), 2);
 
     // Permanent 401 must fail cleanly after exactly 1 refresh attempt (no loop).

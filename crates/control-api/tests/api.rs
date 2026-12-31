@@ -3504,7 +3504,8 @@ fn agent_session_forwards_resize_events() {
         )
         .unwrap();
     let sock = root.join("control.sock");
-    let server = Arc::new(ControlServer::new(state).with_agent_executor(Arc::new(ResizeEchoExecutor)));
+    let server =
+        Arc::new(ControlServer::new(state).with_agent_executor(Arc::new(ResizeEchoExecutor)));
     let listener = UnixListener::bind(&sock).unwrap();
     thread::spawn(move || {
         let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);

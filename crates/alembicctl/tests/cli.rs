@@ -875,7 +875,10 @@ fn image_pull_and_ls_round_trip() {
                 cached_layers_reused: 0,
             }])
         }
-        fn remove(&self, alias: &str) -> Result<RemovedImageInfo, alembic_control_api::BackendError> {
+        fn remove(
+            &self,
+            alias: &str,
+        ) -> Result<RemovedImageInfo, alembic_control_api::BackendError> {
             Ok(RemovedImageInfo {
                 alias: alias.to_string(),
                 removed: alias == "py",
@@ -1693,7 +1696,10 @@ fn import_export_round_trips_safe_relative_symlinks_and_rejects_escapes() {
         fs::read_link(dest.join("latest.md")).unwrap(),
         PathBuf::from("docs/README.md")
     );
-    assert_eq!(fs::read(dest.join("README.md")).unwrap(), b"hello symlink\n");
+    assert_eq!(
+        fs::read(dest.join("README.md")).unwrap(),
+        b"hello symlink\n"
+    );
 
     // Hostile absolute and escaping symlinks are rejected on import.
     let bad_src = root.join("bad-src");

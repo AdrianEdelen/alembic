@@ -256,9 +256,7 @@ impl ImageManager for DaemonImageManager {
             }
         }
         .map_err(|e| match e {
-            alembic_oci_fetcher::OciError::InvalidConfig(_) => {
-                BackendError::Invalid(e.to_string())
-            }
+            alembic_oci_fetcher::OciError::InvalidConfig(_) => BackendError::Invalid(e.to_string()),
             _ => BackendError::Internal(e.to_string()),
         })?;
         Ok(RemovedImageInfo {
