@@ -1,17 +1,17 @@
 [Unit]
 Description=Alembic Host Capability Runtime Daemon
 Documentation=https://alembic.voidmethod.dev
-RequiresMountsFor=/var/lib/alembic
 After=local-fs.target
 ConditionPathExists=/dev/kvm
 
 [Service]
 Type=simple
 UMask=0077
-ExecStart=/usr/bin/alembicd --root /var/lib/alembic --driver btrfs --config /etc/alembic/alembicd.json --operator-group alembic --planner-user alembic-planner --planner-group alembic-planner
+ExecStart=/usr/bin/alembicd --root /var/lib/alembic --driver auto --config /etc/alembic/alembicd.json
 SupplementaryGroups=kvm
 Delegate=yes
 DelegateControllers=cpu memory pids
+DelegateSubgroup=init.scope
 StateDirectory=alembic
 StateDirectoryMode=0700
 RuntimeDirectory=alembic
@@ -25,6 +25,12 @@ ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
 LockPersonality=yes
 PrivateTmp=yes
 ReadWritePaths=/var/lib/alembic /run/alembic
@@ -35,4 +41,3 @@ TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target
-

@@ -184,7 +184,7 @@ pub fn detect_cgroup_parent_under(
     let rel = parse_proc_cgroup_v2(proc_cgroup).ok_or_else(|| {
         VmmError::Io("no unified cgroup v2 (0::) entry in /proc/self/cgroup".into())
     })?;
-    let candidate = if rel.is_empty() {
+    let mut candidate = if rel.is_empty() {
         cgroup_fs_root.to_path_buf()
     } else {
         if Path::new(&rel)
@@ -197,6 +197,14 @@ pub fn detect_cgroup_parent_under(
         }
         cgroup_fs_root.join(&rel)
     };
+    // Systemd `DelegateSubgroup=init.scope` places the daemon in `<unit>/init.scope`;
+    // step up to `<unit>` so sibling microVM leaf cgroups avoid EBUSY (no-internal-processes).
+    if candidate.file_name().and_then(|n| n.to_str()) == Some("init.scope")
+        && let Some(parent) = candidate.parent()
+        && parent.starts_with(cgroup_fs_root)
+    {
+        candidate = parent.to_path_buf();
+    }
     if !candidate.is_dir() {
         return Err(VmmError::Io(format!(
             "cgroup v2 parent directory does not exist: {}",
@@ -541,6 +549,15 @@ mod tests {
         assert_eq!(
             detect_cgroup_parent_under(&tmp.0, proc_nested).unwrap(),
             leaf
+        );
+
+        let unit_dir = tmp.0.join("system.slice").join("alembicd.service");
+        let init_scope = unit_dir.join("init.scope");
+        fs::create_dir_all(&init_scope).unwrap();
+        let proc_delegated = "0::/system.slice/alembicd.service/init.scope\n";
+        assert_eq!(
+            detect_cgroup_parent_under(&tmp.0, proc_delegated).unwrap(),
+            unit_dir
         );
 
         assert!(matches!(

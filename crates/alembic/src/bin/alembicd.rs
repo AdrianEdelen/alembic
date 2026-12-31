@@ -216,11 +216,11 @@ fn run_with_driver<D: CoWDriver + Send + 'static>(
     let oci_cache = OciCacheStore::new(opts.root.join("oci/cache.json"));
     let mut executor = VmmWorkspaceExecutor::new(assets.clone(), opts.root.join("runtime"));
     executor.oci_cache = Some(oci_cache.clone());
+    executor.cgroup_strict = cfg.effective_cgroup_strict();
     for pol in cfg.egress_policies {
         executor.egress_policies.insert(pol.policy_id.clone(), pol);
     }
     executor.allowed_rootfs = cfg.allowed_rootfs;
-    executor.cgroup_strict = cfg.cgroup_strict.unwrap_or(true);
     if let Some(m) = cfg.box_memory_mib {
         executor.box_memory_mib = m;
     }

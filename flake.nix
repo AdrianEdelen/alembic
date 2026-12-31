@@ -334,7 +334,9 @@
             runHook preCheck
             cargo fmt --all -- --check
             cargo clippy --offline --workspace --all-targets -- -D warnings
+            cargo clippy --offline -p alembic-egress-proxy -p alembic-oci-fetcher --all-targets --features test-hooks -- -D warnings
             cargo test --offline --workspace
+            cargo test --offline -p alembic-egress-proxy -p alembic-oci-fetcher --features test-hooks
             runHook postCheck
           '';
           installPhase = ''
@@ -399,6 +401,7 @@
             builtins.toJSON {
               execStart = evalBase.config.systemd.services.alembicd.serviceConfig.ExecStart;
               delegate = evalBase.config.systemd.services.alembicd.serviceConfig.Delegate;
+              delegateSubgroup = evalBase.config.systemd.services.alembicd.serviceConfig.DelegateSubgroup;
               protectHome = evalBase.config.systemd.services.alembicd.serviceConfig.ProtectHome;
               inherit (evalBase.config.services.alembic) operatorGroup;
               plannerUid = evalBase.config.users.users.alembic-planner.uid;

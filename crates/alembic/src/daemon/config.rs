@@ -20,6 +20,8 @@ use state_btrfs::TransferLimits;
 
 use crate::RuntimeAssetsConfig;
 
+pub const DEFAULT_CGROUP_STRICT: bool = true;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverKind {
     Btrfs,
@@ -293,6 +295,11 @@ pub struct DaemonConfig {
 }
 
 impl DaemonConfig {
+    pub fn effective_cgroup_strict(&self) -> bool {
+        self.cgroup_strict.unwrap_or(DEFAULT_CGROUP_STRICT)
+            || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1")
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw =
             fs::read(path).map_err(|e| format!("read daemon config {}: {e}", path.display()))?;

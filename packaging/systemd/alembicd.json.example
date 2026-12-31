@@ -9,9 +9,6 @@
   "box_pids_max": 128,
   "egress_io_timeout_secs": 120,
   "branch_quota_bytes": 1073741824,
-  "secrets_vault": "/var/lib/alembic/vault.json",
-  "secrets_key_file": "/etc/alembic/vault.key",
-  "secrets_ram_root": "/run/alembic/secrets-ram",
   "assets": {
     "kernel": "/usr/share/alembic/bzImage",
     "initramfs": "/usr/share/alembic/guest-initramfs.cpio.gz",

@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use alembic_control_api::{resolve_group_gid_from_etc, resolve_user_from_passwd};
 use alembic_egress_proxy::build_tls_client_config;
 use alembic_secret_broker::is_ram_backed_mount;
 use alembic_vmm::cgroup::detect_cgroup_parent;
@@ -198,9 +199,8 @@ pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport
         detail: format!("kernel={}{initramfs_detail}", assets.kernel.display()),
     });
 
-    // 5. cgroup v2 delegation
-    let strict = cfg.cgroup_strict.unwrap_or(false)
-        || std::env::var("ALEMBIC_CGROUP_STRICT").as_deref() == Ok("1");
+    // 5. cgroup v2 delegation (including no-internal-processes check)
+    let strict = cfg.effective_cgroup_strict();
     let cgroup_check = if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
         DoctorCheck {
             name: "cgroup_v2".into(),
@@ -222,22 +222,35 @@ pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport
                 let has_all = ["cpu", "memory", "pids"]
                     .iter()
                     .all(|c| ctrls.split(',').any(|x| x == *c));
+                let subtree_enabled = fs::read_to_string(parent.join("cgroup.subtree_control"))
+                    .unwrap_or_default();
+                let all_enabled = ["cpu", "memory", "pids"]
+                    .iter()
+                    .all(|c| subtree_enabled.split_whitespace().any(|x| x == *c));
+                let procs_non_empty = fs::read_to_string(parent.join("cgroup.procs"))
+                    .is_ok_and(|s| !s.trim().is_empty());
                 let writable = fs::OpenOptions::new()
                     .write(true)
                     .open(parent.join("cgroup.subtree_control"))
                     .is_ok();
-                let status = if has_all && writable {
+                let internal_procs_block = procs_non_empty && !all_enabled;
+                let status = if has_all && writable && !internal_procs_block {
                     DoctorStatus::Ok
                 } else if strict {
                     DoctorStatus::Fail
                 } else {
                     DoctorStatus::Warn
                 };
+                let hint = if internal_procs_block {
+                    " (internal processes present; set DelegateSubgroup=init.scope)"
+                } else {
+                    ""
+                };
                 DoctorCheck {
                     name: "cgroup_v2".into(),
                     status,
                     detail: format!(
-                        "parent={} controllers=[{ctrls}] subtree_writable={writable}",
+                        "parent={} controllers=[{ctrls}] subtree_writable={writable} internal_procs={procs_non_empty}{hint}",
                         parent.display()
                     ),
                 }
@@ -414,6 +427,41 @@ pub fn run_doctor(root: &Path, driver: &str, cfg: &DaemonConfig) -> DoctorReport
                     "invalid/unreadable"
                 }
             ),
+        });
+    }
+
+    if cfg.operator_group.is_some()
+        || cfg.planner_user.is_some()
+        || cfg.planner_group.is_some()
+    {
+        let mut id_errs = Vec::new();
+        if let Some(ref g) = cfg.operator_group
+            && let Err(e) = resolve_group_gid_from_etc(g)
+        {
+            id_errs.push(format!("operator_group '{g}': {e}"));
+        }
+        if let Some(ref u) = cfg.planner_user
+            && let Err(e) = resolve_user_from_passwd(u)
+        {
+            id_errs.push(format!("planner_user '{u}': {e}"));
+        }
+        if let Some(ref g) = cfg.planner_group
+            && let Err(e) = resolve_group_gid_from_etc(g)
+        {
+            id_errs.push(format!("planner_group '{g}': {e}"));
+        }
+        checks.push(DoctorCheck {
+            name: "identities".into(),
+            status: if id_errs.is_empty() {
+                DoctorStatus::Ok
+            } else {
+                DoctorStatus::Fail
+            },
+            detail: if id_errs.is_empty() {
+                "configured operator/planner users and groups present".into()
+            } else {
+                id_errs.join("; ")
+            },
         });
     }
 

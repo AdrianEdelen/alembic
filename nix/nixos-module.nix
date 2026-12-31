@@ -297,6 +297,7 @@ in
               "memory"
               "pids"
             ];
+            DelegateSubgroup = "init.scope";
             StateDirectoryMode = "0700";
             RuntimeDirectory = "alembic";
             RuntimeDirectoryMode = "0711";
@@ -326,12 +327,20 @@ in
             ProtectHome = true;
             ProtectKernelTunables = true;
             ProtectKernelModules = true;
+            ProtectKernelLogs = true;
+            ProtectHostname = true;
+            ProtectClock = true;
+            RestrictRealtime = true;
+            RestrictSUIDSGID = true;
+            SystemCallArchitectures = "native";
             LockPersonality = true;
             PrivateTmp = true;
             ReadWritePaths = [
               cfg.stateDir
               "/run/alembic"
-            ];
+            ]
+            ++ lib.optional (cfg.secretsRamRoot != null) cfg.secretsRamRoot
+            ++ lib.optional (cfg.secretsVault != null) (builtins.dirOf cfg.secretsVault);
             Restart = "on-failure";
             RestartSec = "2s";
             KillMode = "mixed";
@@ -356,6 +365,8 @@ in
             Type = "oneshot";
             RemainAfterExit = true;
             UMask = "0077";
+            NoNewPrivileges = true;
+            ProtectHome = true;
             ExecStart = pkgs.writeShellScript "alembic-loopback-init" ''
               set -euo pipefail
               tmp=${lib.escapeShellArg "${cfg.loopbackBtrfs.imagePath}.tmp"}
