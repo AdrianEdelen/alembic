@@ -3438,3 +3438,107 @@ fn start_agent_session_enforces_scope_revocation_and_streams_io() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn agent_session_forwards_resize_events() {
+    use alembic_control_api::{
+        AgentFrame, AgentIoEvent, AgentSessionExecutor, AgentSessionOutcome, AgentSessionRequest,
+        BackendError, SpawnPlannerListenerFn, call_unix_agent_with_resize,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    let raw = serde_json::to_string(&AgentFrame::Resize {
+        rows: 42,
+        cols: 132,
+    })
+    .unwrap();
+    let parsed: AgentFrame = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed,
+        AgentFrame::Resize {
+            rows: 42,
+            cols: 132
+        }
+    );
+
+    struct ResizeEchoExecutor;
+    impl AgentSessionExecutor for ResizeEchoExecutor {
+        fn run_agent_session(
+            &self,
+            _req: &AgentSessionRequest,
+            input_rx: mpsc::Receiver<AgentIoEvent>,
+            on_output: &(dyn Fn(&[u8]) -> bool + Sync),
+            _cancel: Arc<AtomicBool>,
+            _spawn_planner_listener: SpawnPlannerListenerFn,
+        ) -> Result<AgentSessionOutcome, BackendError> {
+            let mut got_resize = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if let Ok(ev) = input_rx.recv_timeout(std::time::Duration::from_millis(50))
+                    && let AgentIoEvent::Resize { rows, cols } = ev
+                {
+                    got_resize = Some((rows, cols));
+                    break;
+                }
+            }
+            let msg = format!("{got_resize:?}");
+            assert!(on_output(msg.as_bytes()));
+            Ok(AgentSessionOutcome {
+                exit_code: 0,
+                timed_out: false,
+            })
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("alembic-agent-resize-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    state
+        .init_volume_with_policy(
+            "repo",
+            VolumeMode::Branchable,
+            Sensitivity::Sensitive,
+            Integrity::Trusted,
+        )
+        .unwrap();
+    let sock = root.join("control.sock");
+    let server = Arc::new(ControlServer::new(state).with_agent_executor(Arc::new(ResizeEchoExecutor)));
+    let listener = UnixListener::bind(&sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+    });
+
+    let (resize_tx, resize_rx) = mpsc::channel();
+    resize_tx.send((42, 132)).unwrap();
+    // Zero dimensions must be ignored by both client and server.
+    resize_tx.send((0, 80)).unwrap();
+
+    let mut received = Vec::new();
+    let resp = call_unix_agent_with_resize(
+        &sock,
+        &ControlRequest::StartAgentSession {
+            volumes: vec!["repo".into()],
+            rootfs: "py-agent".into(),
+            egress: EgressClass::None,
+            command: vec![],
+            ttl_secs: Some(30),
+        },
+        std::io::empty(),
+        Some(resize_rx),
+        |chunk| {
+            received.extend_from_slice(chunk);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        resp,
+        ControlResponse::Ok {
+            result: ControlResult::AgentSession { exit_code: 0, .. }
+        }
+    ));
+    assert_eq!(String::from_utf8_lossy(&received), "Some((42, 132))");
+    let _ = fs::remove_dir_all(&root);
+}

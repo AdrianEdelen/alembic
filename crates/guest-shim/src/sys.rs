@@ -34,6 +34,7 @@ const O_NOCTTY: i32 = 0o400;
 const O_NOFOLLOW: i32 = 0o400000;
 const O_CLOEXEC: i32 = 0o2000000;
 const TIOCSCTTY: u64 = 0x540e;
+const TIOCSWINSZ: u64 = 0x5414;
 const TIOCGPTN: u64 = 0x8004_5430;
 const TIOCSPTLCK: u64 = 0x4004_5431;
 
@@ -78,6 +79,14 @@ union IfReqData {
     addr: SockaddrIn,
     flags: i16,
     _pad: [u8; 24],
+}
+
+#[repr(C)]
+struct Winsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
 }
 
 #[repr(C)]
@@ -568,6 +577,22 @@ pub fn open_guest_pty() -> io::Result<GuestPty> {
         slave_out,
         slave_err,
     })
+}
+
+/// Update the window size (`TIOCSWINSZ`) on a Unix98 PTY master fd.
+pub fn set_pty_winsize(master: &File, rows: u16, cols: u16) -> io::Result<()> {
+    let ws = Winsize {
+        ws_row: rows.max(1),
+        ws_col: cols.max(1),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `master` is a valid open PTY master fd and `ws` matches Linux `struct winsize`.
+    if unsafe { ioctl(master.as_raw_fd(), TIOCSWINSZ, &ws) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Set ownership of `path` itself (never following symlinks) to `UNTRUSTED_UID:UNTRUSTED_GID` (`65534:65534`).

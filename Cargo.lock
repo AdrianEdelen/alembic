@@ -200,6 +200,7 @@ dependencies = [
  "alembic-gatekeeper",
  "alembic-vmm",
  "ed25519-dalek",
+ "libc",
  "serde",
  "serde_json",
  "state-btrfs",

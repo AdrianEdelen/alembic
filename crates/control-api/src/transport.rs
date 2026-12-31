@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -645,15 +645,17 @@ where
 
 /// Perform an interactive `StartAgentSession` RPC over `socket_path`.
 /// Streams bytes from `stdin_reader` as `AgentFrame::Input` (emitting `AgentFrame::StdinEof`
-/// on EOF without closing the session), and invokes `on_output` for every sanitized guest
-/// PTY chunk before returning the terminal `Ok` or `Error` response.
+/// on EOF without closing the session), optionally forwards `(rows, cols)` terminal resizes
+/// as `AgentFrame::Resize`, and invokes `on_output` for every sanitized guest PTY chunk before
+/// returning the terminal `Ok` or `Error` response.
 ///
 /// Takes `stdin_reader: R + 'static` so a blocking interactive TTY read never stalls process
 /// exit once the microVM terminates.
-pub fn call_unix_agent<R, F>(
+pub fn call_unix_agent_with_resize<R, F>(
     socket_path: &Path,
     req: &ControlRequest,
     mut stdin_reader: R,
+    resize_rx: Option<mpsc::Receiver<(u16, u16)>>,
     mut on_output: F,
 ) -> io::Result<ControlResponse>
 where
@@ -696,8 +698,36 @@ where
     }
 
     let done = Arc::new(AtomicBool::new(false));
+    let tx = Arc::new(Mutex::new(writer));
+
+    let resize_handle = resize_rx.map(|rx| {
+        let done_r = Arc::clone(&done);
+        let tx_r = Arc::clone(&tx);
+        thread::spawn(move || {
+            loop {
+                if done_r.load(Ordering::Acquire) {
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok((rows, cols)) if rows > 0 && cols > 0 => {
+                        let Ok(mut guard) = tx_r.lock() else {
+                            break;
+                        };
+                        if write_json_line(&mut *guard, &AgentFrame::Resize { rows, cols }).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+    });
+
     let done_in = Arc::clone(&done);
-    let mut tx = writer;
+    let tx_in = Arc::clone(&tx);
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
@@ -706,20 +736,27 @@ where
             }
             match stdin_reader.read(&mut buf) {
                 Ok(0) => {
-                    let _ = write_json_line(&mut tx, &AgentFrame::StdinEof {});
+                    if let Ok(mut guard) = tx_in.lock() {
+                        let _ = write_json_line(&mut *guard, &AgentFrame::StdinEof {});
+                    }
                     break;
                 }
                 Ok(n) => {
                     let frame = AgentFrame::Input {
                         data_hex: encode_hex(&buf[..n]),
                     };
-                    if write_json_line(&mut tx, &frame).is_err() {
+                    let Ok(mut guard) = tx_in.lock() else {
+                        break;
+                    };
+                    if write_json_line(&mut *guard, &frame).is_err() {
                         break;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    let _ = write_json_line(&mut tx, &AgentFrame::Close {});
+                    if let Ok(mut guard) = tx_in.lock() {
+                        let _ = write_json_line(&mut *guard, &AgentFrame::Close {});
+                    }
                     break;
                 }
             }
@@ -765,5 +802,22 @@ where
     };
     done.store(true, Ordering::Release);
     let _ = reader.get_ref().shutdown(Shutdown::Both);
+    if let Some(h) = resize_handle {
+        let _ = h.join();
+    }
     result
+}
+
+/// Convenience wrapper for [`call_unix_agent_with_resize`] without resize events.
+pub fn call_unix_agent<R, F>(
+    socket_path: &Path,
+    req: &ControlRequest,
+    stdin_reader: R,
+    on_output: F,
+) -> io::Result<ControlResponse>
+where
+    R: Read + Send + 'static,
+    F: FnMut(&[u8]) -> io::Result<()>,
+{
+    call_unix_agent_with_resize(socket_path, req, stdin_reader, None, on_output)
 }

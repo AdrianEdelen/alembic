@@ -15,8 +15,8 @@ pub use peer_cred::{
     resolve_group_gid_from_etc, resolve_user_from_passwd,
 };
 pub use transport::{
-    bind_unix_socket, call_unix, call_unix_agent, call_unix_export, call_unix_import,
-    call_unix_streaming, call_unix_with_timeout, handle_unix_stream_for_role,
+    bind_unix_socket, call_unix, call_unix_agent, call_unix_agent_with_resize, call_unix_export,
+    call_unix_import, call_unix_streaming, call_unix_with_timeout, handle_unix_stream_for_role,
     serve_unix_listener_for_agent_session, serve_unix_listener_for_role, serve_unix_listener_while,
 };
 pub use wire::{

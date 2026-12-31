@@ -613,6 +613,11 @@ pub(crate) fn handle_start_agent_session<D: CoWDriver + Send + 'static, R: BufRe
                                     break;
                                 }
                             }
+                            AgentFrame::Resize { rows, cols } => {
+                                if rows > 0 && cols > 0 {
+                                    let _ = input_tx.send(AgentIoEvent::Resize { rows, cols });
+                                }
+                            }
                             AgentFrame::StdinEof {} => {
                                 let _ = input_tx.send(AgentIoEvent::StdinEof);
                             }

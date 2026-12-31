@@ -28,6 +28,9 @@ const SECRETS_MOUNT: &str = "/run/alembic/secrets";
 const ARGV_PATH: &str = "/etc/alembic/argv";
 const OCI_META_PATH: &str = "/etc/alembic/oci-meta.json";
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+const PTY_FRAME_DATA: u8 = 0x01;
+const PTY_FRAME_RESIZE: u8 = 0x02;
+const PTY_FRAME_MAX_PAYLOAD: usize = 64 * 1024;
 const EIO: i32 = 5;
 
 #[cfg(target_arch = "aarch64")]
@@ -215,7 +218,7 @@ fn run_child_with_pty(mut cmd: Command, program: &Path, pty_port: u32) -> Result
         .master
         .try_clone()
         .map_err(|e| format!("clone PTY master: {e}"))?;
-    let mut master_tx = pty.master;
+    let master_tx = pty.master;
 
     cmd.stdin(pty.slave_in)
         .stdout(pty.slave_out)
@@ -248,7 +251,14 @@ fn run_child_with_pty(mut cmd: Command, program: &Path, pty_port: u32) -> Result
     });
 
     thread::spawn(move || {
-        let _ = io::copy(&mut vsock_rx, &mut master_tx);
+        let mut master_w = &master_tx;
+        relay_pty_input_frames(
+            &mut vsock_rx,
+            |data| master_w.write_all(data),
+            |rows, cols| {
+                let _ = sys::set_pty_winsize(&master_tx, rows, cols);
+            },
+        );
     });
 
     let status = child
@@ -481,6 +491,78 @@ fn proxy_vsock_to_tcp(mut vsock_rx: sys::VsockStream, app_port: u16) -> io::Resu
     Ok(())
 }
 
+fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+    let mut off = 0;
+    while off < buf.len() {
+        match r.read(&mut buf[off..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Decode framed host->guest PTY packets (`[tag: u8][len: u32 BE][payload]`).
+fn relay_pty_input_frames<R: Read>(
+    reader: &mut R,
+    mut on_data: impl FnMut(&[u8]) -> io::Result<()>,
+    mut on_resize: impl FnMut(u16, u16),
+) {
+    let mut hdr = [0u8; 5];
+    let mut buf = [0u8; 4096];
+    loop {
+        match read_exact_or_eof(reader, &mut hdr) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => break,
+        }
+        let tag = hdr[0];
+        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if len > PTY_FRAME_MAX_PAYLOAD {
+            break;
+        }
+        match tag {
+            PTY_FRAME_DATA => {
+                let mut rem = len;
+                let mut failed = false;
+                while rem > 0 {
+                    let want = rem.min(buf.len());
+                    match read_exact_or_eof(reader, &mut buf[..want]) {
+                        Ok(true) => {
+                            if on_data(&buf[..want]).is_err() {
+                                failed = true;
+                                break;
+                            }
+                            rem -= want;
+                        }
+                        Ok(false) | Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    break;
+                }
+            }
+            PTY_FRAME_RESIZE => {
+                if len != 4 {
+                    break;
+                }
+                let mut payload = [0u8; 4];
+                if !matches!(read_exact_or_eof(reader, &mut payload), Ok(true)) {
+                    break;
+                }
+                let rows = u16::from_be_bytes([payload[0], payload[1]]);
+                let cols = u16::from_be_bytes([payload[2], payload[3]]);
+                on_resize(rows, cols);
+            }
+            _ => break,
+        }
+    }
+}
+
 fn connect_loopback_with_retry(app_port: u16) -> io::Result<TcpStream> {
     let mut last_err = None;
     for _ in 0..40 {
@@ -511,5 +593,76 @@ mod tests {
             assert!(l.starts_with("[app] "));
             assert_eq!(l.len(), "[app] ".len() + MAX_LOG_LINE_BYTES);
         }
+    }
+
+    fn encode_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(tag);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn pty_frame_decoder_handles_data_resize_and_zero_len() {
+        let mut wire = Vec::new();
+        wire.extend(encode_frame(PTY_FRAME_DATA, b"hello "));
+        wire.extend(encode_frame(PTY_FRAME_RESIZE, &[0, 42, 0, 132]));
+        wire.extend(encode_frame(PTY_FRAME_DATA, b""));
+        wire.extend(encode_frame(PTY_FRAME_DATA, b"world"));
+
+        let mut data = Vec::new();
+        let mut resizes = Vec::new();
+        relay_pty_input_frames(
+            &mut io::Cursor::new(wire),
+            |chunk| {
+                data.extend_from_slice(chunk);
+                Ok(())
+            },
+            |r, c| resizes.push((r, c)),
+        );
+        assert_eq!(data, b"hello world");
+        assert_eq!(resizes, vec![(42, 132)]);
+    }
+
+    #[test]
+    fn pty_frame_decoder_stops_on_oversized_or_bad_tag() {
+        let mut oversized = vec![PTY_FRAME_DATA];
+        oversized.extend_from_slice(&((PTY_FRAME_MAX_PAYLOAD + 1) as u32).to_be_bytes());
+        oversized.extend(encode_frame(PTY_FRAME_DATA, b"never"));
+        let mut data = Vec::new();
+        relay_pty_input_frames(
+            &mut io::Cursor::new(oversized),
+            |c| {
+                data.extend_from_slice(c);
+                Ok(())
+            },
+            |_, _| panic!("unexpected resize"),
+        );
+        assert!(data.is_empty());
+
+        let mut bad_tag = encode_frame(0x99, b"x");
+        bad_tag.extend(encode_frame(PTY_FRAME_DATA, b"never"));
+        relay_pty_input_frames(
+            &mut io::Cursor::new(bad_tag),
+            |c| {
+                data.extend_from_slice(c);
+                Ok(())
+            },
+            |_, _| panic!("unexpected resize"),
+        );
+        assert!(data.is_empty());
+
+        let mut bad_resize = encode_frame(PTY_FRAME_RESIZE, &[0, 10]);
+        bad_resize.extend(encode_frame(PTY_FRAME_DATA, b"never"));
+        relay_pty_input_frames(
+            &mut io::Cursor::new(bad_resize),
+            |c| {
+                data.extend_from_slice(c);
+                Ok(())
+            },
+            |_, _| panic!("unexpected resize"),
+        );
+        assert!(data.is_empty());
     }
 }

@@ -193,6 +193,7 @@ pub trait ImageManager: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentIoEvent {
     Input(Vec<u8>),
+    Resize { rows: u16, cols: u16 },
     StdinEof,
 }
 
@@ -502,6 +503,7 @@ pub enum ControlResult {
 #[serde(tag = "frame", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentFrame {
     Input { data_hex: String },
+    Resize { rows: u16, cols: u16 },
     StdinEof {},
     Close {},
 }

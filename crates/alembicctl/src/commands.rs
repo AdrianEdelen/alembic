@@ -8,9 +8,11 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use std::sync::mpsc;
+
 use alembic_control_api::{
-    ControlRequest, ControlResult, ErrorCode, MAX_SECRET_BYTES, SecretSummary, call_unix_agent,
-    call_unix_streaming,
+    ControlRequest, ControlResult, ErrorCode, MAX_SECRET_BYTES, SecretSummary,
+    call_unix_agent_with_resize, call_unix_streaming,
 };
 use alembic_gatekeeper::persist::{O_NOFOLLOW, atomic_write_bytes};
 use alembic_gatekeeper::{
@@ -32,6 +34,7 @@ use crate::client::{
     generate_branch_id, sanitize_for_terminal, send_rpc, unwrap_response, write_json,
 };
 use crate::transfer::{handle_volumes_export, handle_volumes_import};
+use crate::tty;
 
 const MAX_SECRET_VALUE_BYTES: usize = MAX_SECRET_BYTES;
 
@@ -1105,6 +1108,47 @@ pub fn run_agent_with_stdin<R: Read + Send + 'static, W1: Write, W2: Write>(
     stderr: &mut W2,
     opts: AgentOpts,
 ) -> Result<(), CliError> {
+    run_agent_inner(global, stdin_reader, None, stdout, stderr, opts)
+}
+
+/// Launch an interactive Planner Box session, enabling host raw-mode `termios` and `SIGWINCH`
+/// window-size forwarding when stdin is a real TTY and `--json` is not set.
+pub fn run_agent_interactive<R: Read + Send + 'static, W1: Write, W2: Write>(
+    global: &GlobalOpts,
+    stdin_reader: R,
+    stdout: &mut W1,
+    stderr: &mut W2,
+    opts: AgentOpts,
+) -> Result<(), CliError> {
+    let (_raw_guard, _winch_guard, resize_rx) = if !global.json && tty::is_stdin_tty() {
+        let raw_guard = tty::RawModeGuard::enter().ok();
+        let initial = tty::current_winsize();
+        let (tx, rx) = mpsc::channel();
+        if let Some(sz) = initial {
+            let _ = tx.send(sz);
+        }
+        let watcher = tty::SigwinchWatcher::start(tx, initial).ok();
+        (raw_guard, watcher, Some(rx))
+    } else {
+        (None, None, None)
+    };
+    let res = run_agent_inner(global, stdin_reader, resize_rx, stdout, stderr, opts);
+    if !global.json {
+        // Restore safe host terminal state even if the session returned an error.
+        let _ = stdout.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l\x1b[?2004l");
+        let _ = stdout.flush();
+    }
+    res
+}
+
+fn run_agent_inner<R: Read + Send + 'static, W1: Write, W2: Write>(
+    global: &GlobalOpts,
+    stdin_reader: R,
+    resize_rx: Option<mpsc::Receiver<(u16, u16)>>,
+    stdout: &mut W1,
+    stderr: &mut W2,
+    opts: AgentOpts,
+) -> Result<(), CliError> {
     let req = ControlRequest::StartAgentSession {
         volumes: opts.volumes,
         rootfs: opts.rootfs,
@@ -1112,7 +1156,7 @@ pub fn run_agent_with_stdin<R: Read + Send + 'static, W1: Write, W2: Write>(
         command: opts.command,
         ttl_secs: opts.ttl_secs,
     };
-    let resp = call_unix_agent(&global.socket, &req, stdin_reader, |bytes| {
+    let resp = call_unix_agent_with_resize(&global.socket, &req, stdin_reader, resize_rx, |bytes| {
         if global.json {
             stderr.write_all(bytes)?;
             stderr.flush()

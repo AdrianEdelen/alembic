@@ -4,7 +4,7 @@ use std::env;
 use std::io;
 use std::process::ExitCode;
 
-use alembicctl::{Command, execute, parse_cli, run_agent_with_stdin};
+use alembicctl::{Command, execute, parse_cli, run_agent_interactive};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -15,7 +15,7 @@ fn main() -> ExitCode {
 
     let res = match parse_cli(&args) {
         Ok(parsed) => match parsed.command {
-            Command::Agent(opts) => run_agent_with_stdin(
+            Command::Agent(opts) => run_agent_interactive(
                 &parsed.global,
                 io::stdin(),
                 &mut stdout_lock,

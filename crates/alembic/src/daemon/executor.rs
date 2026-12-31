@@ -536,14 +536,37 @@ impl AgentSessionExecutor for VmmWorkspaceExecutor {
                         }
                         match input_rx.recv_timeout(Duration::from_millis(100)) {
                             Ok(AgentIoEvent::Input(bytes)) => {
-                                if stream_tx.write_all(&bytes).is_err() {
+                                let mut ok = true;
+                                for chunk in bytes.chunks(64 * 1024) {
+                                    let mut hdr = [0u8; 5];
+                                    hdr[0] = 0x01;
+                                    hdr[1..5].copy_from_slice(&(chunk.len() as u32).to_be_bytes());
+                                    if stream_tx.write_all(&hdr).is_err()
+                                        || stream_tx.write_all(chunk).is_err()
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if !ok {
+                                    break;
+                                }
+                                let _ = stream_tx.flush();
+                            }
+                            Ok(AgentIoEvent::Resize { rows, cols }) => {
+                                let mut pkt = [0u8; 9];
+                                pkt[0] = 0x02;
+                                pkt[1..5].copy_from_slice(&4u32.to_be_bytes());
+                                pkt[5..7].copy_from_slice(&rows.to_be_bytes());
+                                pkt[7..9].copy_from_slice(&cols.to_be_bytes());
+                                if stream_tx.write_all(&pkt).is_err() {
                                     break;
                                 }
                                 let _ = stream_tx.flush();
                             }
                             Ok(AgentIoEvent::StdinEof) => {
-                                // Piped stdin reached EOF; keep session alive until guest exits.
-                                break;
+                                // Piped stdin reached EOF; keep session and resize relay alive until guest exits.
+                                continue;
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
