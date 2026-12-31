@@ -1601,7 +1601,7 @@ fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
 
     // Pre-existing unindexed `oci-chain-<c0[..16]>` snapshot (simulating a crash between
     // seal_branch_retained and cache.json update) must not brick a subsequent pull.
-    let chain0 = alembic_oci_fetcher::compute_chain_ids(&[l0_digest.to_string()]);
+    let chain0 = alembic_oci_fetcher::compute_chain_ids(std::slice::from_ref(l0_digest));
     let collided_snap = format!("oci-chain-{}", &chain0[0][..16]);
     let vol_head = state
         .status()
