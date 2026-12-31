@@ -14,7 +14,7 @@ name = "alembic-egress-proxy"
 path = "src/main.rs"
 
 [features]
-test-hooks = ["dep:rcgen"]
+test-hooks = []
 
 [[test]]
 name = "redteam"
@@ -24,10 +24,12 @@ required-features = ["test-hooks"]
 alembic-http1 = { path = "../http1" }
 http = "1"
 httparse = "1"
-rcgen = { version = "0.13", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 webpki-roots = "1"
 zeroize = "1.9"
+
+[dev-dependencies]
+rcgen = "0.13"
