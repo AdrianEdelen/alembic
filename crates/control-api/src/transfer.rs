@@ -307,6 +307,9 @@ pub(crate) fn handle_streamed_export<D: CoWDriver, W: Write>(
                 data_hex: encode_hex(&bytes),
             },
             ExportEvent::FileEnd => ControlResponse::ExportFileEnd {},
+            ExportEvent::Symlink { path, target } => {
+                ControlResponse::ExportSymlink { path, target }
+            }
         };
         write_response(writer, &frame).map_err(ExportWalkErr::Io)
     }) {

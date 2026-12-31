@@ -91,7 +91,7 @@ fn resolve_symlink_chain(
     None
 }
 
-pub(crate) fn classify_hostile_symlink(parent_depth: usize, target: &Path) -> Option<&'static str> {
+pub fn classify_hostile_symlink(parent_depth: usize, target: &Path) -> Option<&'static str> {
     if target.is_absolute() {
         return Some("absolute symlink");
     }

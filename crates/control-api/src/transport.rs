@@ -621,7 +621,8 @@ where
                     ControlResponse::ExportDir { .. }
                     | ControlResponse::ExportFileBegin { .. }
                     | ControlResponse::ExportFileChunk { .. }
-                    | ControlResponse::ExportFileEnd {} => {
+                    | ControlResponse::ExportFileEnd {}
+                    | ControlResponse::ExportSymlink { .. } => {
                         on_frame(resp)?;
                     }
                     terminal => return Ok(terminal),

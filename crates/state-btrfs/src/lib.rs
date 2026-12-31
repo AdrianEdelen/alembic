@@ -16,7 +16,8 @@ pub use alembic_gatekeeper::VolumeMode;
 pub use diff::{
     BranchPatch, DiffEntry, DiffKind, ExportEvent, ImportStagingWriter, MAX_IMPORT_BYTES,
     MAX_IMPORT_ENTRIES, MAX_PATCH_FILE_BYTES, MAX_PATCH_TOTAL_BYTES, STREAM_CHUNK_BYTES,
-    TransferLimits, copy_tree_safe, diff_trees, diff_trees_patch, find_hostile_entries,
+    TransferLimits, classify_hostile_symlink, copy_tree_safe, diff_trees, diff_trees_patch,
+    find_hostile_entries,
     open_regular_nofollow, read_file_no_follow, read_file_no_follow_bounded,
     validate_rel_path_strict, walk_export_tree,
 };

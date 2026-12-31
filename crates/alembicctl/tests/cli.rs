@@ -1635,3 +1635,133 @@ fn commit_cmd_and_run_diff_terminal_sanitization() {
     assert!(commit_out.contains("tainted=false"));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn import_export_round_trips_safe_relative_symlinks_and_rejects_escapes() {
+    use alembic_control_api::{ControlResponse, ControlResult};
+    use alembic_gatekeeper::{Integrity, Sensitivity};
+    use state_btrfs::VolumeMode;
+
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("alembicctl-sym-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("src/docs")).unwrap();
+    fs::write(root.join("src/README.md"), b"hello symlink\n").unwrap();
+    std::os::unix::fs::symlink("../README.md", root.join("src/docs/README.md")).unwrap();
+    std::os::unix::fs::symlink("docs/README.md", root.join("src/latest.md")).unwrap();
+
+    let mut state = StateManager::open(root.join("state"), DirCopyDriver).unwrap();
+    state
+        .init_volume_with_policy(
+            "repo",
+            VolumeMode::Branchable,
+            Sensitivity::Public,
+            Integrity::Trusted,
+        )
+        .unwrap();
+    let sock = root.join("control.sock");
+    let server = Arc::new(ControlServer::new(state));
+    let listener = UnixListener::bind(&sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+    });
+
+    run_cli(
+        &sock,
+        &[
+            "volumes",
+            "import",
+            "repo",
+            root.join("src").to_str().unwrap(),
+        ],
+        "",
+    )
+    .unwrap();
+
+    let dest = root.join("exported");
+    run_cli(
+        &sock,
+        &["volumes", "export", "repo", dest.to_str().unwrap()],
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_link(dest.join("docs/README.md")).unwrap(),
+        PathBuf::from("../README.md")
+    );
+    assert_eq!(
+        fs::read_link(dest.join("latest.md")).unwrap(),
+        PathBuf::from("docs/README.md")
+    );
+    assert_eq!(fs::read(dest.join("README.md")).unwrap(), b"hello symlink\n");
+
+    // Hostile absolute and escaping symlinks are rejected on import.
+    let bad_src = root.join("bad-src");
+    fs::create_dir_all(bad_src.join("sub")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", bad_src.join("abs")).unwrap();
+    assert!(matches!(
+        run_cli(
+            &sock,
+            &["volumes", "import", "repo", bad_src.to_str().unwrap()],
+            ""
+        ),
+        Err(CliError::PolicyDenied(_))
+    ));
+    let _ = fs::remove_file(bad_src.join("abs"));
+    std::os::unix::fs::symlink("../../etc/passwd", bad_src.join("sub/esc")).unwrap();
+    assert!(matches!(
+        run_cli(
+            &sock,
+            &["volumes", "import", "repo", bad_src.to_str().unwrap()],
+            ""
+        ),
+        Err(CliError::PolicyDenied(_))
+    ));
+
+    // Malicious server emitting chained relative symlink escape must fail & roll back export dir.
+    let evil_sock = root.join("evil.sock");
+    let evil_listener = UnixListener::bind(&evil_sock).unwrap();
+    thread::spawn(move || {
+        let (mut stream, _) = evil_listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = std::io::Read::read(&mut stream, &mut buf);
+        for resp in [
+            ControlResponse::ExportDir {
+                path: "a".into(),
+                mode: 0o755,
+            },
+            ControlResponse::ExportSymlink {
+                path: "a/up".into(),
+                target: "..".into(),
+            },
+            ControlResponse::ExportSymlink {
+                path: "esc".into(),
+                target: "a/up/../../etc/passwd".into(),
+            },
+            ControlResponse::Ok {
+                result: ControlResult::ExportVolume {
+                    volume: "repo".into(),
+                    snapshot: "s0".into(),
+                    entries: 3,
+                    bytes: 0,
+                },
+            },
+        ] {
+            let mut line = serde_json::to_vec(&resp).unwrap();
+            line.push(b'\n');
+            let _ = std::io::Write::write_all(&mut stream, &line);
+        }
+    });
+    let evil_dest = root.join("evil-export");
+    assert!(matches!(
+        run_cli(
+            &evil_sock,
+            &["volumes", "export", "repo", evil_dest.to_str().unwrap()],
+            ""
+        ),
+        Err(CliError::PolicyDenied(_))
+    ));
+    assert!(!evil_dest.exists(), "export rollback must remove dest_dir");
+
+    let _ = fs::remove_dir_all(&root);
+}

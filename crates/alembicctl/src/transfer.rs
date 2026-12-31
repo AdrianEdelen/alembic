@@ -14,7 +14,8 @@ use alembic_gatekeeper::persist::O_NOFOLLOW;
 use alembic_gatekeeper::{decode_hex_vec, encode_hex};
 use serde::Serialize;
 use state_btrfs::{
-    MAX_TREE_DEPTH, STREAM_CHUNK_BYTES, open_regular_nofollow, validate_rel_path_strict,
+    MAX_TREE_DEPTH, STREAM_CHUNK_BYTES, classify_hostile_symlink, find_hostile_entries,
+    open_regular_nofollow, validate_rel_path_strict,
 };
 
 use crate::cli::{CliError, GlobalOpts, ImportOpts};
@@ -143,29 +144,17 @@ fn stream_dir_for_import(
                         format!("non-UTF-8 symlink target at {rel:?}"),
                     )
                 })?;
-                if target.is_absolute() {
+                if target_str.as_bytes().contains(&0) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("refusing to import absolute symlink {rel:?} -> {target_str:?}"),
+                        format!("NUL byte in symlink target at {rel:?}"),
                     ));
                 }
-                let mut cur_depth = depth as isize;
-                for comp in target.components() {
-                    match comp {
-                        std::path::Component::ParentDir => {
-                            cur_depth -= 1;
-                            if cur_depth < 0 {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!(
-                                        "refusing to import root-escaping symlink {rel:?} -> {target_str:?}"
-                                    ),
-                                ));
-                            }
-                        }
-                        std::path::Component::Normal(_) => cur_depth += 1,
-                        _ => {}
-                    }
+                if let Some(reason) = classify_hostile_symlink(depth, &target) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("refusing to import {reason} {rel:?} -> {target_str:?}"),
+                    ));
                 }
                 emit(&ImportFrame::Symlink {
                     path: rel,
@@ -442,6 +431,34 @@ impl ExportWriter {
                 }
                 Ok(())
             }
+            ControlResponse::ExportSymlink { path, target } => {
+                if self.open_file.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export symlink received inside open file",
+                    ));
+                }
+                if target.as_bytes().contains(&0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "export symlink target contains NUL byte",
+                    ));
+                }
+                let (parts, dst) = self.resolve_target(&path)?;
+                let parent_depth = parts.len() - 1;
+                if let Some(reason) = classify_hostile_symlink(parent_depth, Path::new(&target)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("refusing to export {reason} {path:?} -> {target:?}"),
+                    ));
+                }
+                std::os::unix::fs::symlink(&target, &dst)?;
+                if parts.len() == 1 {
+                    self.created_top_level.push(dst);
+                }
+                self.entries = self.entries.saturating_add(1);
+                Ok(())
+            }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected export frame: {other:?}"),
@@ -508,6 +525,24 @@ pub(crate) fn handle_volumes_export<W: Write>(
             return Err(err);
         }
     };
+    // Defense-in-depth: catch chained-relative symlink escapes or loops before returning success.
+    match find_hostile_entries(&dest_dir) {
+        Ok(hostile) if !hostile.is_empty() => {
+            writer.rollback();
+            return Err(CliError::PolicyDenied(format!(
+                "exported tree contains hostile entries: {}",
+                hostile.join(", ")
+            )));
+        }
+        Err(e) => {
+            writer.rollback();
+            return Err(CliError::Io(format!(
+                "verify exported tree {}: {e}",
+                dest_dir.display()
+            )));
+        }
+        Ok(_) => {}
+    }
     if global.json {
         #[derive(Serialize)]
         struct ExportOut {

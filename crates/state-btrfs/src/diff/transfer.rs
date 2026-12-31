@@ -326,10 +326,13 @@ pub enum ExportEvent {
     FileBegin { path: String, mode: u32, size: u64 },
     FileChunk(Vec<u8>),
     FileEnd,
+    Symlink { path: String, target: String },
 }
 
-/// Deterministically walk `root` for host-side export, rejecting any symlink, special file,
-/// setuid/setgid bit, or depth/entry/byte cap violation before emitting data.
+/// Deterministically walk `root` for host-side export, running `find_hostile_entries` up front
+/// to reject special files, setuid/setgid bits, absolute/escaping/chained symlinks, and loops
+/// before emitting any data. Safe intra-volume relative symlinks are emitted as
+/// `ExportEvent::Symlink`.
 pub fn walk_export_tree<F, E>(
     root: &Path,
     limits: TransferLimits,
@@ -344,6 +347,16 @@ where
         return Err(E::from(io::Error::new(
             ErrorKind::InvalidInput,
             format!("export root {} is not a real directory", root.display()),
+        )));
+    }
+    let hostile = find_hostile_entries(root).map_err(E::from)?;
+    if !hostile.is_empty() {
+        return Err(E::from(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "refusing to export tree with hostile entries: {}",
+                hostile.join(", ")
+            ),
         )));
     }
     let mut entries = 0usize;
@@ -396,10 +409,31 @@ where
         let ft = meta.file_type();
         let mode = meta.mode();
         if ft.is_symlink() {
-            return Err(E::from(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("refusing to export symlink {rel:?}"),
-            )));
+            let target = fs::read_link(&full).map_err(E::from)?;
+            let target_str = target.to_str().ok_or_else(|| {
+                E::from(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("non-UTF-8 symlink target at {rel:?}"),
+                ))
+            })?;
+            if target_str.as_bytes().contains(&0) {
+                return Err(E::from(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("NUL byte in symlink target at {rel:?}"),
+                )));
+            }
+            if let Some(reason) = classify_hostile_symlink(depth, &target) {
+                return Err(E::from(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("refusing to export {reason} {rel:?} -> {target_str:?}"),
+                )));
+            }
+            *entries += 1;
+            emit(ExportEvent::Symlink {
+                path: rel,
+                target: target_str.to_string(),
+            })?;
+            continue;
         }
         if !ft.is_dir() && !ft.is_file() {
             return Err(E::from(io::Error::new(

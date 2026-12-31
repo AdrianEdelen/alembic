@@ -559,6 +559,10 @@ pub enum ControlResponse {
         data_hex: String,
     },
     ExportFileEnd {},
+    ExportSymlink {
+        path: String,
+        target: String,
+    },
     AgentStarted {
         session_id: String,
     },

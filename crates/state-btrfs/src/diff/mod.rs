@@ -12,7 +12,7 @@ pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_PATCH_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_PATCH_TOTAL_BYTES: usize = 512 * 1024;
 
-pub use hostile::find_hostile_entries;
+pub use hostile::{classify_hostile_symlink, find_hostile_entries};
 pub use patch::{
     BranchPatch, DiffEntry, DiffKind, diff_trees, diff_trees_patch, open_regular_nofollow,
     read_file_no_follow, read_file_no_follow_bounded,
@@ -280,12 +280,72 @@ mod tests {
             .is_err()
         );
 
+        // Safe intra-volume relative symlink exports cleanly.
         symlink("data.txt", src.join("nested/sym")).unwrap();
+        let mut sym_events = Vec::new();
+        let (entries, bytes) =
+            walk_export_tree(&src, TransferLimits::default(), |ev| -> io::Result<()> {
+                sym_events.push(ev);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((entries, bytes), (3, 6));
+        assert!(sym_events.iter().any(|ev| matches!(
+            ev,
+            ExportEvent::Symlink { path, target }
+                if path == "nested/sym" && target == "data.txt"
+        )));
+
+        // Direct escaping relative symlink is rejected before emitting any frames.
+        symlink("../../etc/passwd", src.join("nested/esc")).unwrap();
+        let mut emitted = 0usize;
         assert!(
             walk_export_tree(&src, TransferLimits::default(), |_| -> io::Result<()> {
+                emitted += 1;
                 Ok(())
             })
             .is_err()
         );
+        assert_eq!(emitted, 0);
+        let _ = fs::remove_file(src.join("nested/esc"));
+
+        // Chained relative symlink escape is rejected before emitting any frames.
+        fs::create_dir_all(src.join("a/b")).unwrap();
+        symlink("..", src.join("a/b/up")).unwrap();
+        symlink("a/b/up/../../etc/passwd", src.join("chain-esc")).unwrap();
+        assert!(
+            walk_export_tree(&src, TransferLimits::default(), |_| -> io::Result<()> {
+                emitted += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(emitted, 0);
+        let _ = fs::remove_file(src.join("chain-esc"));
+        let _ = fs::remove_dir_all(src.join("a"));
+
+        // Absolute symlink is rejected.
+        symlink("/etc/passwd", src.join("abs-esc")).unwrap();
+        assert!(
+            walk_export_tree(&src, TransferLimits::default(), |_| -> io::Result<()> {
+                emitted += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(emitted, 0);
+        let _ = fs::remove_file(src.join("abs-esc"));
+
+        // Symlink loop is rejected.
+        symlink("loop-b", src.join("loop-a")).unwrap();
+        symlink("loop-a", src.join("loop-b")).unwrap();
+        assert!(
+            walk_export_tree(&src, TransferLimits::default(), |_| -> io::Result<()> {
+                emitted += 1;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(emitted, 0);
     }
 }
