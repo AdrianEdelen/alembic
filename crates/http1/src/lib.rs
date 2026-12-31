@@ -14,7 +14,7 @@ pub const MAX_HEADERS: usize = 128;
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 64;
 pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
-pub const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+pub const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 
 pub const HOP_HEADERS: &[&str] = &[

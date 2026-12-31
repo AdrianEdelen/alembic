@@ -563,11 +563,13 @@ impl RunningBox {
         // Give each virtiofsd child its own brief deadline to exit cleanly after disconnect.
         for child in &mut self.virtiofsd_children {
             let deadline = Instant::now() + Duration::from_millis(250);
+            let mut poll_ms = 2u64;
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
                     Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(20));
+                        thread::sleep(Duration::from_millis(poll_ms));
+                        poll_ms = (poll_ms * 2).min(10);
                     }
                     _ => {
                         let _ = child.kill();
@@ -672,8 +674,11 @@ pub fn boot_box(cfg: &BoxConfig) -> Result<RunningBox, VmmError> {
     let mut attached_pids = 0usize;
 
     let mut guard = SpawnGuard::new(&layout);
+    let mut pending_sockets: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    // Spawn all virtiofsd daemons in parallel first, then wait on all sockets together.
     // Rootfs FFI artifact is unconditionally read-only.
-    let rootfs_daemon = spawn_virtiofsd(
+    let rootfs_daemon = spawn_virtiofsd_async(
         &cfg.virtiofsd_bin,
         &cfg.rootfs_dir,
         &layout.rootfs_socket,
@@ -687,10 +692,11 @@ pub fn boot_box(cfg: &BoxConfig) -> Result<RunningBox, VmmError> {
         strict_cgroup,
         guard.children.last().unwrap().id(),
     )?;
+    pending_sockets.push((cfg.rootfs_dir.clone(), layout.rootfs_socket.clone()));
 
     if let (Some(st), Some(state_sock)) = (&cfg.state, &layout.state_socket) {
         let state_daemon =
-            spawn_virtiofsd(&cfg.virtiofsd_bin, &st.host_dir, state_sock, st.read_only)?;
+            spawn_virtiofsd_async(&cfg.virtiofsd_bin, &st.host_dir, state_sock, st.read_only)?;
         guard.children.push(state_daemon);
         attach_pid_to_cgroup(
             &mut cgroup,
@@ -699,11 +705,12 @@ pub fn boot_box(cfg: &BoxConfig) -> Result<RunningBox, VmmError> {
             strict_cgroup,
             guard.children.last().unwrap().id(),
         )?;
+        pending_sockets.push((st.host_dir.clone(), state_sock.clone()));
     }
 
     if let (Some(sec_dir), Some(sec_sock)) = (&cfg.secrets_dir, &layout.secrets_socket) {
         // RAM secrets are unconditionally mounted read-only inside the guest.
-        let sec_daemon = spawn_virtiofsd(&cfg.virtiofsd_bin, sec_dir, sec_sock, true)?;
+        let sec_daemon = spawn_virtiofsd_async(&cfg.virtiofsd_bin, sec_dir, sec_sock, true)?;
         guard.children.push(sec_daemon);
         attach_pid_to_cgroup(
             &mut cgroup,
@@ -712,7 +719,10 @@ pub fn boot_box(cfg: &BoxConfig) -> Result<RunningBox, VmmError> {
             strict_cgroup,
             guard.children.last().unwrap().id(),
         )?;
+        pending_sockets.push((sec_dir.clone(), sec_sock.clone()));
     }
+
+    wait_for_virtiofsd_sockets(&mut guard.children, &pending_sockets, SOCKET_WAIT_TIMEOUT)?;
 
     let ch_args = build_ch_args(cfg, &layout)?;
     let mut ch_child = Command::new(&cfg.cloud_hypervisor_bin)
@@ -825,6 +835,7 @@ where
     let mut streamed_offset: u64 = 0;
     let mut utf8_carry: Vec<u8> = Vec::new();
 
+    let mut poll_ms = 2u64;
     let vmm_status = loop {
         stream_serial_delta(
             &running.layout.serial_log,
@@ -843,7 +854,8 @@ where
             stop_box(running)?;
             return Err(VmmError::Timeout(timeout));
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(10);
     };
 
     stream_serial_delta(
@@ -965,40 +977,55 @@ fn cleanup_stale_sockets(layout: &RuntimeLayout) {
     let _ = fs::remove_file(&layout.serial_log);
 }
 
-fn spawn_virtiofsd(
+fn spawn_virtiofsd_async(
     bin: &Path,
     shared_dir: &Path,
     socket_path: &Path,
     read_only: bool,
 ) -> Result<Child, VmmError> {
     let args = build_virtiofsd_args(shared_dir, socket_path, read_only);
-    let mut child = Command::new(bin)
+    Command::new(bin)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| VmmError::Io(format!("spawn {}: {e}", bin.display())))?;
+        .map_err(|e| VmmError::Io(format!("spawn {}: {e}", bin.display())))
+}
 
-    let deadline = Instant::now() + SOCKET_WAIT_TIMEOUT;
-    while !socket_path.exists() {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|e| VmmError::Io(format!("poll virtiofsd: {e}")))?
-        {
-            return Err(VmmError::ProcessExitedEarly(format!(
-                "virtiofsd for {} exited with {status}",
-                shared_dir.display()
-            )));
+fn wait_for_virtiofsd_sockets(
+    children: &mut [Child],
+    sockets: &[(PathBuf, PathBuf)],
+    timeout: Duration,
+) -> Result<(), VmmError> {
+    let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1u64;
+    loop {
+        let mut all_ready = true;
+        for (child, (shared_dir, socket_path)) in children.iter_mut().zip(sockets.iter()) {
+            if socket_path.exists() {
+                continue;
+            }
+            all_ready = false;
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| VmmError::Io(format!("poll virtiofsd: {e}")))?
+            {
+                return Err(VmmError::ProcessExitedEarly(format!(
+                    "virtiofsd for {} exited with {status}",
+                    shared_dir.display()
+                )));
+            }
+        }
+        if all_ready {
+            return Ok(());
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(VmmError::Timeout(SOCKET_WAIT_TIMEOUT));
+            return Err(VmmError::Timeout(timeout));
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(8);
     }
-    Ok(child)
 }
 
 fn kill_children(children: &mut [Child]) {
@@ -1224,5 +1251,36 @@ mod tests {
             "{CMDLINE_PLANNER_VSOCK_PORT}{DEFAULT_PLANNER_VSOCK_PORT}"
         )));
         assert!(cmdline.contains(&format!("{CMDLINE_PTY_VSOCK_PORT}{DEFAULT_PTY_VSOCK_PORT}")));
+    }
+
+    #[test]
+    fn wait_for_virtiofsd_sockets_cleans_up_parallel_children_on_early_exit() {
+        let cfg = sample_config();
+        let layout = RuntimeLayout::from_config(&cfg);
+        let sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+        let sleeper_pid = sleeper.id();
+        let failing = Command::new("false").spawn().unwrap();
+        let err = {
+            let mut guard = SpawnGuard::new(&layout);
+            guard.children.push(sleeper);
+            guard.children.push(failing);
+            let sockets = vec![
+                (
+                    PathBuf::from("/tmp/none-1"),
+                    PathBuf::from("/tmp/alembic-never-exists-1.sock"),
+                ),
+                (
+                    PathBuf::from("/tmp/none-2"),
+                    PathBuf::from("/tmp/alembic-never-exists-2.sock"),
+                ),
+            ];
+            wait_for_virtiofsd_sockets(&mut guard.children, &sockets, Duration::from_secs(2))
+        };
+        assert!(matches!(err, Err(VmmError::ProcessExitedEarly(_))));
+        // Dropping SpawnGuard must have killed and reaped the sibling sleeper.
+        assert!(
+            !PathBuf::from(format!("/proc/{sleeper_pid}/stat")).exists(),
+            "parallel child {sleeper_pid} leaked after SpawnGuard drop"
+        );
     }
 }

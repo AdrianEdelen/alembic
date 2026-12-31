@@ -195,12 +195,14 @@ fn run() -> Result<i32, String> {
 
 fn connect_host_vsock_with_retry(host_port: u32) -> io::Result<sys::VsockStream> {
     let mut last_err = None;
-    for _ in 0..40 {
+    let mut delay_ms = 5u64;
+    for _ in 0..80 {
         match sys::VsockStream::connect_host(host_port) {
             Ok(s) => return Ok(s),
             Err(e) => {
                 last_err = Some(e);
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(25);
             }
         }
     }
@@ -561,12 +563,14 @@ fn relay_pty_input_frames<R: Read>(
 
 fn connect_loopback_with_retry(app_port: u16) -> io::Result<TcpStream> {
     let mut last_err = None;
-    for _ in 0..40 {
+    let mut delay_ms = 5u64;
+    for _ in 0..80 {
         match TcpStream::connect(("127.0.0.1", app_port)) {
             Ok(stream) => return Ok(stream),
             Err(e) => {
                 last_err = Some(e);
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(25);
             }
         }
     }

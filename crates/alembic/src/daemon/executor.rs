@@ -520,7 +520,7 @@ impl AgentSessionExecutor for VmmWorkspaceExecutor {
                             break s;
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
+                            thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => return,
                     }
@@ -623,7 +623,7 @@ impl AgentSessionExecutor for VmmWorkspaceExecutor {
                     timed_out = true;
                     break 124;
                 }
-                thread::sleep(Duration::from_millis(25));
+                thread::sleep(Duration::from_millis(5));
             };
 
             // Give the PTY relay a brief moment to drain trailing guest bytes after clean exit.
