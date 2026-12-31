@@ -2,21 +2,15 @@
 
 pub mod diff;
 pub mod driver;
+mod model;
 
-use alembic_gatekeeper::persist::{
-    AtomicFileLock, O_NOFOLLOW, atomic_write_json, fsync_dir, is_pid_alive, sweep_stale_tmps,
-};
+use alembic_gatekeeper::persist::{fsync_dir, is_pid_alive, sweep_stale_tmps};
 use alembic_gatekeeper::{HostPolicy, HostPolicyError, Integrity, Sensitivity, VolumeSpec};
-use std::collections::BTreeMap;
-use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde::{Deserialize, Serialize};
 
 pub use alembic_gatekeeper::VolumeMode;
 pub use diff::{
@@ -26,6 +20,15 @@ pub use diff::{
     open_regular_nofollow, read_file_no_follow, read_file_no_follow_bounded,
     validate_rel_path_strict, walk_export_tree,
 };
+pub use model::{
+    Branch, BranchIntent, BranchOpts, CasConflict, Catalog, CleanupReport, Lease, Result, Snapshot,
+    StateError, StatusReport, Volume,
+};
+
+use model::{
+    CatalogLock, mark_policy_volume_untrusted, read_catalog, reconcile_policy_locked,
+    validate_cas_commit, validate_id, write_catalog_atomic,
+};
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 use driver::fsync_tree;
@@ -34,165 +37,6 @@ pub use driver::{
     build_btrfs_quota_args, build_btrfs_quota_enable_args, build_btrfs_quota_enable_simple_args,
     parse_subvol_id,
 };
-
-pub type Result<T> = std::result::Result<T, StateError>;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "holder", rename_all = "snake_case")]
-pub enum Lease {
-    None,
-    Permanent(String),
-    Maint(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BranchIntent {
-    Discard,
-    Commit,
-    Maint,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Volume {
-    pub name: String,
-    pub mode: VolumeMode,
-    pub head: String,
-    pub lease: Lease,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Snapshot {
-    pub id: String,
-    pub volume: String,
-    pub parent: Option<String>,
-    pub retained_conflict: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub tainted: bool,
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Branch {
-    pub id: String,
-    pub volume: String,
-    pub base: String,
-    pub intent: BranchIntent,
-    pub frozen: bool,
-    pub sealed_snap: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attached_pid: Option<u32>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub tainted: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub created_by_planner: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_session: Option<String>,
-}
-
-fn is_default_policy(p: &HostPolicy) -> bool {
-    *p == HostPolicy::default()
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Catalog {
-    pub volumes: BTreeMap<String, Volume>,
-    pub snapshots: BTreeMap<String, Snapshot>,
-    pub branches: BTreeMap<String, Branch>,
-    #[serde(default, skip_serializing_if = "is_default_policy")]
-    pub policy: HostPolicy,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CasConflict {
-    pub volume: String,
-    pub expected_base: String,
-    pub actual_head: String,
-    pub retained_snap: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CleanupReport {
-    pub dropped_branches: Vec<String>,
-    pub released_leases: Vec<String>,
-    pub removed_orphans: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StatusReport {
-    pub volumes: Vec<Volume>,
-    pub branches: Vec<Branch>,
-    pub snapshots: Vec<Snapshot>,
-}
-
-#[derive(Debug)]
-pub enum StateError {
-    InvalidId(String),
-    AlreadyExists(String),
-    NotFound(String),
-    PolicyViolation(String),
-    LeaseConflict { volume: String, active: Lease },
-    BranchInUse { branch_id: String, pid: u32 },
-    CasConflict(CasConflict),
-    Driver(String),
-    Policy(HostPolicyError),
-    Io(io::Error),
-    Codec(serde_json::Error),
-}
-
-impl fmt::Display for StateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StateError::InvalidId(id) => write!(f, "invalid identifier: {id:?}"),
-            StateError::AlreadyExists(what) => write!(f, "already exists: {what}"),
-            StateError::NotFound(what) => write!(f, "not found: {what}"),
-            StateError::PolicyViolation(msg) => write!(f, "policy violation: {msg}"),
-            StateError::LeaseConflict { volume, active } => {
-                write!(f, "volume {volume:?} already holds lease {active:?}")
-            }
-            StateError::BranchInUse { branch_id, pid } => write!(
-                f,
-                "branch '{branch_id}' is currently mounted by live VM/process pid {pid}"
-            ),
-            StateError::CasConflict(c) => write!(
-                f,
-                "CAS conflict on {:?}: expected {:?}, actual {:?}; retained RO snapshot {:?}",
-                c.volume, c.expected_base, c.actual_head, c.retained_snap
-            ),
-            StateError::Driver(msg) => write!(f, "CoW driver error: {msg}"),
-            StateError::Policy(err) => write!(f, "host policy error: {err}"),
-            StateError::Io(err) => write!(f, "I/O error: {err}"),
-            StateError::Codec(err) => write!(f, "state serialization error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for StateError {}
-impl From<HostPolicyError> for StateError {
-    fn from(err: HostPolicyError) -> Self {
-        StateError::Policy(err)
-    }
-}
-impl From<io::Error> for StateError {
-    fn from(err: io::Error) -> Self {
-        StateError::Io(err)
-    }
-}
-impl From<serde_json::Error> for StateError {
-    fn from(err: serde_json::Error) -> Self {
-        StateError::Codec(err)
-    }
-}
 
 /// Layer 1 CoW State Manager.
 pub struct StateManager<D: CoWDriver> {
@@ -615,29 +459,26 @@ impl<D: CoWDriver> StateManager<D> {
         tainted: bool,
         created_by_planner: bool,
     ) -> Result<PathBuf> {
-        self.branch_rw_with_owner(
-            vol,
+        self.branch_rw_with_owner(&BranchOpts {
+            volume: vol,
             base_snap,
             branch_id,
             intent,
             tainted,
             created_by_planner,
-            None,
-        )
+            owner_session: None,
+        })
     }
 
     /// Creates a writable CoW clone recording an optional owning planner session ID.
-    #[allow(clippy::too_many_arguments)]
-    pub fn branch_rw_with_owner(
-        &mut self,
-        vol: &str,
-        base_snap: &str,
-        branch_id: &str,
-        intent: BranchIntent,
-        tainted: bool,
-        created_by_planner: bool,
-        owner_session: Option<String>,
-    ) -> Result<PathBuf> {
+    pub fn branch_rw_with_owner(&mut self, opts: &BranchOpts<'_>) -> Result<PathBuf> {
+        let vol = opts.volume;
+        let base_snap = opts.base_snap;
+        let branch_id = opts.branch_id;
+        let intent = opts.intent;
+        let tainted = opts.tainted;
+        let created_by_planner = opts.created_by_planner;
+        let owner_session = opts.owner_session.clone();
         validate_id(vol)?;
         validate_id(base_snap)?;
         validate_id(branch_id)?;
@@ -1442,150 +1283,6 @@ impl<D: CoWDriver> StateManager<D> {
     fn persist(&self) -> Result<()> {
         write_catalog_atomic(&self.root, &self.catalog)
     }
-}
-
-fn validate_cas_commit(
-    volume: &Volume,
-    expected_base: &str,
-    owning_branch: Option<&Branch>,
-) -> Result<()> {
-    match owning_branch {
-        Some(b) => {
-            if b.volume != volume.name || !b.frozen {
-                return Err(StateError::PolicyViolation(format!(
-                    "branch {:?} is not frozen for {:?}",
-                    b.id, volume.name
-                )));
-            }
-            if b.base != expected_base {
-                return Err(StateError::PolicyViolation(format!(
-                    "branch {:?} base {:?} does not match expected_base {expected_base:?}",
-                    b.id, b.base
-                )));
-            }
-            match (volume.mode, b.intent) {
-                (_, BranchIntent::Discard) => Err(StateError::PolicyViolation(format!(
-                    "fork_discard branch {:?} cannot commit",
-                    b.id
-                ))),
-                (VolumeMode::Exclusive, BranchIntent::Maint) => {
-                    if volume.lease != Lease::Maint(b.id.clone()) {
-                        return Err(StateError::LeaseConflict {
-                            volume: volume.name.clone(),
-                            active: volume.lease.clone(),
-                        });
-                    }
-                    Ok(())
-                }
-                (VolumeMode::Branchable, BranchIntent::Commit) => {
-                    if volume.lease != Lease::None {
-                        return Err(StateError::LeaseConflict {
-                            volume: volume.name.clone(),
-                            active: volume.lease.clone(),
-                        });
-                    }
-                    Ok(())
-                }
-                _ => Err(StateError::PolicyViolation(format!(
-                    "branch {:?} intent {:?} incompatible with {:?}",
-                    b.id, b.intent, volume.mode
-                ))),
-            }
-        }
-        None if volume.mode == VolumeMode::Exclusive => Err(StateError::PolicyViolation(format!(
-            "exclusive volume {:?} requires an active maintenance lease to commit",
-            volume.name
-        ))),
-        None => Ok(()),
-    }
-}
-
-fn validate_id(id: &str) -> Result<()> {
-    alembic_gatekeeper::validate_id(id).map_err(|_| StateError::InvalidId(id.to_string()))
-}
-
-fn reconcile_policy_locked(catalog: &mut Catalog) -> Result<usize> {
-    let missing: Vec<VolumeSpec> = catalog
-        .volumes
-        .values()
-        .filter(|live_vol| !catalog.policy.volumes.iter().any(|v| v.id == live_vol.name))
-        .map(|live_vol| VolumeSpec {
-            id: live_vol.name.clone(),
-            mode: live_vol.mode,
-            sensitivity: Sensitivity::Sensitive,
-            integrity: Integrity::Untrusted,
-        })
-        .collect();
-    let mut added = 0usize;
-    for spec in missing {
-        catalog.policy.upsert_volume(spec)?;
-        added += 1;
-    }
-    if added > 0 {
-        catalog.policy.validate()?;
-    }
-    Ok(added)
-}
-
-fn mark_policy_volume_untrusted(policy: &mut HostPolicy, volume: &str) -> Result<()> {
-    let sensitivity = policy
-        .volumes
-        .iter()
-        .find(|v| v.id == volume)
-        .map(|v| v.sensitivity)
-        .ok_or_else(|| HostPolicyError::UnknownVolume(volume.to_owned()))?;
-    policy.set_volume_labels(volume, sensitivity, Integrity::Untrusted)?;
-    policy.validate()?;
-    Ok(())
-}
-
-fn dir_has_entries(dir: &Path) -> bool {
-    fs::read_dir(dir)
-        .ok()
-        .is_some_and(|mut it| it.next().is_some())
-}
-
-fn read_catalog(root: &Path) -> Result<Catalog> {
-    let path = root.join("state.json");
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(&path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if dir_has_entries(&root.join("snapshots")) || dir_has_entries(&root.join("branches")) {
-                return Err(StateError::PolicyViolation(
-                    "state.json is missing while snapshots/ or branches/ is non-empty; refusing to start with empty catalog to prevent data loss"
-                        .into(),
-                ));
-            }
-            return Ok(Catalog::default());
-        }
-        Err(e) => return Err(e.into()),
-    };
-    if !file.metadata()?.file_type().is_file() {
-        return Err(StateError::PolicyViolation(
-            "state.json must be a regular file (symlink/special file rejected)".into(),
-        ));
-    }
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
-    let catalog: Catalog = serde_json::from_slice(&raw)?;
-    catalog.policy.validate()?;
-    Ok(catalog)
-}
-
-struct CatalogLock;
-
-impl CatalogLock {
-    fn acquire(root: &Path) -> Result<AtomicFileLock> {
-        Ok(AtomicFileLock::acquire(&root.join("state.lock"))?)
-    }
-}
-
-fn write_catalog_atomic(root: &Path, catalog: &Catalog) -> Result<()> {
-    Ok(atomic_write_json(&root.join("state.json"), catalog)?)
 }
 
 #[cfg(test)]

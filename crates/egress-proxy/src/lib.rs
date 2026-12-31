@@ -644,26 +644,30 @@ impl ProxyServer {
             handle_http_over(
                 client,
                 &mut tls_stream,
-                &norm_host,
-                443,
-                &req,
-                &leftover,
-                &self.config.policy,
-                self.config.max_resp_bytes,
-                injected,
+                &ForwardCtx {
+                    norm_host: &norm_host,
+                    default_port: 443,
+                    req: &req,
+                    leftover: &leftover,
+                    policy: &self.config.policy,
+                    max_resp_bytes: self.config.max_resp_bytes,
+                    injected,
+                },
             )
         } else {
             let mut upstream = upstream;
             handle_http_over(
                 client,
                 &mut upstream,
-                &norm_host,
-                80,
-                &req,
-                &leftover,
-                &self.config.policy,
-                self.config.max_resp_bytes,
-                None,
+                &ForwardCtx {
+                    norm_host: &norm_host,
+                    default_port: 80,
+                    req: &req,
+                    leftover: &leftover,
+                    policy: &self.config.policy,
+                    max_resp_bytes: self.config.max_resp_bytes,
+                    injected: None,
+                },
             )
         }
     }
@@ -838,18 +842,30 @@ fn handle_connect<S: ClientStream>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ForwardCtx<'a> {
+    norm_host: &'a str,
+    default_port: u16,
+    req: &'a Request,
+    leftover: &'a [u8],
+    policy: &'a EgressPolicy,
+    max_resp_bytes: u64,
+    injected: Option<&'a ResolvedAuthHeader>,
+}
+
 fn handle_http_over<S: ClientStream, U: Read + Write>(
     client: &mut S,
     upstream: &mut U,
-    norm_host: &str,
-    default_port: u16,
-    req: &Request,
-    leftover: &[u8],
-    policy: &EgressPolicy,
-    max_resp_bytes: u64,
-    injected: Option<&ResolvedAuthHeader>,
+    ctx: &ForwardCtx<'_>,
 ) -> Result<(), HttpErr> {
+    let ForwardCtx {
+        norm_host,
+        default_port,
+        req,
+        leftover,
+        policy,
+        max_resp_bytes,
+        injected,
+    } = *ctx;
     let host_val = if req.port == default_port {
         norm_host.to_string()
     } else {

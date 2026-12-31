@@ -12,7 +12,7 @@ use alembic_gatekeeper::{
     HostPolicyError, Integrity, OverrideGrant, SecretSpec, Sensitivity, SessionGrant,
     WorkspaceReq, admit_workspace_with_keys, validate_id,
 };
-use state_btrfs::{BranchIntent, CoWDriver, StateError, StateManager, VolumeMode};
+use state_btrfs::{BranchIntent, BranchOpts, CoWDriver, StateError, StateManager, VolumeMode};
 use zeroize::Zeroizing;
 
 use crate::peer_cred;
@@ -1040,15 +1040,15 @@ fn admit_and_branch<D: CoWDriver>(
     let owner_session = args.session_grant.as_ref().map(|g| g.session_id.clone());
     let path = backend
         .state
-        .branch_rw_with_owner(
-            args.volume,
-            &head,
-            args.branch_id,
-            args.intent,
-            decision.workspace_untrusted,
-            args.role == ClientRole::Planner,
+        .branch_rw_with_owner(&BranchOpts {
+            volume: args.volume,
+            base_snap: &head,
+            branch_id: args.branch_id,
+            intent: args.intent,
+            tainted: decision.workspace_untrusted,
+            created_by_planner: args.role == ClientRole::Planner,
             owner_session,
-        )
+        })
         .map_err(state_err)?;
     Ok((path, sens_vols, reads_untrusted))
 }
