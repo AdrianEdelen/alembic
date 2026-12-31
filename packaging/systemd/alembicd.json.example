@@ -1,6 +1,13 @@
 {
+  "operator_group": "alembic",
   "planner_user": "alembic-planner",
+  "planner_group": "alembic-planner",
   "cgroup_strict": true,
+  "box_memory_mib": 256,
+  "agent_memory_mib": 512,
+  "box_cpus": 1,
+  "box_pids_max": 128,
+  "egress_io_timeout_secs": 120,
   "branch_quota_bytes": 1073741824,
   "secrets_vault": "/var/lib/alembic/vault.json",
   "secrets_key_file": "/etc/alembic/vault.key",

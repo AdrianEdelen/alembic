@@ -369,6 +369,9 @@
                   services.alembic = {
                     enable = true;
                     branchQuotaBytes = 1073741824;
+                    agentMemoryMib = 512;
+                    boxPidsMax = 128;
+                    egressIoTimeoutSecs = 120;
                   };
                 }
               ];

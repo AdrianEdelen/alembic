@@ -22,6 +22,21 @@ let
   // lib.optionalAttrs (cfg.maxImportEntries != null) {
     max_import_entries = cfg.maxImportEntries;
   }
+  // lib.optionalAttrs (cfg.boxMemoryMib != null) {
+    box_memory_mib = cfg.boxMemoryMib;
+  }
+  // lib.optionalAttrs (cfg.agentMemoryMib != null) {
+    agent_memory_mib = cfg.agentMemoryMib;
+  }
+  // lib.optionalAttrs (cfg.boxCpus != null) {
+    box_cpus = cfg.boxCpus;
+  }
+  // lib.optionalAttrs (cfg.boxPidsMax != null) {
+    box_pids_max = cfg.boxPidsMax;
+  }
+  // lib.optionalAttrs (cfg.egressIoTimeoutSecs != null) {
+    egress_io_timeout_secs = cfg.egressIoTimeoutSecs;
+  }
   // lib.optionalAttrs (cfg.plannerUid != null) {
     planner_uid = cfg.plannerUid;
   }
@@ -122,6 +137,36 @@ in
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
       description = "Optional maximum entry count cap for streamed volume imports and exports.";
+    };
+
+    boxMemoryMib = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional default guest RAM limit in MiB for worker microVMs.";
+    };
+
+    agentMemoryMib = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional guest RAM limit in MiB for interactive Planner Box sessions.";
+    };
+
+    boxCpus = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional vCPU count per microVM.";
+    };
+
+    boxPidsMax = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional host cgroup v2 pids.max limit per microVM.";
+    };
+
+    egressIoTimeoutSecs = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "Optional idle-read timeout in seconds for egress proxy streaming connections.";
     };
 
     egressPolicies = lib.mkOption {

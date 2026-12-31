@@ -391,4 +391,19 @@ mod tests {
         assert!(root.join("keep-dir").exists());
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn shipped_example_daemon_config_validates_against_schema() {
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/systemd/alembicd.json.example");
+        let cfg = DaemonConfig::load(&example_path)
+            .expect("packaging/systemd/alembicd.json.example must match DaemonConfig schema");
+        assert_eq!(cfg.operator_group.as_deref(), Some("alembic"));
+        assert_eq!(cfg.planner_group.as_deref(), Some("alembic-planner"));
+        assert_eq!(cfg.box_memory_mib, Some(256));
+        assert_eq!(cfg.agent_memory_mib, Some(512));
+        assert_eq!(cfg.box_cpus, Some(1));
+        assert_eq!(cfg.box_pids_max, Some(128));
+        assert_eq!(cfg.egress_io_timeout_secs, Some(120));
+    }
 }
