@@ -225,51 +225,6 @@ pub fn parse_proc_status_groups(content: &str, expected_euid: u32) -> Option<Vec
     if euid_ok { groups } else { None }
 }
 
-/// Check static `/etc/passwd` + `/etc/group` membership for `uid` against `allowed_gids`.
-pub fn static_uid_in_any_group(
-    passwd_content: &str,
-    group_content: &str,
-    uid: u32,
-    allowed_gids: &[u32],
-) -> bool {
-    let mut username = None;
-    for line in passwd_content.lines() {
-        let mut fields = line.split(':');
-        let (Some(name), Some(_pw), Some(uid_s), Some(gid_s)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if uid_s.parse::<u32>().ok() == Some(uid) {
-            if let Ok(pgid) = gid_s.parse::<u32>()
-                && allowed_gids.contains(&pgid)
-            {
-                return true;
-            }
-            username = Some(name);
-            break;
-        }
-    }
-    let Some(user) = username else {
-        return false;
-    };
-    for line in group_content.lines() {
-        let mut fields = line.split(':');
-        let (Some(_name), Some(_pw), Some(gid_s), Some(members)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let Ok(gid) = gid_s.parse::<u32>() else {
-            continue;
-        };
-        if allowed_gids.contains(&gid) && members.split(',').any(|m| m.trim() == user) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Return `true` if `cred` belongs to any group in `allowed_gids`.
 /// Checks `cred.gid` first, then live `/proc/<pid>/status` (verifying effective UID matches
 /// `cred.uid` to prevent PID-reuse races). Fails closed if `/proc/<pid>/status` cannot be read
@@ -322,10 +277,5 @@ mod tests {
         );
         // PID-reuse mismatch must fail closed.
         assert_eq!(parse_proc_status_groups(status, 1001), None);
-
-        assert!(static_uid_in_any_group(pw, gr, 1000, &[990]));
-        assert!(static_uid_in_any_group(pw, gr, 1000, &[1000]));
-        assert!(!static_uid_in_any_group(pw, gr, 1000, &[991]));
-        assert!(!static_uid_in_any_group(pw, gr, 9999, &[990]));
     }
 }
