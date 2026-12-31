@@ -342,6 +342,13 @@ impl Default for OciCacheIndex {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedOciImage {
+    pub alias: String,
+    pub removed: bool,
+    pub pruned_snapshots: Vec<String>,
+}
+
 /// Atomic, flock-protected index of pulled OCI images and reusable RO layer chain snapshots.
 #[derive(Debug, Clone)]
 pub struct OciCacheStore {
@@ -357,6 +364,16 @@ impl OciCacheStore {
         &self.path
     }
 
+    /// Acquire an exclusive cross-process pull/GC lock separate from `cache.json.lock` so
+    /// read-only `list_images()`/`get_image()` remain responsive during pulls.
+    pub fn lock_pull(&self) -> Result<AtomicFileLock, OciError> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(AtomicFileLock::acquire(&dir.join("pull.lock"))?)
+    }
+
     pub fn list_images(&self) -> Result<Vec<CachedOciImage>, OciError> {
         let index = self.load_unlocked()?;
         Ok(index.images.into_values().collect())
@@ -365,6 +382,95 @@ impl OciCacheStore {
     pub fn get_image(&self, alias: &str) -> Result<Option<CachedOciImage>, OciError> {
         let index = self.load_unlocked()?;
         Ok(index.images.get(alias).cloned())
+    }
+
+    /// Remove `alias` from the cache index and garbage-collect unreferenced RO layer chain
+    /// snapshots leaf-first from `state`. Snapshots pinned by live branches or volume HEADs
+    /// are skipped without failing removal.
+    pub fn remove_image_and_gc<D: CoWDriver>(
+        &self,
+        state: &mut StateManager<D>,
+        alias: &str,
+    ) -> Result<RemovedOciImage, OciError> {
+        validate_id(alias)
+            .map_err(|e| OciError::InvalidConfig(format!("invalid alias {alias:?}: {e}")))?;
+        let _pull_lock = self.lock_pull()?;
+
+        let (removed, candidates) = self.update(|idx| {
+            let Some(img) = idx.images.remove(alias) else {
+                return Ok((false, Vec::new()));
+            };
+            let mut live_chain_ids = BTreeSet::new();
+            let mut live_snaps = BTreeSet::new();
+            for surviving in idx.images.values() {
+                live_snaps.insert(surviving.snapshot_id.clone());
+                for cid in compute_chain_ids(&surviving.layer_digests) {
+                    live_chain_ids.insert(cid);
+                }
+            }
+            let dead_keys: Vec<String> = idx
+                .chains
+                .keys()
+                .filter(|k| !live_chain_ids.contains(*k))
+                .cloned()
+                .collect();
+            let mut candidate_set = BTreeSet::new();
+            if !live_snaps.contains(&img.snapshot_id) {
+                candidate_set.insert(img.snapshot_id);
+            }
+            for k in dead_keys {
+                if let Some(snap_id) = idx.chains.remove(&k)
+                    && !live_snaps.contains(&snap_id)
+                {
+                    candidate_set.insert(snap_id);
+                }
+            }
+            let surviving_chain_snaps: BTreeSet<&str> =
+                idx.chains.values().map(String::as_str).collect();
+            candidate_set.retain(|sid| !surviving_chain_snaps.contains(sid.as_str()));
+            Ok((true, candidate_set.into_iter().collect::<Vec<_>>()))
+        })?;
+
+        if !removed {
+            return Ok(RemovedOciImage {
+                alias: alias.to_string(),
+                removed: false,
+                pruned_snapshots: Vec::new(),
+            });
+        }
+
+        // Delete snapshots leaf-first: repeat passes while at least one child snapshot is removed.
+        let mut remaining = candidates;
+        let mut pruned_snapshots = Vec::new();
+        loop {
+            let mut next_remaining = Vec::new();
+            let mut progress = false;
+            for sid in remaining {
+                match state.delete_unreferenced_snapshot(&sid) {
+                    Ok(true) => {
+                        pruned_snapshots.push(sid);
+                        progress = true;
+                    }
+                    Ok(false) => {
+                        progress = true;
+                    }
+                    Err(StateError::PolicyViolation(_)) => {
+                        next_remaining.push(sid);
+                    }
+                    Err(e) => return Err(OciError::State(e)),
+                }
+            }
+            if !progress || next_remaining.is_empty() {
+                break;
+            }
+            remaining = next_remaining;
+        }
+
+        Ok(RemovedOciImage {
+            alias: alias.to_string(),
+            removed: true,
+            pruned_snapshots,
+        })
     }
 
     fn load_unlocked(&self) -> Result<OciCacheIndex, OciError> {
@@ -765,6 +871,8 @@ impl FetcherBoxHost {
         validate_id(req.alias)
             .map_err(|e| OciError::InvalidConfig(format!("invalid alias {:?}: {e}", req.alias)))?;
         let image_ref = ImageRef::parse(req.image_ref)?;
+        // Serialize concurrent pulls/GC on this cache store so shared `oci-chain-*` snapshots never collide.
+        let _pull_lock = req.cache.lock_pull()?;
 
         let status = state.status()?;
         verify_volume_mode_matches(req.host_policy, &status, req.cache_volume)?;

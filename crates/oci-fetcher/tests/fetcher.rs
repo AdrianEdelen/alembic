@@ -1567,4 +1567,380 @@ fn cached_layer_chain_reuses_base_snapshot_with_zero_refetch() {
     state.cleanup_uncommitted().unwrap();
     assert!(res_a.image.rootfs_dir.join("base.txt").is_file());
     assert!(res_b.image.rootfs_dir.join("b.txt").is_file());
+
+    // Removing app-a prunes app-a's leaf snapshot while keeping shared L0 and app-b alive.
+    let rm_a = cache.remove_image_and_gc(&mut state, "app-a").unwrap();
+    assert!(rm_a.removed);
+    assert!(rm_a.pruned_snapshots.contains(&res_a.image.snapshot_id));
+    assert!(res_b.image.rootfs_dir.join("base.txt").is_file());
+    assert!(res_b.image.rootfs_dir.join("b.txt").is_file());
+
+    // Removing app-b (while alias app-b-alias still points to the same snapshot) keeps snapshot alive.
+    let rm_b = cache.remove_image_and_gc(&mut state, "app-b").unwrap();
+    assert!(rm_b.removed);
+    assert!(rm_b.pruned_snapshots.is_empty());
+    assert!(res_b.image.rootfs_dir.join("b.txt").is_file());
+
+    // Removing the last alias prunes both the leaf snapshot and the now-unreferenced L0 snapshot.
+    let rm_b2 = cache.remove_image_and_gc(&mut state, "app-b-alias").unwrap();
+    assert!(rm_b2.removed);
+    assert!(rm_b2.pruned_snapshots.contains(&res_b.image.snapshot_id));
+    assert!(
+        rm_b2.pruned_snapshots.len() >= 2,
+        "expected both leaf and shared L0 snapshots pruned, got {:?}",
+        rm_b2.pruned_snapshots
+    );
+    assert!(!res_b.image.rootfs_dir.exists());
+
+    // Removing a missing alias is a clean no-op.
+    let rm_missing = cache.remove_image_and_gc(&mut state, "missing").unwrap();
+    assert!(!rm_missing.removed);
+    assert!(rm_missing.pruned_snapshots.is_empty());
+}
+
+#[test]
+fn concurrent_pulls_sharing_layer_zero_serialize_via_pull_lock() {
+    use alembic_egress_proxy::{
+        AllowedTarget, DnsResolver, EgressPolicy, ProxyConfig, ProxyServer,
+    };
+    use alembic_oci_fetcher::{FetcherBoxHost, FetcherBoxRunner, OciCacheStore, OciError};
+    use alembic_vmm::{EgressVsockBridge, EphemeralResult};
+
+    struct LocalDirectRunner {
+        proxy_port: u16,
+    }
+    impl FetcherBoxRunner for LocalDirectRunner {
+        fn prepare_run_dir(&self) -> Result<std::path::PathBuf, OciError> {
+            let dir = std::env::temp_dir().join(format!(
+                "oci-conc-run-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir)?;
+            Ok(dir)
+        }
+        fn run_fetcher_box(
+            &self,
+            _run_dir: &Path,
+            _state_branch_dir: &Path,
+            _egress_bridge: &EgressVsockBridge,
+            _image_ref: &str,
+            _timeout: std::time::Duration,
+        ) -> Result<EphemeralResult, OciError> {
+            Err(OciError::InvalidConfig("unused".into()))
+        }
+        fn run_fetcher_box_with_args(
+            &self,
+            _run_dir: &Path,
+            state_branch_dir: &Path,
+            _egress_bridge: &EgressVsockBridge,
+            image_ref: &str,
+            extra_args: &[String],
+            _timeout: std::time::Duration,
+        ) -> Result<EphemeralResult, OciError> {
+            let mut opts = FetchOptions {
+                proxy_url: Some(format!("http://127.0.0.1:{}", self.proxy_port)),
+                allow_direct: false,
+                timeout: std::time::Duration::from_secs(5),
+                ..FetchOptions::default()
+            };
+            let mut i = 0;
+            while i < extra_args.len() {
+                match extra_args[i].as_str() {
+                    "--resolve-only" => {
+                        opts.resolve_only = true;
+                        i += 1;
+                    }
+                    "--layer-start" => {
+                        opts.layer_start = extra_args[i + 1].parse().unwrap();
+                        i += 2;
+                    }
+                    "--layer-end" => {
+                        opts.layer_end = Some(extra_args[i + 1].parse().unwrap());
+                        i += 2;
+                    }
+                    other => panic!("unexpected extra arg {other}"),
+                }
+            }
+            fetch_oci_image(image_ref, state_branch_dir, &opts)?;
+            Ok(EphemeralResult {
+                exit_code: 0,
+                serial_log: String::new(),
+            })
+        }
+    }
+
+    let root = TempDir::new("oci-concurrent-pull");
+    let reg = TestRegistry::start().unwrap();
+    let l0 = write_ustar_archive(&[TarEntry {
+        path: "base.txt".into(),
+        mode: 0o644,
+        kind: TarEntryKind::File(b"shared-l0".to_vec()),
+    }])
+    .unwrap();
+    let la = write_ustar_archive(&[TarEntry {
+        path: "a.txt".into(),
+        mode: 0o644,
+        kind: TarEntryKind::File(b"img-a".to_vec()),
+    }])
+    .unwrap();
+    let lb = write_ustar_archive(&[TarEntry {
+        path: "b.txt".into(),
+        mode: 0o644,
+        kind: TarEntryKind::File(b"img-b".to_vec()),
+    }])
+    .unwrap();
+    let cfg = OciImageConfig {
+        config: Some(OciContainerConfig {
+            entrypoint: Some(vec!["/bin/true".into()]),
+            cmd: None,
+            env: None,
+            working_dir: None,
+        }),
+    };
+    reg.publish_image(
+        "org/app",
+        "a",
+        &cfg,
+        &[
+            (OCI_LAYER_TAR_MEDIA_TYPE, l0.clone()),
+            (OCI_LAYER_TAR_MEDIA_TYPE, la),
+        ],
+    )
+    .unwrap();
+    reg.publish_image(
+        "org/app",
+        "b",
+        &cfg,
+        &[
+            (OCI_LAYER_TAR_MEDIA_TYPE, l0),
+            (OCI_LAYER_TAR_MEDIA_TYPE, lb),
+        ],
+    )
+    .unwrap();
+
+    let mut proxy_cfg = ProxyConfig::new(EgressPolicy {
+        policy_id: "oci-conc-test".into(),
+        allowed_targets: vec![AllowedTarget {
+            host: "registry.example".into(),
+            port: reg.port(),
+            allow_connect: false,
+            force_tls: false,
+            auth_header: None,
+        }],
+    });
+    proxy_cfg.allow_private_ips_for_test = true;
+    let resolver: Arc<dyn DnsResolver> =
+        Arc::new(|_h: &str, _p: u16| Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_srv = Arc::new(ProxyServer::new(proxy_cfg, resolver));
+    thread::spawn(move || {
+        let _ = alembic_egress_proxy::serve_tcp(proxy_listener, proxy_srv);
+    });
+
+    let state_root = root.path().join("state");
+    let mut state = StateManager::open(&state_root, DirCopyDriver).unwrap();
+    state
+        .init_volume("oci-cache", StateVolumeMode::Branchable)
+        .unwrap();
+    let mut policy = HostPolicy::default();
+    policy
+        .upsert_volume(VolumeSpec {
+            id: "oci-cache".into(),
+            mode: GateVolumeMode::Branchable,
+            sensitivity: Sensitivity::Public,
+            integrity: Integrity::Untrusted,
+        })
+        .unwrap();
+    let cache = OciCacheStore::new(root.path().join("oci/cache.json"));
+
+    let mut handles = Vec::new();
+    for (alias, tag) in [("app-a", "a"), ("app-b", "b")] {
+        let state_root = state_root.clone();
+        let policy = policy.clone();
+        let cache = cache.clone();
+        let image_ref = reg.image_ref("registry.example", "org/app", tag);
+        handles.push(std::thread::spawn(move || {
+            let mut st = StateManager::open(&state_root, DirCopyDriver).unwrap();
+            let host = FetcherBoxHost::default();
+            let runner = LocalDirectRunner { proxy_port };
+            host.pull_cached_oci_via_microvm(
+                &mut st,
+                &runner,
+                &PullCachedOciReq {
+                    host_policy: &policy,
+                    cache: &cache,
+                    alias,
+                    image_ref: &image_ref,
+                    cache_volume: "oci-cache",
+                    policy_id: "oci-registry",
+                },
+            )
+            .unwrap()
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results.iter().filter(|r| r.cached_layers_reused == 1).count(),
+        1,
+        "exactly one concurrent pull should reuse shared L0"
+    );
+}
+
+#[test]
+fn bearer_token_refreshes_once_on_mid_pull_401_and_stops_on_permanent_401() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let layer1_calls = Arc::new(AtomicUsize::new(0));
+    let tc = Arc::clone(&token_calls);
+    let lc = Arc::clone(&layer1_calls);
+
+    let l0 = write_ustar_archive(&[TarEntry {
+        path: "l0.txt".into(),
+        mode: 0o644,
+        kind: TarEntryKind::File(b"layer-zero".to_vec()),
+    }])
+    .unwrap();
+    let l1 = write_ustar_archive(&[TarEntry {
+        path: "l1.txt".into(),
+        mode: 0o644,
+        kind: TarEntryKind::File(b"layer-one".to_vec()),
+    }])
+    .unwrap();
+    let cfg_bytes = serde_json::to_vec(&OciImageConfig {
+        config: Some(OciContainerConfig {
+            entrypoint: Some(vec!["/bin/true".into()]),
+            cmd: None,
+            env: None,
+            working_dir: None,
+        }),
+    })
+    .unwrap();
+    let l0_dig = format!("sha256:{}", alembic_oci_fetcher::sha256_bytes(&l0));
+    let l1_dig = format!("sha256:{}", alembic_oci_fetcher::sha256_bytes(&l1));
+    let cfg_dig = format!("sha256:{}", alembic_oci_fetcher::sha256_bytes(&cfg_bytes));
+    let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": cfg_dig,
+            "size": cfg_bytes.len(),
+        },
+        "layers": [
+            { "mediaType": OCI_LAYER_TAR_MEDIA_TYPE, "digest": l0_dig, "size": l0.len() },
+            { "mediaType": OCI_LAYER_TAR_MEDIA_TYPE, "digest": l1_dig, "size": l1.len() },
+        ]
+    }))
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let l0_path = format!("/v2/org/auth/blobs/{l0_dig}");
+    let l1_path = format!("/v2/org/auth/blobs/{l1_dig}");
+    let cfg_path = format!("/v2/org/auth/blobs/{cfg_dig}");
+    let perm_path = "/v2/org/perm/manifests/v1".to_string();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("");
+            let auth_hdr = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("");
+            let challenge = format!(
+                "Bearer realm=\"http://127.0.0.1:{port}/token\",service=\"reg\",scope=\"pull\""
+            );
+
+            let (status, ctype, body, extra_hdr): (&str, &str, Vec<u8>, String) =
+                if path.starts_with("/token") {
+                    let seq = tc.fetch_add(1, Ordering::SeqCst) + 1;
+                    let b = format!(r#"{{"token":"tok-{seq}"}}"#).into_bytes();
+                    ("200 OK", "application/json", b, String::new())
+                } else if path == perm_path {
+                    (
+                        "401 Unauthorized",
+                        "text/plain",
+                        b"denied".to_vec(),
+                        format!("WWW-Authenticate: {challenge}\r\n"),
+                    )
+                } else if path == "/v2/org/auth/manifests/v1" {
+                    if auth_hdr.contains("Bearer tok-1") || auth_hdr.contains("Bearer tok-2") {
+                        (
+                            "200 OK",
+                            "application/vnd.oci.image.manifest.v1+json",
+                            manifest_bytes.clone(),
+                            String::new(),
+                        )
+                    } else {
+                        (
+                            "401 Unauthorized",
+                            "text/plain",
+                            b"need token".to_vec(),
+                            format!("WWW-Authenticate: {challenge}\r\n"),
+                        )
+                    }
+                } else if path == cfg_path {
+                    ("200 OK", "application/octet-stream", cfg_bytes.clone(), String::new())
+                } else if path == l0_path {
+                    ("200 OK", "application/octet-stream", l0.clone(), String::new())
+                } else if path == l1_path {
+                    let attempt = lc.fetch_add(1, Ordering::SeqCst) + 1;
+                    if attempt == 1 && auth_hdr.contains("Bearer tok-1") {
+                        // Simulate token expiry right before layer 1.
+                        (
+                            "401 Unauthorized",
+                            "text/plain",
+                            b"expired".to_vec(),
+                            format!("WWW-Authenticate: {challenge}\r\n"),
+                        )
+                    } else if auth_hdr.contains("Bearer tok-2") {
+                        ("200 OK", "application/octet-stream", l1.clone(), String::new())
+                    } else {
+                        ("401 Unauthorized", "text/plain", b"bad token".to_vec(), String::new())
+                    }
+                } else {
+                    ("404 Not Found", "text/plain", b"not found".to_vec(), String::new())
+                };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&body);
+        }
+    });
+
+    let root = TempDir::new("oci-bearer-refresh");
+    let opts = FetchOptions {
+        allow_direct: true,
+        ..FetchOptions::default()
+    };
+    let img_ref = format!("http://127.0.0.1:{port}/org/auth:v1");
+    let fetched = fetch_oci_image(&img_ref, root.path(), &opts).unwrap();
+    assert!(fetched.rootfs_dir.join("l0.txt").is_file());
+    assert!(fetched.rootfs_dir.join("l1.txt").is_file());
+    assert_eq!(token_calls.load(Ordering::SeqCst), 2, "must refresh token once");
+    assert_eq!(layer1_calls.load(Ordering::SeqCst), 2);
+
+    // Permanent 401 must fail cleanly after exactly 1 refresh attempt (no loop).
+    let before = token_calls.load(Ordering::SeqCst);
+    let perm_ref = format!("http://127.0.0.1:{port}/org/perm:v1");
+    let err = fetch_oci_image(&perm_ref, &root.path().join("perm"), &opts).unwrap_err();
+    assert!(matches!(err, OciError::Http { status: 401, .. }));
+    assert_eq!(token_calls.load(Ordering::SeqCst) - before, 1);
 }

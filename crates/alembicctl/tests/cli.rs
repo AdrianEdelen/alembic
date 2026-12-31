@@ -845,7 +845,7 @@ fn run_forwards_repeated_secret_flags_and_rejects_empty() {
 
 #[test]
 fn image_pull_and_ls_round_trip() {
-    use alembic_control_api::{ImageManager, PulledImageInfo};
+    use alembic_control_api::{ImageManager, PulledImageInfo, RemovedImageInfo};
 
     struct MockImageMgr;
     impl ImageManager for MockImageMgr {
@@ -875,6 +875,17 @@ fn image_pull_and_ls_round_trip() {
                 cached_layers_reused: 0,
             }])
         }
+        fn remove(&self, alias: &str) -> Result<RemovedImageInfo, alembic_control_api::BackendError> {
+            Ok(RemovedImageInfo {
+                alias: alias.to_string(),
+                removed: alias == "py",
+                pruned_snapshots: if alias == "py" {
+                    vec!["oci-1".into()]
+                } else {
+                    Vec::new()
+                },
+            })
+        }
     }
 
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -884,8 +895,14 @@ fn image_pull_and_ls_round_trip() {
     let op_sock = root.join("control.sock");
     let server = Arc::new(ControlServer::new(state).with_image_manager(Arc::new(MockImageMgr)));
     let listener = UnixListener::bind(&op_sock).unwrap();
+    let srv_op = Arc::clone(&server);
     thread::spawn(move || {
-        let _ = serve_unix_listener_for_role(listener, server, ClientRole::Operator);
+        let _ = serve_unix_listener_for_role(listener, srv_op, ClientRole::Operator);
+    });
+    let pl_sock = root.join("planner.sock");
+    let pl_listener = UnixListener::bind(&pl_sock).unwrap();
+    thread::spawn(move || {
+        let _ = serve_unix_listener_for_role(pl_listener, server, ClientRole::Planner);
     });
 
     let (pull_json, _) = run_cli(
@@ -907,6 +924,25 @@ fn image_pull_and_ls_round_trip() {
 
     let (ls_out, _) = run_cli(&op_sock, &["image", "ls"], "").unwrap();
     assert!(ls_out.contains("py ref=registry.example/python:3.12 snapshot=oci-1 layers=2"));
+
+    let (rm_json, _) = run_cli(&op_sock, &["--json", "image", "rm", "py"], "").unwrap();
+    let removed: Value = serde_json::from_str(&rm_json).unwrap();
+    assert_eq!(removed["alias"], "py");
+    assert_eq!(removed["removed"], true);
+    assert_eq!(removed["pruned_snapshots"][0], "oci-1");
+
+    let (rm_out, _) = run_cli(&op_sock, &["image", "rm", "missing"], "").unwrap();
+    assert!(rm_out.contains("not found"));
+
+    let planner_denied = run_cli(&pl_sock, &["image", "rm", "py"], "").unwrap_err();
+    assert!(matches!(
+        planner_denied,
+        CliError::Rpc {
+            code: alembic_control_api::ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -371,6 +371,32 @@ impl<D: CoWDriver> ControlServer<D> {
             };
         }
 
+        if let ControlRequest::ImageRemove { alias } = req {
+            if let Err(detail) = validate_id(&alias) {
+                return map_policy_err(HostPolicyError::InvalidId {
+                    kind: "image_alias",
+                    detail,
+                });
+            }
+            let Some(mgr) = self.image_manager.as_deref() else {
+                return ControlResponse::err(
+                    ErrorCode::Internal,
+                    "server has no OCI ImageManager configured",
+                );
+            };
+            return match mgr.remove(&alias) {
+                Ok(out) => ControlResponse::ok(ControlResult::ImageRemove {
+                    alias: out.alias,
+                    removed: out.removed,
+                    pruned_snapshots: out.pruned_snapshots,
+                }),
+                Err(err) => {
+                    let (code, msg) = err.into_error_parts();
+                    ControlResponse::err(code, msg)
+                }
+            };
+        }
+
         if let ControlRequest::ImageList {} = req {
             if role == ClientRole::Planner {
                 let Ok(mut guard) = self.backend.lock() else {
@@ -446,6 +472,7 @@ impl<D: CoWDriver> ControlServer<D> {
         match req {
             ControlRequest::RunWorkspace { .. }
             | ControlRequest::ImagePull { .. }
+            | ControlRequest::ImageRemove { .. }
             | ControlRequest::ImageList {} => unreachable!(),
             ControlRequest::StartAgentSession { .. } => ControlResponse::err(
                 ErrorCode::InvalidJson,

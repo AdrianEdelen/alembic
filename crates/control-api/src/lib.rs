@@ -26,6 +26,6 @@ pub use wire::{
     DEFAULT_AGENT_TTL_SECS, DEFAULT_CONTROL_SOCKET, DEFAULT_PLANNER_SOCKET, EgressTarget,
     ErrorCode, IMAGE_PULL_TIMEOUT_SECS, ImageManager, ImportFrame, MAX_AGENT_TTL_SECS,
     MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_RUN_TIMEOUT_SECS, MAX_SECRET_BYTES, PulledImageInfo,
-    SHUTDOWN_DRAIN_TIMEOUT, STREAM_IO_TIMEOUT, SecretManager, SecretSummary,
+    RemovedImageInfo, SHUTDOWN_DRAIN_TIMEOUT, STREAM_IO_TIMEOUT, SecretManager, SecretSummary,
     SpawnPlannerListenerFn, WorkspaceExecOutcome, WorkspaceExecRequest, WorkspaceExecutor,
 };

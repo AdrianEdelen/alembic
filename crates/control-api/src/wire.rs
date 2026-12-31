@@ -183,10 +183,20 @@ pub struct PulledImageInfo {
     pub cached_layers_reused: usize,
 }
 
+/// Outcome of removing a cached OCI image alias and garbage-collecting unreferenced RO layers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemovedImageInfo {
+    pub alias: String,
+    pub removed: bool,
+    pub pruned_snapshots: Vec<String>,
+}
+
 /// Pluggable server-side OCI Fetcher Box orchestrator invoked without holding `ControlServer`'s state lock.
 pub trait ImageManager: Send + Sync {
     fn pull(&self, alias: &str, image_ref: &str) -> Result<PulledImageInfo, BackendError>;
     fn list(&self) -> Result<Vec<PulledImageInfo>, BackendError>;
+    fn remove(&self, alias: &str) -> Result<RemovedImageInfo, BackendError>;
 }
 
 /// Operator-to-guest interactive I/O event sent over `control.sock`.
@@ -360,6 +370,9 @@ pub enum ControlRequest {
         image_ref: String,
     },
     ImageList {},
+    ImageRemove {
+        alias: String,
+    },
     StartAgentSession {
         volumes: Vec<String>,
         rootfs: String,
@@ -490,6 +503,11 @@ pub enum ControlResult {
     },
     ImageList {
         images: Vec<PulledImageInfo>,
+    },
+    ImageRemove {
+        alias: String,
+        removed: bool,
+        pruned_snapshots: Vec<String>,
     },
     AgentSession {
         session_id: String,

@@ -105,7 +105,14 @@ impl HttpTransport {
             path: path.to_string(),
         };
         let token = self.bearer_token.lock().ok().and_then(|g| g.clone());
-        match self.get_with_redirects(initial, accept, token.as_deref(), max_body_bytes, sink) {
+        match self.get_with_redirects(
+            initial,
+            accept,
+            token.as_deref(),
+            max_body_bytes,
+            true,
+            sink,
+        ) {
             Ok(written) => Ok(written),
             Err(HttpFetchErr::Challenge(www_auth)) => {
                 let fetched_token = self.fetch_bearer_token(&www_auth)?;
@@ -118,8 +125,15 @@ impl HttpTransport {
                     use_https: self.use_https,
                     path: path.to_string(),
                 };
-                self.get_with_redirects(retry, accept, Some(&fetched_token), max_body_bytes, sink)
-                    .map_err(HttpFetchErr::into_oci_err)
+                self.get_with_redirects(
+                    retry,
+                    accept,
+                    Some(&fetched_token),
+                    max_body_bytes,
+                    false,
+                    sink,
+                )
+                .map_err(HttpFetchErr::into_oci_err)
             }
             Err(other) => Err(other.into_oci_err()),
         }
@@ -146,6 +160,7 @@ impl HttpTransport {
             Some("application/json"),
             None,
             MAX_META_BODY_BYTES,
+            false,
             &mut body,
         )
         .map_err(HttpFetchErr::into_oci_err)?;
@@ -167,6 +182,7 @@ impl HttpTransport {
         accept: Option<&str>,
         bearer: Option<&str>,
         max_body_bytes: u64,
+        allow_challenge: bool,
         sink: &mut W,
     ) -> Result<u64, HttpFetchErr> {
         let mut auth = bearer.map(ToOwned::to_owned);
@@ -188,7 +204,8 @@ impl HttpTransport {
                     target = next;
                 }
                 SingleResp::Unauthorized(www_auth) => {
-                    return if auth.is_none()
+                    // Allow a single token refresh per request when a cached Bearer token expires mid-pull.
+                    return if allow_challenge
                         && let Some(chal) = www_auth
                         && chal.to_ascii_lowercase().starts_with("bearer ")
                     {

@@ -160,6 +160,9 @@ pub enum Command {
         alias: Option<String>,
     },
     ImageList,
+    ImageRemove {
+        alias: String,
+    },
     Agent(AgentOpts),
     OverrideSign(OverrideSignOpts),
     OverrideTrustKey {
@@ -200,6 +203,7 @@ pub fn usage_text() -> &'static str {
        secret rm <id>\n\
        image pull <ref> [--name <alias>]\n\
        image ls\n\
+       image rm <alias>\n\
        agent --volume <vol>... --rootfs <alias> [--egress none|restricted:<policy>] [--ttl <secs>] [-- <cmd...>]\n\
        override sign --spec-hash <sha256> --egress none|restricted:<policy>|unrestricted\n\
            --expires-in <secs> --reason <text> --principal <name> --signing-key-file <path> [--out <grant.json>]\n\
@@ -799,8 +803,17 @@ fn parse_image_cmd(args: &[String]) -> Result<Command, CliError> {
                 .ok_or_else(|| CliError::Usage("image pull requires <image-ref>".into()))?;
             Ok(Command::ImagePull { image_ref, alias })
         }
+        "rm" | "remove" => {
+            if args.len() != 2 {
+                return Err(CliError::Usage("image rm requires <alias>".into()));
+            }
+            let alias = args[1].clone();
+            validate_id(&alias)
+                .map_err(|e| CliError::Usage(format!("invalid image alias {alias:?}: {e}")))?;
+            Ok(Command::ImageRemove { alias })
+        }
         other => Err(CliError::Usage(format!(
-            "unknown image subcommand '{other}' (expected 'pull' or 'ls')"
+            "unknown image subcommand '{other}' (expected 'pull', 'ls', or 'rm')"
         ))),
     }
 }

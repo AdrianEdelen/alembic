@@ -941,6 +941,54 @@ fn handle_image_ls<W: Write>(global: &GlobalOpts, out: &mut W) -> Result<(), Cli
     Ok(())
 }
 
+fn handle_image_rm<W: Write>(
+    global: &GlobalOpts,
+    out: &mut W,
+    alias: String,
+) -> Result<(), CliError> {
+    let (removed_alias, removed, pruned_snapshots) = match send_rpc(
+        &global.socket,
+        &ControlRequest::ImageRemove { alias },
+    )? {
+        ControlResult::ImageRemove {
+            alias,
+            removed,
+            pruned_snapshots,
+        } => (alias, removed, pruned_snapshots),
+        other => {
+            return Err(CliError::Io(format!(
+                "unexpected ImageRemove response: {other:?}"
+            )));
+        }
+    };
+    if global.json {
+        #[derive(Serialize)]
+        struct RemoveOut {
+            alias: String,
+            removed: bool,
+            pruned_snapshots: Vec<String>,
+        }
+        return write_json(
+            out,
+            &RemoveOut {
+                alias: removed_alias,
+                removed,
+                pruned_snapshots,
+            },
+        );
+    }
+    if removed {
+        writeln!(
+            out,
+            "Removed '{removed_alias}' (pruned {} snapshot(s))",
+            pruned_snapshots.len()
+        )
+    } else {
+        writeln!(out, "Image '{removed_alias}' not found.")
+    }
+    .map_err(|e| CliError::Io(e.to_string()))
+}
+
 fn handle_rewind<W: Write>(
     global: &GlobalOpts,
     out: &mut W,
@@ -1317,6 +1365,7 @@ pub fn execute<R: BufRead, W1: Write, W2: Write>(
             handle_image_pull(&parsed.global, stdout, image_ref, alias)
         }
         Command::ImageList => handle_image_ls(&parsed.global, stdout),
+        Command::ImageRemove { alias } => handle_image_rm(&parsed.global, stdout, alias),
         Command::Agent(opts) => {
             let mut input_buf = Vec::new();
             stdin

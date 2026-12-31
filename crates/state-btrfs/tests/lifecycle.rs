@@ -872,3 +872,46 @@ fn rewind_volume_updates_head_and_rejects_wrong_volume_leases_and_unknown_snapsh
     let db_rewound = mgr.rewind_volume("db", "db-s0").expect("rewind db");
     assert_eq!(db_rewound.head, "db-s0");
 }
+
+#[test]
+fn delete_unreferenced_snapshot_enforces_pinning() {
+    let dir = TempRoot::new("del-snap");
+    let mut mgr = StateManager::open(dir.path(), DirCopyDriver).unwrap();
+    mgr.init_volume("cache", VolumeMode::Branchable).unwrap();
+
+    // Volume HEAD cannot be deleted.
+    assert!(matches!(
+        mgr.delete_unreferenced_snapshot("cache-s0"),
+        Err(StateError::PolicyViolation(_))
+    ));
+    // Non-existent snapshot returns Ok(false).
+    assert_eq!(mgr.delete_unreferenced_snapshot("missing-snap").unwrap(), false);
+
+    // Build retained parent -> child snapshot chain.
+    let b0 = mgr.branch_rw("cache", "cache-s0", "b0").unwrap();
+    fs::write(b0.join("l0"), b"layer0").unwrap();
+    mgr.seal_branch_retained("b0", "oci-l0").unwrap();
+
+    let b1 = mgr.branch_rw("cache", "oci-l0", "b1").unwrap();
+    fs::write(b1.join("l1"), b"layer1").unwrap();
+    mgr.seal_branch_retained("b1", "oci-l1").unwrap();
+
+    // Parent snapshot cannot be deleted while child exists.
+    assert!(matches!(
+        mgr.delete_unreferenced_snapshot("oci-l0"),
+        Err(StateError::PolicyViolation(_))
+    ));
+
+    // Snapshot pinned as active branch base cannot be deleted.
+    let _b2 = mgr.branch_rw("cache", "oci-l1", "b2").unwrap();
+    assert!(matches!(
+        mgr.delete_unreferenced_snapshot("oci-l1"),
+        Err(StateError::PolicyViolation(_))
+    ));
+    mgr.discard_branch("b2").unwrap();
+
+    // Leaf-first deletion succeeds cleanly.
+    assert!(mgr.delete_unreferenced_snapshot("oci-l1").unwrap());
+    assert!(mgr.delete_unreferenced_snapshot("oci-l0").unwrap());
+    assert_eq!(mgr.delete_unreferenced_snapshot("oci-l0").unwrap(), false);
+}

@@ -594,6 +594,50 @@ impl<D: CoWDriver> StateManager<D> {
         Ok(dst)
     }
 
+    /// Deletes a snapshot only if no volume HEAD, branch (base or sealed), or other snapshot
+    /// (`parent`) references it. Returns `Ok(false)` if `snap_id` is already absent.
+    pub fn delete_unreferenced_snapshot(&mut self, snap_id: &str) -> Result<bool> {
+        validate_id(snap_id)?;
+        let _lock = CatalogLock::acquire(&self.root)?;
+        self.reload()?;
+        if !self.catalog.snapshots.contains_key(snap_id) {
+            return Ok(false);
+        }
+        if self.catalog.volumes.values().any(|v| v.head == snap_id) {
+            return Err(StateError::PolicyViolation(format!(
+                "refusing to delete snapshot {snap_id:?}: pinned by a volume HEAD"
+            )));
+        }
+        if self
+            .catalog
+            .branches
+            .values()
+            .any(|b| b.base == snap_id || b.sealed_snap.as_deref() == Some(snap_id))
+        {
+            return Err(StateError::PolicyViolation(format!(
+                "refusing to delete snapshot {snap_id:?}: referenced by an active branch"
+            )));
+        }
+        if self
+            .catalog
+            .snapshots
+            .values()
+            .any(|s| s.parent.as_deref() == Some(snap_id))
+        {
+            return Err(StateError::PolicyViolation(format!(
+                "refusing to delete snapshot {snap_id:?}: has dependent child snapshot"
+            )));
+        }
+        let path = self.snapshot_path(snap_id);
+        if fs::symlink_metadata(&path).is_ok() {
+            self.driver.delete_subvol(&self.root, &path)?;
+            let _ = fsync_dir(&self.root.join("snapshots"));
+        }
+        self.catalog.snapshots.remove(snap_id);
+        self.persist()?;
+        Ok(true)
+    }
+
     fn seal_ro_locked(&mut self, branch_id: &str, new_snap_id: &str) -> Result<PathBuf> {
         let branch = self.branch(branch_id)?.clone();
         if let Some(pid) = branch.attached_pid {

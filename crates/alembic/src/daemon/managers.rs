@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use alembic_control_api::{
-    BackendError, ImageManager, PulledImageInfo, SecretManager, SecretSummary,
+    BackendError, ImageManager, PulledImageInfo, RemovedImageInfo, SecretManager, SecretSummary,
 };
 use alembic_egress_proxy::{AllowedTarget, DnsResolver};
 use alembic_gatekeeper::{Integrity, Sensitivity, VolumeMode as GateVolumeMode};
@@ -240,5 +240,31 @@ impl ImageManager for DaemonImageManager {
                 cached_layers_reused: 0,
             })
             .collect())
+    }
+
+    fn remove(&self, alias: &str) -> Result<RemovedImageInfo, BackendError> {
+        let out = match self.driver_kind {
+            DriverKind::Btrfs => {
+                let mut state = StateManager::open(&self.state_root, BtrfsDriver)
+                    .map_err(|e| BackendError::Internal(e.to_string()))?;
+                self.cache.remove_image_and_gc(&mut state, alias)
+            }
+            DriverKind::Dir => {
+                let mut state = StateManager::open(&self.state_root, DirCopyDriver)
+                    .map_err(|e| BackendError::Internal(e.to_string()))?;
+                self.cache.remove_image_and_gc(&mut state, alias)
+            }
+        }
+        .map_err(|e| match e {
+            alembic_oci_fetcher::OciError::InvalidConfig(_) => {
+                BackendError::Invalid(e.to_string())
+            }
+            _ => BackendError::Internal(e.to_string()),
+        })?;
+        Ok(RemovedImageInfo {
+            alias: out.alias,
+            removed: out.removed,
+            pruned_snapshots: out.pruned_snapshots,
+        })
     }
 }
